@@ -173,7 +173,7 @@ def bench_ocr(key: str, token: str) -> dict:
 def bench_embed(key: str, token: str) -> dict:
     gpu = _gpu_of("wemm_embedding_2b", token)
     print(f"\n【Embedding】{SERVICES['embed']}  on {gpu} {_gpu_name(gpu)}")
-    imgs = sorted(Path("/media/heygo/cache/output/comfyui").glob("Krea2_000[12]*.png"))[:4]
+    imgs = sorted(Path("/media/heygo/storage/output/comfyui").glob("Krea2_000[12]*.png"))[:4]
     with httpx.Client(timeout=600, proxy=None) as c:
         def one(content: list[dict]) -> float:
             t0 = time.perf_counter()

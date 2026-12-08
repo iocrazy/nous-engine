@@ -15,7 +15,7 @@
 #   从 HuggingFace 补下(4,965,228,032 bytes)。**首次加载前请先跑完整性校验**:
 #     python3 - <<'EOF'
 #     import json,glob,os
-#     p='/media/heygo/program/models/nous/llm/Qwen3.8-27B-Uncensored-JonathanColetti'
+#     p='/media/heygo/storage/models/nous/llm/Qwen3.8-27B-Uncensored-JonathanColetti'
 #     d=json.load(open(glob.glob(p+'/*.index.json')[0]))
 #     refs=sorted(set(d['weight_map'].values()))
 #     miss=[r for r in refs if not os.path.exists(os.path.join(p,r))]

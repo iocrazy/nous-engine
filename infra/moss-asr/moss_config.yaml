@@ -23,7 +23,7 @@
 #        server_args_overrides: {disable_cuda_graph: true, attention_backend: torch_native}
 #      (三行,即回 torch_native 通路;triton backend 别用——数值坏,输出乱码。)
 config_cls: MossTranscribeDiarizePipelineConfig
-model_path: /media/heygo/program/models/nous/speech/MOSS-Transcribe-Diarize
+model_path: /media/heygo/storage/models/nous/speech/MOSS-Transcribe-Diarize
 entry_stage: asr
 stages:
   - name: asr

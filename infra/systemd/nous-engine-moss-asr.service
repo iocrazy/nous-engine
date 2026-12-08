@@ -36,7 +36,7 @@ ExecStart=/media/heygo/program/projects-code/repos/nous-engine/infra/moss-asr/st
 Environment=CUDA_DEVICE_ORDER=PCI_BUS_ID
 Environment=CUDA_VISIBLE_DEVICES=GPU-f4334111-b8d2-4df3-ea0f-6177698f8ce9
 Environment=NOUS_MOSS_ASR_PORT=8003
-Environment=MODELS_ROOT=/media/heygo/program/models
+Environment=MODELS_ROOT=/media/heygo/storage/models
 Restart=on-failure
 RestartSec=10
 # 首次部署冷启会现场 nvcc 编译 sgl-kernel(数分钟);Type=simple 下 systemd 不按就绪门杀,

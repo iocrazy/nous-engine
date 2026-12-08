@@ -53,8 +53,8 @@ root 属主的 `/usr/local/lib/nous-engine/strata-control` 启停固定格式的
 Strata 安装、pack 和 MTP 准备仍是一次性 provisioning，不在模型加载请求中执行。
 推荐目录：
 
-- 原始 GGUF：`/media/heygo/program/models/nous/llm/<model>/`
-- pack、MTP：`/media/heygo/program/models/nous/runtime/strata-data/`
+- 原始 GGUF：`/media/heygo/storage/models/nous/llm/<model>/`
+- pack、MTP：`/media/heygo/storage/models/nous/runtime/strata-data/`
 - Strata 配置：`/media/heygo/program/projects-code/github-repos/Strata/strata-<model>.json`
 - Strata checkout 和 venv：`/media/heygo/program/projects-code/github-repos/Strata/`
 
