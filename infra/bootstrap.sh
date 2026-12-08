@@ -101,16 +101,21 @@ check_preflight() {
 
   if have systemctl; then ok "systemd 在位"; else miss "无 systemd" "本栈靠 systemd 托管,需要 systemd 系统"; fi
 
-  # 磁盘:系统盘(pg 数据落这)+ 大盘(模型/备份)
-  local sys_avail prog_avail
+  # 磁盘(2026-12-07 两盘互换后):系统盘(pg 数据落这)
+  #   + /media/heygo/program(三星 1T:代码、生产数据、备份)
+  #   + /media/heygo/storage(Predator 2T:模型权重、ComfyUI 输出,可重下)
+  local sys_avail disk_avail mp role
   sys_avail="$(df -BG --output=avail / 2>/dev/null | tail -1 | tr -dc '0-9')"
   [[ -n "$sys_avail" ]] && { if (( sys_avail >= 50 )); then ok "系统盘 / 余 ${sys_avail}G"; else warn "系统盘 / 仅余 ${sys_avail}G(pg 数据落此,建议 >50G)"; fi; }
-  if [[ -d /media/heygo/program ]]; then
-    prog_avail="$(df -BG --output=avail /media/heygo/program 2>/dev/null | tail -1 | tr -dc '0-9')"
-    ok "大盘 /media/heygo/program 已挂(余 ${prog_avail:-?}G,放模型/备份)"
-  else
-    miss "大盘 /media/heygo/program 未挂" "模型权重 + DB 备份落此盘,挂载后重跑"
-  fi
+  for mp in /media/heygo/program /media/heygo/storage; do
+    [[ $mp == */program ]] && role="代码/生产数据/备份" || role="模型权重/输出"
+    if mountpoint -q "$mp"; then
+      disk_avail="$(df -BG --output=avail "$mp" 2>/dev/null | tail -1 | tr -dc '0-9')"
+      ok "$mp 已挂(余 ${disk_avail:-?}G,放${role})"
+    else
+      miss "$mp 未挂" "${role}落此盘,挂载后重跑"
+    fi
+  done
 
   # GPU 驱动
   if have nvidia-smi; then

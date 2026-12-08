@@ -42,7 +42,7 @@ WorkingDirectory=/media/heygo/program/projects-code/github-repos/ComfyUI
 # 若写成 `-` 容错,NOUS_COMFY_LISTEN 会展开成空串 → `--listen ` 空地址 →
 # ComfyUI 可能当通配符绑全网卡,而它零鉴权。宁可起不来,也不能悄悄全开。
 EnvironmentFile=/media/heygo/program/projects-code/repos/nous-engine/infra/network.env
-ExecStart=/media/heygo/program/projects-code/github-repos/ComfyUI/.venv/bin/python main.py --output-directory /media/heygo/cache/output/comfyui --listen ${NOUS_COMFY_LISTEN} --port 8888
+ExecStart=/media/heygo/program/projects-code/github-repos/ComfyUI/.venv/bin/python main.py --output-directory /media/heygo/storage/output/comfyui --listen ${NOUS_COMFY_LISTEN} --port 8888
 # 开机时 Tailscale 可能比本单元晚拿到地址,bind 失败 → 这里重试到网卡就绪。
 Restart=on-failure
 RestartSec=5

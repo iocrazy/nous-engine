@@ -20,7 +20,7 @@
 ```bash
 VENV=infra/moss-asr/.venv
 CU=$VENV/lib/python3.12/site-packages/nvidia/cu13   # CUDA_HOME 指向 venv 内 cu13
-MODEL=/media/heygo/program/models/nous/speech/MOSS-Transcribe-Diarize
+MODEL=/media/heygo/storage/models/nous/speech/MOSS-Transcribe-Diarize
 
 CUDA_DEVICE_ORDER=PCI_BUS_ID \
 CUDA_VISIBLE_DEVICES=GPU-2fd7c91c-af39-7b02-66b9-988331ce3bd7 \

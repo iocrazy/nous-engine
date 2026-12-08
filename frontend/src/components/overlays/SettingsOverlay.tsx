@@ -266,7 +266,7 @@ function EngineDefaultsPanel() {
           key: 'localModelsPath',
           serverKey: 'local_models_path',
           label: '本地模型目录',
-          placeholder: '/media/heygo/program/models',
+          placeholder: '/media/heygo/storage/models',
         },
         {
           key: 'cosyvoiceRepoPath',

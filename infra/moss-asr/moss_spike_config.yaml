@@ -3,7 +3,7 @@
 # server_args_overrides.disable_cuda_graph=true(本机无 nvcc,CUDA graph 捕获会崩;
 # 顶层 CLI 无此开关,只能经 stage factory_args 注入)。
 config_cls: MossTranscribeDiarizePipelineConfig
-model_path: /media/heygo/program/models/nous/speech/MOSS-Transcribe-Diarize
+model_path: /media/heygo/storage/models/nous/speech/MOSS-Transcribe-Diarize
 entry_stage: asr
 stages:
   - name: asr

@@ -37,7 +37,7 @@ from pathlib import Path
 import httpx
 
 BASE = os.environ.get("NOUS_BASE_URL", "http://127.0.0.1:8000")
-OUT = Path("/media/heygo/cache/output/comfyui")
+OUT = Path("/media/heygo/storage/output/comfyui")
 
 # 四张真实出图 + 人工核对过的描述(ground truth 是我逐张看图写的,不是文件名猜的)。
 # A/B 故意选成难例对:同为棕发 + 白围巾 + 白外套的动漫少女。

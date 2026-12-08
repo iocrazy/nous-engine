@@ -13,7 +13,7 @@ export interface SettingsState {
 }
 
 const DEFAULTS = {
-  localModelsPath: '/media/heygo/program/models',
+  localModelsPath: '/media/heygo/storage/models',
   cosyvoiceRepoPath: '/media/heygo/program/projects-code/github-repos/CosyVoice',
   indexttsRepoPath: '/media/heygo/program/projects-code/github-repos/index-tts',
   redisUrl: 'redis://localhost:6379/0',
