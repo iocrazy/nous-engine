@@ -193,6 +193,11 @@ check_deps() {
   else
     miss "独立 vLLM 运行时缺失" "./infra/bootstrap.sh deps"
   fi
+  if (cd "$BACKEND" && "$bpy" -m src.services.runtime_setup check-sglang-omni) >/dev/null 2>&1; then
+    ok "独立 SGLang Omni 运行时已安装"
+  else
+    miss "独立 SGLang Omni 运行时缺失" "./infra/bootstrap.sh deps"
+  fi
 }
 
 # ── build:前端依赖 + dist ───────────────────────────────────────────────
@@ -318,7 +323,9 @@ do_deps() {
   as_user "cd '$BACKEND' && uv sync --extra inference" || die "后端环境同步失败"
   as_user "cd '$BACKEND' && uv run --no-sync python -m src.services.runtime_setup ensure-vllm" ||
     die "独立 vLLM 环境校验失败"
-  ok "后端与独立 vLLM 环境就位"
+  as_user "cd '$BACKEND' && uv run --no-sync python -m src.services.runtime_setup ensure-sglang-omni" ||
+    die "独立 SGLang Omni 环境校验失败"
+  ok "后端与独立 vLLM、SGLang Omni 环境就位"
 }
 
 # dist 是否比最新源文件新(借 deploy 的时间戳思路,避免无谓重 build)。

@@ -103,3 +103,35 @@ def _http_stream(archives, *releases):
         return client.stream(method, url)
 
     return stream
+
+
+def test_prepared_runtime_selects_only_completed_versions(tmp_path, monkeypatch):
+    installer = runtime_install.PreparedRuntimeInstaller("comfyui", "ComfyUI", "main.py")
+    monkeypatch.setattr(runtime_install.PreparedRuntimeInstaller, "root", tmp_path)
+    for version in ("v0.45.5", "v0.45.6"):
+        root = tmp_path / version
+        python = root / installer.executable
+        python.parent.mkdir(parents=True)
+        python.touch()
+        (root / "main.py").touch()
+    (tmp_path / "v0.45.5" / ".nous-prepared").touch()
+
+    release = installer.release()
+    assert release.version == "v0.45.5"
+    installer.install(release)
+    assert installer.selected_directory() == tmp_path / "v0.45.5"
+
+    with pytest.raises(ValueError, match="尚未准备"):
+        installer.release("v0.45.6")
+    with pytest.raises(RuntimeError, match="尚未准备"):
+        installer.install(runtime_install.RuntimeRelease("v0.45.6"))
+    assert (tmp_path / "v0.45.6" / "main.py").is_file()
+
+    (tmp_path / "v0.45.6" / ".nous-prepared").touch()
+    with (tmp_path / ".runtime.lock").open() as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH)
+        with pytest.raises(RuntimeError, match="请先卸载"):
+            installer.install(installer.release())
+    assert installer.installed() == "v0.45.5"
+    installer.install(installer.release())
+    assert installer.installed() == "v0.45.6"

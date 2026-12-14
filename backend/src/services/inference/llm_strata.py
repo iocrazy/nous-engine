@@ -8,6 +8,7 @@ import time
 from typing import Any
 
 from src.services.inference.local_chat import LocalChatAdapter
+from src.services.inference.runtime_catalog import strata_version
 
 
 class StrataAdapter(LocalChatAdapter):
@@ -147,6 +148,7 @@ class ManagedStrataAdapter(StrataAdapter):
                             "Strata 实例上下文与所选档位不一致:"
                             f"期望 {self._expected_max_model_len},实际 {self.max_model_len}"
                         )
+                    self.runtime_version = strata_version()
                     return
                 except StrataConfigurationError:
                     raise

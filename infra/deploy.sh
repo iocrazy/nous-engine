@@ -77,6 +77,10 @@ cd "$REPO/backend"
 uv sync --extra inference || die "后端环境同步失败，停止部署。"
 uv run --no-sync python -m src.services.runtime_setup ensure-vllm ||
   die "独立 vLLM 环境校验失败，停止部署。"
+uv run --no-sync python -m src.services.runtime_setup check-sglang-omni ||
+  die "独立 SGLang Omni 环境校验失败，停止部署。"
+uv run --no-sync python -m src.services.runtime_setup check-tts-sources ||
+  die "TTS 程序目录校验失败，停止部署。"
 # 再验 unit 真正执行的那个入口(ExecStart 是 `uv run uvicorn …`)。bin/python
 # 符号链接,验不出 bin/uvicorn 这种入口脚本坏没坏 —— 2026-09-09 真踩:venv 目录被改名,
 # uv 写的绝对路径 shebang 全部失效,`import vllm` 照样过,重启后 unit 一直 ENOENT 起不来,

@@ -5,23 +5,10 @@
 `docs/superpowers/specs/2026-07-20-moss-asr-sglang-serving-design.md`,PR-0 spike 结论
 `infra/moss-asr/SPIKE.md`(必读)。
 
-> **⚠️ 现状(2026-07-21,Arc 2):独立 systemd unit 已退役,改由 backend ModelManager 纳管。**
-> MOSS 现由 `configs/models.d/moss_transcribe_diarize.yaml`(`type: asr`、`resident: true`、
-> `SGLangOmniAdapter`)统一管理:backend 起 `sgl-omni serve` 子进程、随 backend 常驻、UI 可见启停。
-> 转写端点经 ModelManager 取引擎 base_url(`NOUS_MOSS_ASR_URL` env 仍是应急/测试 override,
-> 优先级 env > ModelManager)。**本目录的 `.venv` / `setup.sh` / `moss_config.yaml` / `start_serve.sh`
-> 仍是运行载体**(adapter 起的就是 `.venv/bin/sgl-omni serve --config moss_config.yaml`);
-> 退役的只是 `nous-moss-asr.service` 这个 systemd 管理层。切换/回滚 runbook 见 spec §5b-Arc2。
-> 下文「systemd unit」相关段落是 Arc 1 历史,保留作回滚参考。
-
-## 为什么独立进程 / 独立 venv
-
-MOSS 走 `sglang-omni`(SGLang Omni serving runtime),自带 `torch 2.11+cu130` /
-`transformers 5.6` / `sglang 0.5.12` 一整套,和 backend 的 `vllm 0.22` / 图像 diffusers
-钉是两条互不相干的升级轨。装一起必然打架。所以做成:独立进程、独立
-venv(`infra/moss-asr/.venv`,~9.8GB)、独立端口(8003)、独立 systemd unit,和 backend
-完全隔离。backend 仅在转写时 HTTP 调它;它挂了转写主路返回 503(MOSS 是唯一 ASR 主路,
-**不静默降级**)。
+后端通过 `SGLangOmniAdapter` 管理常驻 ASR 子进程。
+`MOSS-Transcribe-Diarize` 通过它提供转写、说话人分离和时间戳。
+运行程序位于 `/media/heygo/program/apps/nous-engine/runtimes/sglang-omni/current`，
+模型权重位于 `storage/models/nous/speech`。引擎库与生产依赖准备使用同一固定版本。
 
 模型自定义架构 `MossTranscribeDiarizeForConditionalGeneration`(trust_remote_code),
 prod vLLM registry 不认 → 不能走既有 vLLM 直引擎路径,故走 SGLang Omni 独立服务。
@@ -61,27 +48,13 @@ POST /v1/audio/transcriptions                  → OpenAI 兼容转写
 生产无影响:backend 的 `_ffmpeg_to_wav16k` 在调本服务前已把上传音频归一化成 16k/mono WAV,
 微服务只见规范 WAV。手工 curl 测试也必须先转好 16k WAV(仓库 `assets/voices/*.wav` 是现成的)。
 
-## 搭建(一次性 / 重建 prod 检出时)
+## 准备运行环境
 
-```bash
-# 1. 下模型(若没下)
-modelscope download --model MOSS/MOSS-Transcribe-Diarize \
-  --local_dir $MODELS_ROOT/nous/speech/MOSS-Transcribe-Diarize
-# 2. 建独立 venv + 装 sglang-omni + 补 CUDA 工具链(~9.8GB;幂等,可重跑)
-./infra/moss-asr/setup.sh
-# 3. 装 + 起 systemd unit
-sudo cp infra/systemd/nous-moss-asr.service /etc/systemd/system/
-sudo systemctl daemon-reload && sudo systemctl enable --now nous-moss-asr
-# 4. 自检
-curl -s http://127.0.0.1:8003/health
-curl -s -X POST http://127.0.0.1:8003/v1/audio/transcriptions \
-  -F model=moss-transcribe-diarize \
-  -F file=@assets/voices/default_zh_female.wav \
-  -F response_format=verbose_json | head
-```
+在引擎库选择 SGLang Omni 并安装生产固定版本，或执行
+`./infra/bootstrap.sh --stage deps`。后端部署会先验证 CLI 和模块导入。
+生产配置见 `moss_config.yaml`，模型由 Nous Engine 加载。
 
-`.venv/`、`sglang-omni/`(clone,setup.sh 钉死 commit)、`logs/` 都 gitignore;每检出一份重跑
-`setup.sh`。GPU 钉 index0 的 **Pro 5000**(UUID `GPU-f4334111-…`,硬编码在**四处**,
+GPU 钉 index0 的 **Pro 5000**(UUID `GPU-f4334111-…`,硬编码在**四处**,
 改一处要四处同步:
 `backend/configs/models.d/moss_transcribe_diarize.yaml` 的 `params.gpu_uuid` ← **生产真相源**、
 `start_serve.sh`、退役 unit `infra/systemd/nous-engine-moss-asr.service`、
@@ -94,4 +67,4 @@ curl -s -X POST http://127.0.0.1:8003/v1/audio/transcriptions \
 (Arc 2 后 MOSS 是 backend 的子进程,不再有自己的 unit)。
 
 `start_spike_serve.sh` / `moss_spike_config.yaml` / `SPIKE.md` 是 PR-0 spike 遗留,保留在 git
-作参考;生产走 `start_serve.sh` + `moss_config.yaml`。
+作参考。生产由后端加载 `moss_config.yaml`。

@@ -20,9 +20,11 @@
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VENV="$DIR/.venv"
+RUNTIME="${NOUS_OMNI_RUNTIME_DIR:?请通过引擎库或 bootstrap.sh --stage deps 安装}"
+VENV="$RUNTIME/.venv"
 PY="$VENV/bin/python"
-CLONE="$DIR/sglang-omni"
+CLONE="$RUNTIME/sglang-omni"
+mkdir -p "$RUNTIME"
 
 # PR-0 spike 钉死的 sglang-omni commit(experimental,API 会漂;固定住 blast radius)。
 SGLANG_OMNI_COMMIT="f916b86cb324f21d479e798ad36e2a992cfd010a"
@@ -62,13 +64,7 @@ git -C "$CLONE" checkout --quiet "$SGLANG_OMNI_COMMIT"
 echo "    HEAD = $(git -C "$CLONE" rev-parse HEAD)"
 
 echo "==> 3/5 装 sglang-omni(editable,~9.8GB:torch+cu130 / sglang / flashinfer 全家)"
-# 中断拷贝会把 z3_solver 半个 wheel 混进 uv 缓存(RECORD 不匹配 .tmp),重装即炸;spike 实测
-# `uv cache clean z3-solver` 清掉即可。故 install 失败先清该缓存再重试一次,不行才真失败。
-if ! ( cd "$CLONE" && uvpip -e . ); then
-  echo "    !! install 失败,清 z3-solver 缓存后重试一次(spike 已知坑)。"
-  uv cache clean z3-solver || true
-  ( cd "$CLONE" && uvpip -e . )
-fi
+( cd "$CLONE" && uvpip -e . )
 
 echo "==> 4/5 CUDA 编译链钉到同一 minor=13.3(nvcc/nvvm/crt/runtime;sm_86 fused_rope JIT 要)"
 # 关键坑(PR-0 主循环真机调通,现编 kernel 能过、serve 起得来的唯一配方):
@@ -97,16 +93,11 @@ ln -sfn lib "$CU13/lib64"
 ln -sfn libcudart.so.13 "$CU13/lib/libcudart.so"
 echo "    软链: $CU13/lib64 -> lib ; $CU13/lib/libcudart.so -> libcudart.so.13"
 
-# 刚改了 CUDA 版本 → 清半成品 JIT 缓存,免得 stale kernel 毒化首次冷启(主循环验)。
-rm -rf "$HOME/.cache/flashinfer" "$HOME/.cache/tvm-ffi"
-
-echo "==> 5/5 自检:导入 sglang_omni + CUDA 可见"
-CUDA_HOME="$CU13" PATH="$VENV/bin:$CU13/bin:$PATH" LD_LIBRARY_PATH="$CU13/lib:${LD_LIBRARY_PATH:-}" "$PY" - <<'PY'
+echo "==> 5/5 自检:导入 sglang_omni"
+CUDA_VISIBLE_DEVICES="" CUDA_HOME="$CU13" PATH="$VENV/bin:$CU13/bin:$PATH" LD_LIBRARY_PATH="$CU13/lib:${LD_LIBRARY_PATH:-}" "$PY" - <<'PY'
 import sglang_omni  # noqa: F401
 import torch
-print("sglang_omni import OK, torch", torch.__version__,
-      "cuda_available=", torch.cuda.is_available(),
-      "n_gpu=", torch.cuda.device_count())
+print("sglang_omni import OK, torch", torch.__version__)
 PY
 
 echo "==> 完成。模型需先下(若没下):"

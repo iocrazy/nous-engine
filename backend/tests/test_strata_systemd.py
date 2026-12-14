@@ -64,7 +64,7 @@ def test_strata_unit_is_isolated_and_not_enabled_by_installer():
     assert "--host 0.0.0.0" not in unit
     assert "KillMode=control-group" in unit
     assert "MemoryMax=72G" in unit
-    assert "WorkingDirectory=/media/heygo/program/projects-code/github-repos/Strata" in unit
+    assert "WorkingDirectory=/media/heygo/program/apps/nous-engine/runtimes/strata/current" in unit
     assert "nous-engine-strata@.service" in install
     services_line = next(line for line in install.splitlines() if line.startswith("SERVICES="))
     assert "strata" not in services_line

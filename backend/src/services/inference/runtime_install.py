@@ -16,10 +16,14 @@ import httpx
 
 from src.config import get_settings
 
-_VERSION = re.compile(r"v(\d+)\.(\d+)\.(\d+)")
+_VERSION = re.compile(r"v(\d+)\.(\d+)\.(\d+)(?:\.post\d+)?")
 _MIN_BASALT = (0, 7, 3)
 VLLM_BASELINE = "v0.28.0"
 _API = "https://api.github.com/repos/jesdga95/basalt/releases"
+
+
+def runtime_path(runtime_id: str) -> Path:
+    return Path(get_settings().NOUS_RUNTIME_ROOT) / runtime_id
 
 
 @dataclass(frozen=True)
@@ -41,7 +45,7 @@ class RuntimeInstaller:
 
     @property
     def root(self) -> Path:
-        return Path(get_settings().NOUS_RUNTIME_ROOT) / self.id
+        return runtime_path(self.id)
 
     def selected_directory(self) -> Path:
         path = self.root / "current"
@@ -70,15 +74,45 @@ class RuntimeInstaller:
             if self.installed() == release.version:
                 return
             target = root / release.version
-            if not (target / ".nous-installed").is_file():
-                if target.exists():
-                    shutil.rmtree(target)
-                self.prepare(target, release)
-                (target / ".nous-installed").touch()
+            self._prepare_version(target, release)
             with tempfile.TemporaryDirectory(dir=root) as tmp:
                 link = Path(tmp) / "current"
                 link.symlink_to(release.version, target_is_directory=True)
                 link.replace(root / "current")
+
+    def locked(self) -> bool:
+        try:
+            with (self.root / ".runtime.lock").open() as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except FileNotFoundError:
+            return False
+        except BlockingIOError:
+            return True
+        return False
+
+    def _prepare_version(self, target: Path, release: RuntimeRelease) -> None:
+        if not (target / ".nous-installed").is_file():
+            if target.exists():
+                shutil.rmtree(target)
+            self.prepare(target, release)
+            (target / ".nous-installed").touch()
+
+    def _pypi_release(
+        self, version: str | None, minimum: tuple[int, int, int],
+    ) -> RuntimeRelease:
+        if version is not None and not _VERSION.fullmatch(version):
+            raise ValueError("版本须为 vX.Y.Z")
+        suffix = f"/{version[1:]}" if version else ""
+        response = httpx.get(f"https://pypi.org/pypi/{self.id}{suffix}/json", timeout=10)
+        response.raise_for_status()
+        info = response.json()
+        tag = f"v{info['info']['version']}"
+        match = _VERSION.fullmatch(tag)
+        if not match or (version and version != tag) or tuple(map(int, match.groups())) < minimum:
+            raise RuntimeError(f"{self.name} 版本不符合当前支持范围")
+        if not any(asset["packagetype"] == "bdist_wheel" and not asset["yanked"] for asset in info["urls"]):
+            raise RuntimeError(f"PyPI 上没有该版本的可用 {self.name} wheel")
+        return RuntimeRelease(tag)
 
     @staticmethod
     def _environment() -> dict[str, str]:
@@ -176,19 +210,7 @@ class VLLMInstaller(RuntimeInstaller):
     executable = ".venv/bin/python"
 
     def release(self, version: str | None = None) -> RuntimeRelease:
-        if version is not None and not _VERSION.fullmatch(version):
-            raise ValueError("版本须为 vX.Y.Z")
-        suffix = f"/{version[1:]}" if version else ""
-        response = httpx.get(f"https://pypi.org/pypi/vllm{suffix}/json", timeout=10)
-        response.raise_for_status()
-        info = response.json()
-        tag = f"v{info['info']['version']}"
-        match = _VERSION.fullmatch(tag)
-        if not match or (version and version != tag) or tuple(map(int, match.groups())) < (0, 28, 0):
-            raise RuntimeError("Nous Engine 需要 vLLM v0.28.0 或更新的正式版本")
-        if not any(asset["packagetype"] == "bdist_wheel" and not asset["yanked"] for asset in info["urls"]):
-            raise RuntimeError("PyPI 上没有该版本的可用 vLLM wheel")
-        return RuntimeRelease(tag)
+        return self._pypi_release(version, minimum=(0, 28, 0))
 
     def prepare(self, destination: Path, release: RuntimeRelease) -> None:
         destination.mkdir()
@@ -207,5 +229,97 @@ class VLLMInstaller(RuntimeInstaller):
         self._run(destination, env, str(destination / self.executable), "-I", "-c", check, expected[1:])
 
 
+class SGLangInstaller(RuntimeInstaller):
+    id = "sglang"
+    name = "SGLang"
+    executable = ".venv/bin/python"
+
+    def release(self, version: str | None = None) -> RuntimeRelease:
+        return self._pypi_release(version, minimum=(0, 5, 12))
+
+    def prepare(self, destination: Path, release: RuntimeRelease) -> None:
+        destination.mkdir()
+        env = self._environment()
+        self._run(destination, env, "uv", "venv", "--python", "3.12", ".venv")
+        self._run(destination, env, "uv", "pip", "install", "--python", self.executable,
+                  f"sglang=={release.version[1:]}")
+        check = "from importlib.metadata import version; import sys; assert version('sglang') == sys.argv[1]"
+        self._run(destination, env, str(destination / self.executable), "-I", "-c", check, release.version[1:])
+
+
+class SGLangOmniInstaller(RuntimeInstaller):
+    id = "sglang-omni"
+    name = "SGLang Omni"
+    executable = ".venv/bin/sgl-omni"
+    provisioning_label = "生产固定版本"
+
+    def release(self, version: str | None = None) -> RuntimeRelease:
+        pinned = "v0.1.0"
+        if version not in (None, pinned):
+            raise ValueError(f"SGLang Omni 的生产配置要求 {pinned}")
+        return RuntimeRelease(pinned)
+
+    def prepare(self, destination: Path, release: RuntimeRelease) -> None:
+        destination.mkdir()
+        script = Path(__file__).resolve().parents[4] / "infra/moss-asr/setup.sh"
+        env = {**self._environment(), "NOUS_OMNI_RUNTIME_DIR": str(destination)}
+        self._run(destination, env, "bash", str(script))
+        self.verify(destination)
+
+    def verify(self, destination: Path) -> None:
+        if not (destination / self.executable).is_file():
+            raise RuntimeError("SGLang Omni 缺失，请在引擎库安装或执行 bootstrap.sh --stage deps")
+        env = {**self._environment(), "CUDA_VISIBLE_DEVICES": ""}
+        self._run(destination, env, str(destination / ".venv/bin/python"),
+                  "-I", "-c", "import sglang_omni")
+
+
+class PreparedRuntimeInstaller(RuntimeInstaller):
+    executable = ".venv/bin/python"
+    provisioning_label = "由部署流程准备版本"
+    provisioning = "prepared"
+
+    def __init__(self, runtime_id: str, name: str, required_file: str):
+        self.id = runtime_id
+        self.name = name
+        self.required_file = required_file
+
+    def _is_prepared(self, path: Path) -> bool:
+        return (
+            (path / ".nous-prepared").is_file()
+            and (path / self.executable).is_file()
+            and (path / self.required_file).is_file()
+        )
+
+    def release(self, version: str | None = None) -> RuntimeRelease:
+        if version is not None:
+            if not _VERSION.fullmatch(version) or not self._is_prepared(self.root / version):
+                raise ValueError(f"{self.name} {version} 尚未准备")
+            return RuntimeRelease(version)
+        candidates = []
+        for path in self.root.glob("v*"):
+            match = _VERSION.fullmatch(path.name)
+            if match and self._is_prepared(path):
+                post = path.name.partition(".post")[2]
+                candidates.append((tuple(map(int, match.groups())) + (int(post) if post else -1,), path.name))
+        if not candidates:
+            raise RuntimeError(f"{self.name} 暂无已准备的版本")
+        return RuntimeRelease(max(candidates)[1])
+
+    def _prepare_version(self, target: Path, release: RuntimeRelease) -> None:
+        if not self._is_prepared(target):
+            raise RuntimeError(f"{self.name} {release.version} 尚未准备")
+
+
 VLLM_RUNTIME = VLLMInstaller()
-INSTALLERS = {installer.id: installer for installer in (BasaltInstaller(), VLLM_RUNTIME)}
+SGLANG_RUNTIME = SGLangInstaller()
+SGLANG_OMNI_RUNTIME = SGLangOmniInstaller()
+COMFYUI_RUNTIME = PreparedRuntimeInstaller("comfyui", "ComfyUI", "main.py")
+STRATA_RUNTIME = PreparedRuntimeInstaller("strata", "Strata", "engine/strata")
+INSTALLERS = {
+    installer.id: installer
+    for installer in (
+        BasaltInstaller(), VLLM_RUNTIME, SGLANG_RUNTIME, SGLANG_OMNI_RUNTIME,
+        STRATA_RUNTIME, COMFYUI_RUNTIME,
+    )
+}

@@ -14,10 +14,7 @@ Basalt 和 vLLM 的版本化程序分别放在 `/media/heygo/program/apps/nous-e
 部署时会为缺少独立 vLLM 环境的主机准备 v0.28.0，并且在重启后端前校验该环境。
 引擎库可以从 PyPI 安装后续 vLLM 正式版本。新进程使用所选版本目录，模型卡展示运行版本。
 
-ComfyUI 生产程序及自定义节点可纳入同一目录树的 `runtimes/comfyui`。现有 sidecar
-从 `projects-code/github-repos/ComfyUI` 启动，输出写入 `/media/heygo/storage/output/comfyui`。
-迁移需要在目标目录重建 Python 环境，保留模型搜索路径和自定义节点，核对 GPU UUID、8888
-端口及内网访问。切换由独立的维护窗口完成。
+其他运行时的目录、准备方式和版本管理见 [统一运行时目录](../infra/PROD_CHECKOUT.md)。
 
 ## 首次部署
 

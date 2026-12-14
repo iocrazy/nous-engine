@@ -10,7 +10,6 @@ import json as _json
 import logging
 import os
 import subprocess
-import sys
 import threading
 import time
 import urllib.parse
@@ -36,6 +35,7 @@ from src.services.inference.base import (
     TextRequest,
     UsageMeter,
 )
+from src.services.inference.runtime_install import SGLANG_RUNTIME
 from src.utils.constants import ALLOWED_LLM_HOSTS
 
 logger = logging.getLogger(__name__)
@@ -52,6 +52,7 @@ class SGLangAdapter(InferenceAdapter):
 
     runtime_id = "sglang"
     runtime_name = "SGLang"
+    runtime_version: str | None = None
     modality = MediaModality.TEXT
     estimated_vram_mb = 0
     # 接受 manager 传下来的 GPU 组(张量并行)。见 InferenceAdapter.supports_gpu_group。
@@ -231,8 +232,9 @@ class SGLangAdapter(InferenceAdapter):
             model_path = str(self.model_path)
 
         # Build SGLang command — let SGLang auto-manage memory allocation
+        runtime = SGLANG_RUNTIME.selected_directory()
         cmd = [
-            sys.executable, "-m", "sglang.launch_server",
+            str(runtime / SGLANG_RUNTIME.executable), "-m", "sglang.launch_server",
             "--model-path", model_path,
             "--port", str(port),
             "--context-length", str(max_model_len),
@@ -246,6 +248,10 @@ class SGLangAdapter(InferenceAdapter):
 
         # Environment
         env = dict(os.environ)
+        for key in ("PYTHONHOME", "PYTHONPATH"):
+            env.pop(key, None)
+        env["VIRTUAL_ENV"] = str(runtime / ".venv")
+        env["PATH"] = f"{runtime / '.venv/bin'}{os.pathsep}{os.environ.get('PATH', os.defpath)}"
         env["NO_PROXY"] = "localhost,127.0.0.1"
         _cache_root = str(Path(settings.LOCAL_MODELS_PATH) / ".cache")
         env["TORCH_HOME"] = str(Path(_cache_root) / "torch")
@@ -258,14 +264,18 @@ class SGLangAdapter(InferenceAdapter):
             cmd, "SGLang",
         )
 
-        self._process = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            env=env,
-            start_new_session=True,
-        )
+        try:
+            self._process = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                env=env,
+                start_new_session=True,
+            )
+        except FileNotFoundError as exc:
+            raise RuntimeError("SGLang 独立运行时未安装，请在引擎库安装") from exc
+        self.runtime_version = runtime.name if runtime.name != "current" else None
         self._managed = True
         # 启动后台抽干线程(daemon),防 stdout PIPE 填满死锁。
         self._stdout_tail.clear()

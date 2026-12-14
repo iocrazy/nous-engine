@@ -35,14 +35,14 @@ Environment=CUDA_DEVICE_ORDER=PCI_BUS_ID
 # 于 2026-08-11 经用户确认解决,infra/gpu/README.md 留档只供复发排查。
 Environment=CUDA_VISIBLE_DEVICES=GPU-d24ed424-5712-55e9-9b95-77d997ac80dc
 # 现成 ComfyUI 安装(v0.31.0, 自带 .venv)
-WorkingDirectory=/media/heygo/program/apps/nous-engine/runtimes/comfyui
+WorkingDirectory=/media/heygo/program/apps/nous-engine/runtimes/comfyui/current
 # 参数与用户手动启动习惯完全一致(8888 供 IC 直连 + nous 桥;output 落 cache 盘)
 # 内网地址来自单一真相源 infra/network.env —— 换网只改那个文件。
 # **没有 `-` 前缀是故意的**:文件缺失时 systemd 直接让本单元启动失败(fail-closed)。
 # 若写成 `-` 容错,NOUS_COMFY_LISTEN 会展开成空串 → `--listen ` 空地址 →
 # ComfyUI 可能当通配符绑全网卡,而它零鉴权。宁可起不来,也不能悄悄全开。
 EnvironmentFile=/media/heygo/program/apps/nous-engine/server/infra/network.env
-ExecStart=/media/heygo/program/apps/nous-engine/runtimes/comfyui/.venv/bin/python main.py --input-directory /media/heygo/storage/nous/comfyui/input --user-directory /media/heygo/storage/nous/comfyui/user --output-directory /media/heygo/storage/output/comfyui --listen ${NOUS_COMFY_LISTEN} --port 8888
+ExecStart=/usr/bin/flock --no-fork --shared --nonblock /media/heygo/program/apps/nous-engine/runtimes/comfyui/.runtime.lock /media/heygo/program/apps/nous-engine/runtimes/comfyui/current/.venv/bin/python main.py --input-directory /media/heygo/storage/nous/comfyui/input --user-directory /media/heygo/storage/nous/comfyui/user --output-directory /media/heygo/storage/output/comfyui --listen ${NOUS_COMFY_LISTEN} --port 8888
 # 开机时 Tailscale 可能比本单元晚拿到地址,bind 失败 → 这里重试到网卡就绪。
 Restart=on-failure
 RestartSec=5

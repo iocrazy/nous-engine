@@ -69,12 +69,25 @@ case "${1:-install}" in
       bad "请在已准备依赖、环境配置和前端产物的生产目录中安装单元"
       exit 1
     }
+    for runtime_check in check-vllm check-sglang-omni check-tts-sources; do
+      if ! (cd "$backend_dir" && runuser -u heygo -- "$backend_dir/.venv/bin/python" -m src.services.runtime_setup "$runtime_check"); then
+        bad "推理环境尚未就绪: $runtime_check"
+        exit 1
+      fi
+    done
     if svc_active nous-engine-comfyui.service || systemctl is-enabled --quiet nous-engine-comfyui.service; then
       comfy_dir="$(sed -n 's/^WorkingDirectory=//p' "$SCRIPT_DIR/nous-engine-comfyui.service")"
       [[ -x "$comfy_dir/.venv/bin/python" && -r "$comfy_dir/main.py" &&
          -r "$comfy_dir/extra_model_paths.yaml" && -d /media/heygo/storage/nous/comfyui/user &&
          -d /media/heygo/storage/nous/comfyui/input ]] || {
         bad "ComfyUI 新目录尚未就绪，请先完成生产目录准备"
+        exit 1
+      }
+    fi
+    if compgen -G '/etc/nous-engine/strata/*.env' >/dev/null; then
+      strata_dir="$(sed -n 's/^WorkingDirectory=//p' "$SCRIPT_DIR/nous-engine-strata@.service")"
+      [[ -x "$strata_dir/.venv/bin/python" && -x "$strata_dir/engine/strata" ]] || {
+        bad "Strata 已有实例，需先准备新运行环境"
         exit 1
       }
     fi
@@ -156,6 +169,10 @@ case "${1:-install}" in
     install -d -m 0755 -o root -g root "$PRIV_LIBDIR"
     install -m 0755 -o root -g root "$SCRIPT_DIR/strata-control" "$PRIV_LIBDIR/strata-control"
     install -d -m 0755 -o root -g root /etc/nous-engine/strata
+    for env_file in /etc/nous-engine/strata/*.env; do
+      [[ -f "$env_file" ]] || continue
+      sed -i 's|^STRATA_CONFIG=/media/heygo/program/projects-code/repos/nous-engine/infra/strata/|STRATA_CONFIG=/media/heygo/program/apps/nous-engine/server/infra/strata/|' "$env_file"
+    done
     install -m 0755 -o root -g root "$SCRIPT_DIR/basalt-control" "$PRIV_LIBDIR/basalt-control"
     install -d -m 0755 -o root -g root /etc/nous-engine/basalt
     for config in "$SCRIPT_DIR"/../basalt/*.json; do

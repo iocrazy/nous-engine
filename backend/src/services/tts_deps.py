@@ -15,6 +15,9 @@ import logging
 import shutil
 import sys
 from dataclasses import dataclass
+from pathlib import Path
+
+from src.config import get_settings
 
 logger = logging.getLogger(__name__)
 
@@ -39,14 +42,14 @@ _MANIFEST: dict[str, EngineDeps] = {
     "cosyvoice2": EngineDeps(
         engine="cosyvoice2",
         probe_module="cosyvoice",
-        pip_specs=("git+https://github.com/FunAudioLLM/CosyVoice.git",),
-        note="重型依赖（含 conformer / matcha-tts），首次安装可能 5-10 分钟",
+        pip_specs=(),
+        note="使用生产目录的 CosyVoice 源码快照",
     ),
     "indextts2": EngineDeps(
         engine="indextts2",
         probe_module="indextts",
-        pip_specs=("git+https://github.com/index-tts/index-tts.git",),
-        note="官方 README 推荐用 uv pip install -e；这里走 git 直装",
+        pip_specs=(),
+        note="使用生产目录的 IndexTTS 源码快照",
     ),
     "qwen3_tts_base": EngineDeps(
         engine="qwen3_tts_base",
@@ -102,6 +105,10 @@ def is_installed(engine: str) -> bool:
     dep = _MANIFEST.get(engine)
     if dep is None:
         return False
+    if engine in {"cosyvoice2", "indextts2"}:
+        settings = get_settings()
+        repo = settings.COSYVOICE_REPO_PATH if engine == "cosyvoice2" else settings.INDEXTTS_REPO_PATH
+        return (Path(repo) / dep.probe_module).is_dir()
     if not dep.pip_specs and dep.probe_module == "transformers":
         # transformers is a hard core dep — assume present
         return importlib.util.find_spec("transformers") is not None

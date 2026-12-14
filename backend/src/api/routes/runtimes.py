@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 
 from src.api.deps_admin import require_admin
 from src.api.response_cache import invalidate
+from src.services.inference.runtime_catalog import runtime_overview
 from src.services.inference.runtime_install import INSTALLERS
 
 router = APIRouter(prefix="/api/v1/runtimes", dependencies=[Depends(require_admin)])
@@ -16,16 +17,12 @@ _tasks: set[asyncio.Task] = set()
 
 
 class InstallBody(BaseModel):
-    version: str = Field(max_length=32, pattern=r"^v[0-9]+\.[0-9]+\.[0-9]+$")
+    version: str = Field(max_length=32, pattern=r"^v[0-9]+\.[0-9]+\.[0-9]+(?:\.post[0-9]+)?$")
 
 
 @router.get("")
 def runtime_status():
-    return [
-        {"id": key, "name": installer.name, "installed_version": installer.installed(),
-         "job": _jobs.get(key)}
-        for key, installer in INSTALLERS.items()
-    ]
+    return [{**entry, "job": _jobs.get(entry["id"])} for entry in runtime_overview()]
 
 
 @router.get("/{runtime}/latest")
