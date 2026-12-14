@@ -7,9 +7,9 @@ BindsTo=nous-engine-backend.service
 Type=simple
 User=heygo
 Group=heygo
-WorkingDirectory=/media/heygo/storage/models/nous/runtime/basalt
+WorkingDirectory=/media/heygo/program/apps/nous-engine/runtimes/basalt
 Environment=CUDA_DEVICE_ORDER=PCI_BUS_ID
-Environment=LD_LIBRARY_PATH=/media/heygo/storage/models/nous/runtime/basalt/current/cuda-libs
+Environment=LD_LIBRARY_PATH=/media/heygo/program/apps/nous-engine/runtimes/basalt/current/cuda-libs
 ExecStart=/usr/bin/flock -s -n .runtime.lock current/bin/basalt serve --config /etc/nous-engine/basalt/%i.json --host 127.0.0.1
 KillMode=control-group
 TimeoutStopSec=90

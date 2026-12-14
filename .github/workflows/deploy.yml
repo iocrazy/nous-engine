@@ -44,7 +44,7 @@ jobs:
     runs-on: [nous-engine-prod]
     timeout-minutes: 45
     env:
-      PROD: /media/heygo/program/projects-code/repos/nous-engine
+      PROD: /media/heygo/program/apps/nous-engine/server
       SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
     steps:
       # 只为拿到「正在被上线那一版」的 guard/deploy.sh(与 ship.sh 同理:不执行生产检出里
@@ -56,6 +56,10 @@ jobs:
       - name: master 已前进则跳过
         id: stale
         run: |
+          [[ -f "$PROD/.nous-production" ]] ||
+            { echo "::error::生产目录尚未准备，请按 infra/PROD_CHECKOUT.md 切换"; exit 1; }
+          [[ "$(systemctl show -p WorkingDirectory --value nous-engine-backend)" == "$PROD/backend" ]] ||
+            { echo "::error::后端单元尚未指向新运行目录"; exit 1; }
           git -C "$PROD" fetch -q origin master
           latest="$(git -C "$PROD" rev-parse origin/master)"
           if [[ "$latest" != "$SHA" ]]; then

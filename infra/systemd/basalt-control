@@ -9,7 +9,7 @@ fi
 unit="nous-engine-basalt@$2.service"
 case "$1" in
   start)
-    [[ -r "/etc/nous-engine/basalt/$2.json" && -x /media/heygo/storage/models/nous/runtime/basalt/current/bin/basalt ]] || {
+    [[ -r "/etc/nous-engine/basalt/$2.json" && -x /media/heygo/program/apps/nous-engine/runtimes/basalt/current/bin/basalt ]] || {
       echo "Basalt runtime or instance configuration is missing" >&2
       exit 78
     }

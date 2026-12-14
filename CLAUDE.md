@@ -42,6 +42,7 @@ The UI route `/api-keys` is the React Router path users see; the backend endpoin
   或生产机上直接 `./infra/deploy.sh`。
 - **Python 3.13.14**(`.python-version`,2026-09-09 起;CI/生产/开发机统一)。生产 `.venv` 只装
   `--extra inference`(出图走 ComfyUI 桥,仓库已无 diffusers 依赖)。
+  vLLM 和 Basalt 的版本环境位于 `NOUS_RUNTIME_ROOT`。部署脚本在重启前校验 vLLM 当前版本。
   **uv 的 venv 目录绝不能 `mv` 改名**:`bin/*` 入口脚本是绝对路径 shebang,改名后 `bin/uvicorn`
   ENOENT、unit 起不来(2026-09-09 生产停 4.5 分钟)。要换 venv 就在最终路径 `rm -rf .venv &&
   uv sync --extra inference`(轮子全在缓存,秒级);deploy.sh 重启前会跑 `uv run uvicorn

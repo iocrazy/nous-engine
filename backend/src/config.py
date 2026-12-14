@@ -47,6 +47,8 @@ class Settings(BaseSettings):
             self.INDEXTTS_REPO_PATH = str(repo / r["repos"]["indextts"])
         return self
 
+    NOUS_RUNTIME_ROOT: str = "/media/heygo/program/apps/nous-engine/runtimes"
+
     VLLM_BASE_URL: str = "http://localhost:8100"
     VL_MODEL: str = "Qwen2.5-VL-7B-Instruct"  # default model for /api/v1/understand
 

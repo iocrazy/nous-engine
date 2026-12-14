@@ -347,4 +347,4 @@ def test_deploy_sh_exercises_uvicorn_entrypoint_before_restart():
     assert "uvicorn --version" in before, (
         "deploy.sh 重启前没验证 uvicorn 入口脚本能执行"
     )
-    assert "import vllm" in before, "原有的 import vllm 校验不能被顺手删掉"
+    assert "runtime_setup ensure-vllm" in before, "独立 vLLM 环境必须在重启前校验"

@@ -8,7 +8,7 @@ Before=nous-engine-backend.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/media/heygo/program/projects-code/repos/nous-engine/infra/gpu/nous-gpu-guard.sh
+ExecStart=/media/heygo/program/apps/nous-engine/server/infra/gpu/nous-gpu-guard.sh
 StandardOutput=journal
 StandardError=journal
 

@@ -5,12 +5,25 @@ Basalt 的官方 GitHub Releases。Nous Engine 校验 SHA-256、在独立目录�
 并在成功后切换当前版本。模型运行时持有共享锁，升级前需卸载所有 Basalt 模型。模型卡显示
 运行时名称以及已加载实例报告的版本。
 
+## 程序和权重目录
+
+Basalt 和 vLLM 的版本化程序分别放在 `/media/heygo/program/apps/nous-engine/runtimes/basalt`
+和 `/media/heygo/program/apps/nous-engine/runtimes/vllm`。运行时的安装目录由
+`NOUS_RUNTIME_ROOT` 指定。模型权重位于独立模型库 `/media/heygo/storage/models/nous/llm`。
+
+部署时会为缺少独立 vLLM 环境的主机准备 v0.28.0，并且在重启后端前校验该环境。
+引擎库可以从 PyPI 安装后续 vLLM 正式版本。新进程使用所选版本目录，模型卡展示运行版本。
+
+ComfyUI 生产程序及自定义节点可纳入同一目录树的 `runtimes/comfyui`。现有 sidecar
+从 `projects-code/github-repos/ComfyUI` 启动，输出写入 `/media/heygo/storage/output/comfyui`。
+迁移需要在目标目录重建 Python 环境，保留模型搜索路径和自定义节点，核对 GPU UUID、8888
+端口及内网访问。切换由独立的维护窗口完成。
+
 ## 首次部署
 
 使用仓库的 systemd 安装流程安装 Basalt 模板单元、受限控制 helper 和首个模型的配置。
 已有部署只需由运维安装对应的新文件并执行 daemon-reload。模板单元由引擎库按需启动，
-无需开机启用。Basalt 运行目录默认为 `/media/heygo/storage/models/nous/runtime/basalt`。
-更改模型根目录时同步调整 systemd 模板、控制 helper 和实例配置。
+无需开机启用。修改运行时根目录时同步调整 Basalt systemd 模板和控制 helper。修改模型根目录时同步调整实例配置。
 
 首个模型为 Shockem Qwen4-35B-A3B Uncensored NVFP4。实例配置位于
 `infra/basalt/qwen4-35b-a3b.json`，对应 `models.d/qwen4_35b_a3b_uncensored_basalt.yaml`。

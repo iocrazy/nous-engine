@@ -51,12 +51,11 @@ fi
 export PATH="$HOME/.local/bin:$PATH"
 
 # ---------- 1. 同步 master(只在专用生产检出)----------
-# 生产与 dev 检出分离(2026-06-21):systemd 指向专用 nous-prod 检出,dev session 各用
-# 自己的 worktree,谁都不碰生产。生产检出 detached、只读、deploy 专用 → fetch + reset
-# --hard 同步到 origin/master(gitignore 的 .env/dist/node_modules 不受影响)。
-# .nous-production 标记防呆:dev 检出误跑 deploy.sh 会被 reset --hard 卷走未提交改动 → 直接拒绝。
 step "同步到 origin/master"
-[[ -f "$REPO/.nous-production" ]] || die "不在专用生产检出(缺 .nous-production 标记)。生产部署只在 nous-prod 跑;dev 改动走 PR→CI→master 后,在 nous-prod 里 ./infra/deploy.sh。"
+[[ -f "$REPO/.nous-production" ]] || die "缺 .nous-production 标记，请在生产检出执行。"
+served_backend="$(systemctl show -p WorkingDirectory --value nous-engine-backend.service)" ||
+  die "无法读取后端单元的运行目录。"
+[[ "$served_backend" == "$REPO/backend" ]] || die "后端单元未指向 $REPO/backend，请先完成生产目录切换。"
 git fetch origin master -q || die "git fetch 失败。"
 # 脏树守卫(2026-09-07 安全审查):`reset --hard` 会**不吭一声**丢掉生产机上的本地改动
 # (就地调过的 models.d/*.yaml 之类)。本仓库别处都是 fail-loud(dist 时间戳校验、
@@ -73,17 +72,12 @@ fi
 git reset --hard origin/master || die "git reset --hard origin/master 失败。"
 ok "已同步到 $(git rev-parse --short HEAD)"
 
-# ---------- 1b. 后端 venv 同步(必带 --extra inference)----------
-# 2026-06-21 真机踩:专用生产检出 nous-prod 的 .venv 若用裸 `uv sync` 建,只装 API server
-# 包(fastapi/sqlalchemy),**缺 vllm/torch/safetensors/transformers** → backend 能起、API 能跑,
-# 但常驻模型 spawn vLLM 时 `ModuleNotFoundError: No module named 'vllm'` → 全失败、UI 卡
-# 「系统启动中 · 模型加载 0/N」。每次发版都同步 venv:既让 venv 跟代码一致(拉到的新依赖),
-# 又确保 inference extra 一直在。uv 在 venv 已最新时几乎瞬返(只对账 lock),发版常态零成本。
-step "后端 venv 同步(--extra inference)"
+step "同步后端环境与独立 vLLM 运行时"
 cd "$REPO/backend"
-uv sync --extra inference || die "uv sync --extra inference 失败 —— venv 没对齐,中止(否则常驻模型会 0/N)。"
-uv run python -c 'import vllm' 2>/dev/null || die "venv 同步后仍 import vllm 失败 —— inference extra 没装上,中止(否则常驻模型 spawn vLLM 会崩)。"
-# 再验 unit 真正执行的那个入口(ExecStart 是 `uv run uvicorn …`)。上面那条走的是 bin/python
+uv sync --extra inference || die "后端环境同步失败，停止部署。"
+uv run --no-sync python -m src.services.runtime_setup ensure-vllm ||
+  die "独立 vLLM 环境校验失败，停止部署。"
+# 再验 unit 真正执行的那个入口(ExecStart 是 `uv run uvicorn …`)。bin/python
 # 符号链接,验不出 bin/uvicorn 这种入口脚本坏没坏 —— 2026-09-09 真踩:venv 目录被改名,
 # uv 写的绝对路径 shebang 全部失效,`import vllm` 照样过,重启后 unit 一直 ENOENT 起不来,
 # 生产停了 4.5 分钟。这里先跑一遍,坏了就在重启**之前** fail-loud。

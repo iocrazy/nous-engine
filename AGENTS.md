@@ -3,9 +3,11 @@
 项目知识(架构、GPU 放置、测试约定、部署流程)统一写在 [`CLAUDE.md`](CLAUDE.md),动手前先读它。
 本文件只列**硬规矩**。
 
-## 这个目录是生产检出
+## 生产检出与运行目录
 
-`/media/heygo/program/projects-code/repos/nous-engine` 就是 systemd 直接运行的那份代码:
+以 systemd 的 WorkingDirectory 为准。迁移完成后，生产后端使用
+`/media/heygo/program/apps/nous-engine/server`，ComfyUI 使用
+`/media/heygo/program/apps/nous-engine/runtimes/comfyui`。切换前仍保护原生产检出：
 - 后端 `nous-engine-backend.service`(:8000),serve `frontend/dist/`
 - ComfyUI sidecar `nous-engine-comfyui.service`(:8888,钉 Pro 6000,地址见 `infra/network.env`)
 

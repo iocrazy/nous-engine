@@ -62,6 +62,22 @@ case "${1:-install}" in
 
     # ── 1. 单元文件 ──────────────────────────────────────────────────────
     step "安装 systemd 单元 → $TARGET"
+    backend_dir="$(sed -n 's/^WorkingDirectory=//p' "$SCRIPT_DIR/nous-engine-backend.service")"
+    [[ "$(realpath "$SCRIPT_DIR/../..")/backend" == "$backend_dir" &&
+       -x "$backend_dir/.venv/bin/python" && -f "$backend_dir/.env" &&
+       -f "$backend_dir/../frontend/dist/index.html" ]] || {
+      bad "请在已准备依赖、环境配置和前端产物的生产目录中安装单元"
+      exit 1
+    }
+    if svc_active nous-engine-comfyui.service || systemctl is-enabled --quiet nous-engine-comfyui.service; then
+      comfy_dir="$(sed -n 's/^WorkingDirectory=//p' "$SCRIPT_DIR/nous-engine-comfyui.service")"
+      [[ -x "$comfy_dir/.venv/bin/python" && -r "$comfy_dir/main.py" &&
+         -r "$comfy_dir/extra_model_paths.yaml" && -d /media/heygo/storage/nous/comfyui/user &&
+         -d /media/heygo/storage/nous/comfyui/input ]] || {
+        bad "ComfyUI 新目录尚未就绪，请先完成生产目录准备"
+        exit 1
+      }
+    fi
     for u in "${UNIT_FILES[@]}"; do install -m 0644 "$SCRIPT_DIR/$u" "$TARGET/$u"; done
     systemctl daemon-reload
     ok "${#UNIT_FILES[@]} 个单元已安装 + daemon-reload"

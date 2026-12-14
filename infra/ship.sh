@@ -17,7 +17,7 @@
 #   **Mac 上的 ~/.ssh/config 里那条 Host ubuntu 的 HostName 要指向生产机的 tailnet 地址**
 #   —— 取值见生产机 infra/network.env 的 NOUS_TS_HOST,或直接用 tailnet 名 heygo-ubuntu
 #   (推荐:名字不随重新分配 IP 而变)。旧的 ZeroTier 10.0.0.10 已不存在,不改连不上。
-#          NOUS_SHIP_PROD_DIR(生产检出,默认 /media/heygo/program/projects-code/repos/nous-engine)
+#          NOUS_SHIP_PROD_DIR(生产检出,默认 /media/heygo/program/apps/nous-engine/server)
 #          NOUS_SHIP_DISCORD_WEBHOOK(可选;设了就把结果一行 POST 过去)
 #
 # 退出码(tests/test_ship_flow.py 锁住):
@@ -29,7 +29,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HOST="${NOUS_SHIP_HOST:-ubuntu}"
-PROD="${NOUS_SHIP_PROD_DIR:-/media/heygo/program/projects-code/repos/nous-engine}"
+PROD="${NOUS_SHIP_PROD_DIR:-/media/heygo/program/apps/nous-engine/server}"
 WEBHOOK="${NOUS_SHIP_DISCORD_WEBHOOK:-}"
 SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10 "$HOST")
 
