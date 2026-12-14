@@ -5,6 +5,7 @@
 | 开发源码、独立工作树 | `/media/heygo/program/projects-code/` |
 | Nous Engine 生产检出、后端 Python 环境、前端产物 | `/media/heygo/program/apps/nous-engine/server/` |
 | vLLM、Basalt、SGLang、SGLang Omni、Strata、ComfyUI 和 TTS 程序 | `/media/heygo/program/apps/nous-engine/runtimes/<engine>/` |
+| Engine 自托管部署 runner、hook 和工作区 | `/media/heygo/program/apps/nous-engine/runner/` |
 | 模型权重 | `/media/heygo/storage/models/nous/` |
 | ComfyUI 用户配置和输入 | `/media/heygo/storage/nous/comfyui/` |
 | ComfyUI 输出 | `/media/heygo/storage/output/comfyui/` |
@@ -66,3 +67,16 @@ systemd 单元，再按部署流程切换后端，并由 Nous Engine 的 ComfyUI
 
 部署脚本和自动部署会核对后端单元的工作目录。单元仍指向旧位置时，自动部署会在同步代码前停止。
 回退时从备份恢复原单元，重新按原目录启动服务。保留旧目录直到切换验收完成。
+
+
+## Engine 部署 runner
+
+Runner 单独迁移到 `/media/heygo/program/apps/nous-engine/runner`。新安装从该目录的
+`runner.tgz` 解包，也可通过 `TGZ_SOURCE` 指定 Engine 自己保管的归档。
+现有服务的路径与目标不一致时，安装脚本会在修改登记和 hook 之前停止。
+
+在维护窗口确认 runner 空闲，使用当前目录的 `svc.sh` 停止并卸下旧服务单元。
+复制已注册 runner 的程序和注册状态到新目录，保留凭据文件的权限。先确认旧单元已卸下，
+再从新目录按安装脚本重建单元和绝对路径 hook，沿用同一个 GitHub runner 注册和专用标签。
+核对服务工作目录、GitHub Online 状态以及现有 job-started 闸门后，重新允许部署。
+旧目录和兼容软链接保留到回退窗口结束。

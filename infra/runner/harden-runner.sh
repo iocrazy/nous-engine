@@ -6,7 +6,7 @@
 #   ./infra/runner/harden-runner.sh <runner 目录> "<允许的 GITHUB_WORKFLOW_REF,空格分隔>" "<允许的事件>"
 #
 # nous-app 示例(三条留在本机的链:deploy-gpu / run-migration / config-drift):
-#   ./infra/runner/harden-runner.sh /media/heygo/program/datahub/nous/data/runner \
+#   ./infra/runner/harden-runner.sh /media/heygo/program/apps/nous-engine/runner \
 #     "iocrazy/nous-app/.github/workflows/deploy-gpu.yml@refs/heads/master iocrazy/nous-app/.github/workflows/run-migration.yml@refs/heads/master iocrazy/nous-app/.github/workflows/config-drift.yml@refs/heads/master" \
 #     "push schedule workflow_dispatch"
 set -euo pipefail

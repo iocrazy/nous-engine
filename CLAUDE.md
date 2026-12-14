@@ -28,7 +28,7 @@ The UI route `/api-keys` is the React Router path users see; the backend endpoin
 
 - **自动上线(2026-09-27 起主路径)**:PR 合进 master → CI(`ci.yml`)在 master 上跑绿 →
   `.github/workflows/deploy.yml` 在**生产机本机的 self-hosted runner**(label `nous-engine-prod`,
-  服务 `actions.runner.iocrazy-nous-engine.*`,目录 `/media/heygo/program/datahub/nous/data/runner-engine`)
+  服务 `actions.runner.iocrazy-nous-engine.*`,目录 `/media/heygo/program/apps/nous-engine/runner`)
   上跑闸门 `infra/autodeploy-guard.sh`(开关关着 / ComfyUI 渲染进行中 → job 标红、不上线)→
   `deploy.sh` → 校验生产 HEAD 含该提交。被闸门拒过之后 `gh workflow run deploy.yml` 重试;
   `enginectl autodeploy off|on` 是开关。仓库是 **public**:安全靠两道闸 —— GitHub fork PR 审批
