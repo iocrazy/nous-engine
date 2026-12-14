@@ -40,6 +40,7 @@ from src.services.inference.vllm_endpoint import (
     VLLMNoEndpoint,
     VLLMNotLoaded,
     get_vllm_base_url,
+    upstream_model_name,
 )
 from src.services.model_resolver import ModelNotFound, resolve_target_service
 from src.utils.url_security import UnsafeURLError, validate_chat_media_urls
@@ -186,7 +187,7 @@ async def ollama_chat(
 
     openai_body = ollama_chat_to_openai(body)
     # vLLM rejects the client-facing model name; its internal path is "".
-    openai_body["model"] = ""
+    openai_body["model"] = upstream_model_name(adapter)
 
     # Clamp max_tokens same as openai_compat does.
     max_model_len = getattr(adapter, "max_model_len", 4096) or 4096
@@ -261,7 +262,7 @@ async def ollama_generate(
     adapter, engine_name, base_url = await _get_adapter(request, instance)
 
     openai_body = ollama_generate_to_openai(body)
-    openai_body["model"] = ""
+    openai_body["model"] = upstream_model_name(adapter)
 
     max_model_len = getattr(adapter, "max_model_len", 4096) or 4096
     if openai_body.get("max_tokens") and openai_body["max_tokens"] > max_model_len - 512:

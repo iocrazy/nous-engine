@@ -1,0 +1,105 @@
+import fcntl
+import hashlib
+import io
+import tarfile
+from pathlib import Path
+
+import httpx
+import pytest
+
+from src.services.inference import runtime_install
+from src.services.inference.base import Message, TextRequest
+from src.services.inference.llm_basalt import ManagedBasaltAdapter
+
+
+@pytest.mark.asyncio
+async def test_basalt_lifecycle_uses_registered_alias_and_running_version(monkeypatch):
+    calls = []
+
+    async def respond(request):
+        if request.url.path == "/health":
+            return httpx.Response(200, json={
+                "service": "basalt", "loaded": True, "model": "registered", "max_context": 8192,
+            })
+        if request.url.path == "/v1/status":
+            return httpx.Response(200, json={"engine": "0.7.3"})
+        assert request.url.path == "/v1/chat/completions"
+        assert b'"model":"registered"' in request.content
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ready"}}]})
+
+    adapter = ManagedBasaltAdapter(
+        {}, basalt_url="http://127.0.0.1:18081", basalt_instance="qwen4-35b-a3b",
+        basalt_model="registered", basalt_gpu=0, _transport=httpx.MockTransport(respond),
+    )
+    monkeypatch.setattr(adapter, "_control", calls.append)
+
+    await adapter.load("cuda:0")
+    assert adapter.runtime_version == "0.7.3"
+    assert adapter.max_model_len == 8192
+    result = await adapter.infer(TextRequest(
+        request_id="test", model="public-name", messages=[Message(role="user", content="hello")],
+    ))
+    assert result.metadata["raw"]["choices"][0]["message"]["content"] == "ready"
+    adapter.unload()
+    assert not adapter.is_loaded
+    assert calls == ["start", "stop"]
+
+
+def _release(version):
+    name = f"basalt-{version}-linux-x64"
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        content = b"fake executable"
+        member = tarfile.TarInfo(f"{name}/bin/basalt")
+        member.mode = 0o755
+        member.size = len(content)
+        archive.addfile(member, io.BytesIO(content))
+    payload = buffer.getvalue()
+    return runtime_install.Release(version, f"{name}.tar.gz", len(payload), hashlib.sha256(payload).hexdigest()), payload
+
+
+def test_runtime_upgrade_locks_running_instances_and_preserves_previous_version(tmp_path, monkeypatch):
+    monkeypatch.setattr(runtime_install.BasaltInstaller, "root", tmp_path)
+    installer = runtime_install.INSTALLERS["basalt"]
+    first, first_archive = _release("v0.7.3")
+    second, second_archive = _release("v0.7.4")
+    archives = {first.version: first_archive, second.version: second_archive}
+    monkeypatch.setattr(runtime_install.httpx, "stream", _http_stream(archives, first, second))
+
+    failed_versions = {second.version}
+
+    def run(cwd, env, *args):
+        if args[-1] == "--version":
+            return cwd.name
+        if cwd.name in failed_versions:
+            raise RuntimeError("dependency installation failed")
+        (cwd / ".venv/lib/python3.13/site-packages/nvidia/cu13/lib").mkdir(parents=True, exist_ok=True)
+        return ""
+
+    monkeypatch.setattr(runtime_install.BasaltInstaller, "_run", staticmethod(run))
+    installer.install(first)
+    assert installer.installed() == first.version
+
+    with (tmp_path / ".runtime.lock").open() as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH)
+        with pytest.raises(RuntimeError, match="先卸载"):
+            installer.install(second)
+    with pytest.raises(RuntimeError, match="dependency installation failed"):
+        installer.install(second)
+    assert installer.installed() == first.version
+
+    failed_versions.clear()
+    installer.install(second)
+    assert installer.installed() == second.version
+
+
+def _http_stream(archives, *releases):
+    urls = {release.asset: archives[release.version] for release in releases}
+
+    def stream(method, url, **kwargs):
+        client = httpx.Client(transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, content=urls[Path(request.url.path).name]),
+        ))
+        return client.stream(method, url)
+
+    return stream

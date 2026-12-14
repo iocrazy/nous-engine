@@ -50,6 +50,8 @@ def _proc_cmdline_is_sglang(pid: int) -> bool:
 class SGLangAdapter(InferenceAdapter):
     """Adapter that spawns SGLang as a subprocess and manages its lifecycle."""
 
+    runtime_id = "sglang"
+    runtime_name = "SGLang"
     modality = MediaModality.TEXT
     estimated_vram_mb = 0
     # 接受 manager 传下来的 GPU 组(张量并行)。见 InferenceAdapter.supports_gpu_group。

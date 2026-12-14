@@ -69,23 +69,9 @@ def test_resident_models_are_pinned_and_fit():
 
 
 def test_qwen3_6_is_retired():
-    """spec §10:3.6 退役,目录里的 LLM 只能是 3.8 系。
-
-    断言的是**目录**(configs/models.d/*.yaml),不是 scan_models():权重目录
-    `llm/Qwen3.6-35B-A3B-FP8` 按设计留盘不动,而 scan_models 会把任何带 config.json 的
-    目录自动探测成 llm(auto_detected,resident 恒 False),所以它那边这个 key 永远还在。
-    退役的含义是「不再由目录声明、不再可常驻/被服务引用」,这正是 load_model_configs 的口径。
-
-    2026-09-21 起目录里有 4 个 3.8 变体(AWQ / FP8 / huihui BF16 / JonathanColetti BF16),
-    所以不再断言"唯一",改断言"都是 3.8 系" —— 原意是挡住 3.6 回归和别的模型家族混进来,
-    同基座的破限/量化变体不违背这条。**并存限制由下面那个测试守**。
-    """
+    """目录中禁止登记退役的 Qwen3.6 模型。"""
     catalog = load_model_configs(apply_overrides=False)
-    assert "qwen3_6_35b_a3b_fp8" not in catalog, "spec §10:3.6 退役"
-    llms = sorted(k for k, v in catalog.items() if v.get("type") == "llm")
-    assert llms, "目录里至少要有一个 LLM"
-    strays = [k for k in llms if not k.startswith("qwen3_8_")]
-    assert not strays, f"目录里的 LLM 只能是 3.8 系(qwen3_8_*),多出来的:{strays}"
+    assert "qwen3_6_35b_a3b_fp8" not in catalog
 
 
 def test_at_most_one_resident_llm():

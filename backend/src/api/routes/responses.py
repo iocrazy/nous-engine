@@ -46,6 +46,7 @@ from src.services.inference.vllm_endpoint import (
     VLLMNoEndpoint,
     VLLMNotLoaded,
     get_vllm_base_url,
+    upstream_model_name,
 )
 from src.services.prompt_composer import (
     AgentLoadFailed,
@@ -495,7 +496,7 @@ async def create_response(
 
     # Build vLLM body
     vllm_body: dict = {
-        "model": "",
+        "model": upstream_model_name(adapter),
         "messages": messages,
         "max_tokens": 2048,  # TODO: read from req.max_output_tokens once added
         "stream": req.stream,

@@ -67,6 +67,8 @@ class SGLangOmniAdapter(InferenceAdapter):
     infer()  → 未实现(ASR 经端点直连 base_url 的 /v1/audio/transcriptions)
     """
 
+    runtime_id = "sglang-omni"
+    runtime_name = "SGLang Omni"
     modality = MediaModality.AUDIO
     # mem_fraction_static 0.10 × 71.7GB(Pro 5000)≈7.2GB,2026-09-20 真机实测稳态
     # 8996 MiB(profiling 峰值高于静态预算,故按实测取整报 9000)。供 UI/预算展示,

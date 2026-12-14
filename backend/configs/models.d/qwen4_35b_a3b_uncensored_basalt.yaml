@@ -1,0 +1,16 @@
+id: qwen4_35b_a3b_uncensored_basalt
+type: llm
+adapter: src.services.inference.llm_basalt.ManagedBasaltAdapter
+source: Shockem/Qwen4-35B-A3B-Uncensored-NVFP4-Basalt
+paths:
+  main: llm/Shockem-Qwen4-35B-A3B-Uncensored-NVFP4-Basalt
+gpu: 0
+resident: false
+ttl_seconds: 3600
+vram_mb: 49152
+params:
+  basalt_url: http://127.0.0.1:18081
+  basalt_instance: qwen4-35b-a3b
+  basalt_model: qwen4_35b_a3b_uncensored_basalt
+  basalt_gpu: 0
+  vision: true

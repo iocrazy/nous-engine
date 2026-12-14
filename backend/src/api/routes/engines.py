@@ -1,4 +1,5 @@
 import asyncio
+import importlib
 import logging
 import time
 
@@ -140,6 +141,12 @@ def _build_engine_info(key: str, cfg: dict, meta, local_dirs: set[str], request:
         except (ValueError, IndexError):
             gpu_field = 0
 
+    adapter_class = _get_adapter_class(cfg.get("adapter"))
+    manager = _get_model_manager(request) if request is not None else None
+    adapter = manager.get_adapter(key) if loaded and manager is not None else None
+
+    runtime_version = getattr(adapter, "runtime_version", None)
+
     info = EngineInfo(
         name=key,
         display_name=cfg["name"],
@@ -148,6 +155,10 @@ def _build_engine_info(key: str, cfg: dict, meta, local_dirs: set[str], request:
         gpu=gpu_field,
         gpus=gpu_group,
         supports_gpu_group=_adapter_supports_gpu_group(cfg.get("adapter")),
+        supports_gpu_selection=getattr(adapter_class, "supports_gpu_selection", True),
+        runtime_id=getattr(adapter_class, "runtime_id", None),
+        runtime_name=getattr(adapter_class, "runtime_name", None),
+        runtime_version=runtime_version if isinstance(runtime_version, str) else None,
         vram_gb=cfg.get("vram_gb", 0),
         resident=cfg.get("resident", False),
         local_path=local_path,
@@ -957,6 +968,9 @@ async def set_gpu(name: str, request: Request, gpu: int | None = None,
     if cfg is None:
         raise HTTPException(404, detail=f"Unknown engine: {name}")
 
+    if not getattr(_get_adapter_class(cfg.get("adapter")), "supports_gpu_selection", True):
+        raise HTTPException(400, detail="该运行时由实例配置固定 GPU")
+
     group = list(body.gpus) if (body is not None and body.gpus) else None
     if group is not None:
         # 校验里有两次 nvidia-smi(显示卡探测 + 拓扑)—— 别在事件循环上跑(审查 #17)。
@@ -977,24 +991,20 @@ async def set_gpu(name: str, request: Request, gpu: int | None = None,
 
 
 @lru_cache(maxsize=64)
-def _adapter_supports_gpu_group(dotted: str | None) -> bool:
-    """这个引擎的适配器接不接受 GPU 组(张量并行)。见 InferenceAdapter.supports_gpu_group。
-
-    只有 vLLM / SGLang 这类子进程型 LLM 适配器为 True。给别的引擎配组会造成
-    manager 按两张卡各预留一半、`loaded_gpus` 显示 0+2,而适配器实际单卡跑 ——
-    卡 2 的预留是幻影、UI 在撒谎(审查 #21)。
-    """
+def _get_adapter_class(dotted: str | None):
     if not dotted:
-        return False
+        return None
     module_path, _, class_name = dotted.rpartition(".")
     if not module_path:
-        return False
+        return None
     try:
-        import importlib
-        return bool(getattr(getattr(importlib.import_module(module_path), class_name, None),
-                            "supports_gpu_group", False))
-    except Exception:  # noqa: BLE001 — 依赖没装的适配器不该让引擎列表 500
-        return False
+        return getattr(importlib.import_module(module_path), class_name, None)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _adapter_supports_gpu_group(dotted: str | None) -> bool:
+    return bool(getattr(_get_adapter_class(dotted), "supports_gpu_group", False))
 
 
 def _validate_gpu_group(raw: list[int], cfg: dict | None = None) -> list[int]:

@@ -306,6 +306,8 @@ class VLLMAdapter(InferenceAdapter):
     infer_stream() → SSE stream → yields StreamEvent("delta"|"done")
     """
 
+    runtime_id = "vllm"
+    runtime_name = "vLLM"
     modality = MediaModality.TEXT
     estimated_vram_mb = 0  # Determined at runtime
     # 接受 manager 传下来的 GPU 组(张量并行)。见 InferenceAdapter.supports_gpu_group。

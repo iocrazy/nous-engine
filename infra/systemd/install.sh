@@ -23,9 +23,9 @@ PRIV_LIBDIR=/usr/local/lib/nous-engine
 SERVICES=(nous-engine-backend.service nous-engine-status.service)
 TIMERS=(nous-engine-healthprobe.timer nous-engine-dbbackup.timer)
 TARGETS=(nous-engine.target)
-SUDOERS=(nous-engine-deploy nous-engine-strata nous-engine-comfy-restart)
+SUDOERS=(nous-engine-deploy nous-engine-strata nous-engine-basalt nous-engine-comfy-restart)
 # 全部拷进 /etc/systemd/system(含 oneshot probe/dbbackup、target、comfyui)。
-UNIT_FILES=(nous-engine-backend.service nous-engine-status.service nous-engine-strata@.service \
+UNIT_FILES=(nous-engine-backend.service nous-engine-status.service nous-engine-strata@.service nous-engine-basalt@.service \
             nous-engine-healthprobe.service nous-engine-healthprobe.timer nous-engine-dbbackup.service nous-engine-dbbackup.timer nous-engine-comfyui.service nous-engine-netprobe.service nous-engine.target)
 
 LOCAL_URL="${NOUS_LOCAL_URL:-http://127.0.0.1:8000}"
@@ -140,6 +140,12 @@ case "${1:-install}" in
     install -d -m 0755 -o root -g root "$PRIV_LIBDIR"
     install -m 0755 -o root -g root "$SCRIPT_DIR/strata-control" "$PRIV_LIBDIR/strata-control"
     install -d -m 0755 -o root -g root /etc/nous-engine/strata
+    install -m 0755 -o root -g root "$SCRIPT_DIR/basalt-control" "$PRIV_LIBDIR/basalt-control"
+    install -d -m 0755 -o root -g root /etc/nous-engine/basalt
+    for config in "$SCRIPT_DIR"/../basalt/*.json; do
+      target="/etc/nous-engine/basalt/${config##*/}"
+      [[ -e "$target" ]] || install -m 0644 -o root -g root "$config" "$target"
+    done
     ok "strata-control → $PRIV_LIBDIR/strata-control(root:root)"
     # 内网地址单一真相源:给它一个**稳定路径**,内容仍是仓库那份(软链,不是拷贝)——
     # 拷贝会分叉,软链让 git pull 改了 network.env 立刻生效。enginectl 装到
@@ -197,6 +203,8 @@ case "${1:-install}" in
     systemctl disable --now nous-engine-netprobe.service 2>/dev/null || true; rm -f "$TARGET/nous-engine-netprobe.service"; ok "移除 nous-engine-netprobe.service"
     systemctl stop 'nous-engine-strata@*.service' 2>/dev/null || true
     rm -f "$TARGET/nous-engine-strata@.service"; ok "移除 nous-engine-strata@.service"
+    systemctl stop 'nous-engine-basalt@*.service' 2>/dev/null || true
+    rm -f "$TARGET/nous-engine-basalt@.service"; ok "移除 nous-engine-basalt@.service"
     rm -rf "$PRIV_LIBDIR"; ok "移除 $PRIV_LIBDIR(root 属主的采集器副本)"
     rm -f "$TARGET/nous-engine-healthprobe.service" "$TARGET/nous-engine-dbbackup.service"
     rm -f "$ENGINECTL_DST"

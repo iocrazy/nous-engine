@@ -1,0 +1,17 @@
+[Unit]
+Description=Nous Engine Basalt instance %i
+After=network-online.target nous-engine-backend.service
+BindsTo=nous-engine-backend.service
+
+[Service]
+Type=simple
+User=heygo
+Group=heygo
+WorkingDirectory=/media/heygo/storage/models/nous/runtime/basalt
+Environment=CUDA_DEVICE_ORDER=PCI_BUS_ID
+Environment=LD_LIBRARY_PATH=/media/heygo/storage/models/nous/runtime/basalt/current/cuda-libs
+ExecStart=/usr/bin/flock -s -n .runtime.lock current/bin/basalt serve --config /etc/nous-engine/basalt/%i.json --host 127.0.0.1
+KillMode=control-group
+TimeoutStopSec=90
+LimitMEMLOCK=infinity
+UMask=0077

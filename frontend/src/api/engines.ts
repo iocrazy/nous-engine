@@ -27,6 +27,10 @@ export interface EngineInfo {
   /** 该引擎的适配器接不接受 GPU 组（只有 vLLM / SGLang 这类子进程型 LLM 为 true）。
    *  false 时不显示「组合」子菜单项 —— 后端也会 400 拒绝。 */
   supports_gpu_group?: boolean
+  supports_gpu_selection?: boolean
+  runtime_id?: string | null
+  runtime_name?: string | null
+  runtime_version?: string | null
   vram_gb: number
   resident: boolean
   /** 目录条目种类。2026-09-26 自建图像引擎删除后后端只产出 model(整模型/引擎)。 */

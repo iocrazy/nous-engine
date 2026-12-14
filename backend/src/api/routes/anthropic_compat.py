@@ -55,6 +55,7 @@ from src.services.inference.vllm_endpoint import (
     VLLMNoEndpoint,
     VLLMNotLoaded,
     get_vllm_base_url,
+    upstream_model_name,
 )
 from src.services.model_resolver import ModelNotFound, resolve_target_service
 
@@ -177,7 +178,7 @@ async def anthropic_messages(
         raise HTTPException(500, detail=str(e)) from e
 
     openai_body: dict = {
-        "model": "",  # vLLM 用自己的 model path
+        "model": upstream_model_name(model_mgr.get_adapter(engine_name)),
         "messages": _to_openai_messages(body),
         "max_tokens": body.max_tokens,
     }
