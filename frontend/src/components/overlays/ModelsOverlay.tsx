@@ -15,7 +15,6 @@ import DeleteModelDialog from '../models/DeleteModelDialog'
 import { buildGpuAssignSubmenu } from '../models/gpuAssignMenu'
 import { LaunchParamsEditor } from '../engines/LaunchParamsEditor'
 import { LaunchParamsStatus } from '../engines/LaunchParamsStatus'
-import RuntimeManager from '../engines/RuntimeManager'
 import { useLaunchParams } from '../../api/vllm'
 import { copyTextOrToast } from '../../utils/clipboard'
 
@@ -99,7 +98,6 @@ export default function ModelsOverlay() {
   const [imageBucket, setImageBucket] = useState<string>('all')
   // 跨 tab/桶的名称搜索 —— 在当前可见列表里再按 display_name/name/路径 子串过滤。统一模型管理收尾 PR-3。
   const [search, setSearch] = useState('')
-  const [showRuntimes, setShowRuntimes] = useState(false)
 
   const closeMenu = useCallback(() => {
     setCtxMenu((prev) => ({ ...prev, visible: false }))
@@ -341,16 +339,13 @@ export default function ModelsOverlay() {
         >
           <div>
             <h1 className="console-title">
-              引擎库
+              模型库
             </h1>
             <p className="console-description">
-              底层推理引擎文件与 GPU 常驻管理 · 右键卡片查看更多操作
+              模型文件、所用引擎与 GPU 常驻设置 · 右键卡片查看更多操作
             </p>
           </div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-            <button className="rounded border border-[var(--border)] px-3 py-1.5 text-xs disabled:opacity-50" aria-expanded={showRuntimes} onClick={() => setShowRuntimes(value => !value)}>
-              运行时管理
-            </button>
             <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
               <Search
                 size={13}
@@ -421,13 +416,6 @@ export default function ModelsOverlay() {
             )}
           </div>
         </div>
-
-        {showRuntimes && (
-          <RuntimeManager activeRuntimeIds={new Set(allEngines.flatMap(engine =>
-            engine.runtime_id && (engine.status === 'loaded' || engine.status === 'loading')
-              ? [engine.runtime_id] : [],
-          ))} />
-        )}
 
         {/* m11 tabs row: all / per-type (with non-zero count) / loaded */}
         <div
@@ -782,7 +770,7 @@ function AdapterCard({ adapter }: { adapter: LoadedAdapter }) {
           {adapter.display_name}
         </span>
         <span style={{ fontSize: 9, color: 'var(--ok)', flexShrink: 0 }}>running</span>
-        {/* 已加载 combo 从引擎库直接卸载(统一模型管理收尾 PR-2)。 */}
+        {/* 已加载 combo 从模型库直接卸载(统一模型管理收尾 PR-2)。 */}
         <button
           type="button"
           title="卸载（释放显存）"

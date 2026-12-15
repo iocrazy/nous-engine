@@ -112,7 +112,7 @@ export default function CreateServiceDialog({ open, onClose, onCreated }: Create
         </select>
         {filtered.length === 0 && (
           <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 6 }}>
-            没找到匹配 {category.toUpperCase()} 的引擎，先到引擎库里同步一下。
+            没找到匹配 {category.toUpperCase()} 的模型，先到模型库里扫描。
           </div>
         )}
       </Section>

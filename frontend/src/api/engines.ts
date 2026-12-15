@@ -235,7 +235,7 @@ export function useScanModels() {
     onSuccess: (data) => {
       qc.invalidateQueries({ queryKey: ['engines'] })
       // PR-11:旧文案「扫描完成,共 N 个模型」实际是 yaml 配置识别数,会比
-      // 引擎库可见(`/api/v1/engines` 过滤 local_path 后)多出未下载的份额 —
+      // 模型库可见(`/api/v1/engines` 过滤 local_path 后)多出未下载的份额 —
       // 用户曾报告「扫到 25 实际只能用 16」之误导。后端 PR-11 同时返回
       // local_available/not_local,有差异时显式拆分提示。
       // 兼容旧后端 payload(无 local_available 字段时降级为原文案)。
@@ -264,7 +264,7 @@ export function useRefreshMetadata() {
 }
 
 /** Bug 3 PR-2c:runner 子进程里加载的 combo adapter 实体(image/tts)。它们是工作流
- * 动态组装的单文件 combo,不对应注册卡片,所以独立于 EngineInfo,在引擎库「已加载」
+ * 动态组装的单文件 combo,不对应注册卡片,所以独立于 EngineInfo,在模型库「已加载」
  * tab 单独渲染。数据来自 /api/v1/engines/loaded-adapters(聚合各 runner 的 Pong 快照)。 */
 export interface LoadedAdapter {
   model_id: string
@@ -293,7 +293,7 @@ export function useLoadedAdapters() {
   })
 }
 
-/** 卸载已加载的 combo adapter(引擎库「已加载」卡卸载按钮,统一模型管理收尾 PR-2)。 */
+/** 卸载已加载的 combo adapter(模型库「已加载」卡卸载按钮,统一模型管理收尾 PR-2)。 */
 export function useUnloadAdapter() {
   const qc = useQueryClient()
   return useMutation({

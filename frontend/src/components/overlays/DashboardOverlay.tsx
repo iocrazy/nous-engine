@@ -16,6 +16,7 @@ import { useHealth } from '../../api/health'
 import { useStatus, useStatusConnections, type ComponentStatus } from '../../api/status'
 import { useComfyHealth, useFreeComfyCache, useRestartComfy } from '../../api/comfyTemplates'
 import { useServices } from '../../api/services'
+import RuntimeManager from '../engines/RuntimeManager'
 import { confirmDialog } from '../../stores/confirm'
 import { sortProcesses, formatRate, type ProcSortKey, type ProcSortDir } from './processSort'
 
@@ -23,7 +24,7 @@ const TABS = [
   { id: 'overview', label: '概览' },
   { id: 'models', label: '模型' },
   { id: 'system', label: '系统状态' },
-  { id: 'comfy', label: 'ComfyUI' },
+  { id: 'engines', label: '引擎' },
   { id: 'processes', label: '进程' },
   { id: 'usage', label: '调用与告警' },
 ] as const
@@ -39,8 +40,6 @@ const MODEL_STATUS: Record<ModelStatus, { label: string; color: string; order: n
 }
 
 export default function DashboardOverlay() {
-  const restart = useRestartComfy()
-  const clear = useFreeComfyCache()
   const [tab, setTab] = useState<DashboardTab>('overview')
   const [statusFilter, setStatusFilter] = useState<ModelStatus | ''>('')
   const [modelSearch, setModelSearch] = useState('')
@@ -110,7 +109,7 @@ export default function DashboardOverlay() {
             />
           )}
           {tab === 'system' && <SystemStatus />}
-          {tab === 'comfy' && <ComfyManagement restart={restart} clear={clear} />}
+          {tab === 'engines' && <DashboardEngines />}
           {tab === 'processes' && <SystemProcesses />}
           {tab === 'usage' && <DashboardUsage />}
         </section>
@@ -453,10 +452,27 @@ function SystemConnections() {
   )
 }
 
-function ComfyManagement({ restart, clear }: {
-  restart: ReturnType<typeof useRestartComfy>
-  clear: ReturnType<typeof useFreeComfyCache>
-}) {
+function DashboardEngines() {
+  const engines = useEngines()
+  const activeRuntimeIds = new Set(engines.data?.flatMap(engine =>
+    engine.runtime_id && (engine.status === 'loaded' || engine.status === 'loading')
+      ? [engine.runtime_id] : [],
+  ))
+
+  return (
+    <section aria-labelledby="dashboard-engines-title">
+      <h2 id="dashboard-engines-title" className="mb-3 text-lg font-semibold">引擎</h2>
+      <RuntimeManager
+        activeRuntimeIds={activeRuntimeIds}
+        comfyDetails={<ComfyManagement />}
+      />
+    </section>
+  )
+}
+
+function ComfyManagement() {
+  const restart = useRestartComfy()
+  const clear = useFreeComfyCache()
   const health = useComfyHealth()
   const connections = useStatusConnections()
   const sidecar = useHealth().data?.comfy
