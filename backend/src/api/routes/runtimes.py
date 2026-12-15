@@ -32,8 +32,11 @@ def latest_release(runtime: str):
         raise HTTPException(404, detail="未知运行时")
     try:
         return {"version": installer.release().version}
-    except (httpx.HTTPError, RuntimeError, ValueError, KeyError) as exc:
-        raise HTTPException(502, detail=f"无法查询发行版本：{exc}") from exc
+    except RuntimeError as exc:
+        raise HTTPException(502, detail=str(exc)) from exc
+    except (httpx.HTTPError, ValueError, KeyError) as exc:
+        logger.warning("Release lookup failed for %s: %s", runtime, exc)
+        raise HTTPException(502, detail="暂时无法查询版本，请稍后重试") from exc
 
 
 @router.post("/{runtime}/install", status_code=202)

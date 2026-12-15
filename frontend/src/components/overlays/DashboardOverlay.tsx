@@ -461,7 +461,6 @@ function DashboardEngines() {
 
   return (
     <section aria-labelledby="dashboard-engines-title">
-      <h2 id="dashboard-engines-title" className="mb-3 text-lg font-semibold">引擎</h2>
       <RuntimeManager
         activeRuntimeIds={activeRuntimeIds}
         comfyDetails={<ComfyManagement />}
