@@ -10,7 +10,7 @@ import {
 import { copyText } from '../../utils/clipboard'
 
 /**
- * 引擎库条目物理删除确认框(spec 2026-07-28-model-physical-delete)。
+ * 模型库条目物理删除确认框(spec 2026-07-28-model-physical-delete)。
  *
  * 删除是 rm -rf 且不可撤销,所以这个框的职责是**把代价摊开给用户看**:目标路径、
  * 将释放的空间、会被清掉的注册表项、还引用它的服务、以及仓库里的源码残留引用。

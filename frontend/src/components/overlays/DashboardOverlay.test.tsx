@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import DashboardOverlay from './DashboardOverlay'
 import type { GpuGroup } from '../../api/engines'
 import type { VLLMInstance } from '../../api/vllm'
@@ -66,6 +67,18 @@ const LLM_TP: GpuGroup = {
   nvlink: true, total_gb: 47.2,
 }
 
+vi.mock('../../api/client', () => ({
+  apiFetch: vi.fn(async (path: string) => {
+    if (path === '/api/v1/runtimes') {
+      return [
+        { id: 'basalt', name: 'Basalt', installed_version: 'v0.7.3', path: '/runtimes/basalt', provisioning: 'release' },
+        { id: 'comfyui', name: 'ComfyUI', installed_version: 'v0.45.5', path: '/runtimes/comfyui', provisioning: 'prepared' },
+      ]
+    }
+    if (path === '/api/v1/runtimes/basalt/latest') return { version: 'v0.7.4' }
+    throw new Error(`Unexpected API request: ${path}`)
+  }),
+}))
 vi.mock('../../api/dashboard', () => ({ useDashboardSummary: () => ({ data: undefined }) }))
 vi.mock('../../api/observability', () => ({ useRuntimeMetrics: () => ({ data: undefined, isLoading: false, error: null }) }))
 vi.mock('../../api/vllm', () => ({
@@ -119,13 +132,23 @@ vi.mock('../../api/runners', () => ({
 }))
 
 function renderSystemPanel() {
-  render(<DashboardOverlay />)
+  renderDashboard()
   fireEvent.click(screen.getByRole('tab', { name: '系统状态' }))
 }
 
-function renderComfyPanel() {
-  render(<DashboardOverlay />)
-  fireEvent.click(screen.getByRole('tab', { name: 'ComfyUI' }))
+function renderDashboard() {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  return render(<QueryClientProvider client={queryClient}><DashboardOverlay /></QueryClientProvider>)
+}
+
+async function openComfyDetails() {
+  fireEvent.click(screen.getByRole('tab', { name: '引擎' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'ComfyUI 详情' }))
+}
+
+async function renderComfyPanel() {
+  renderDashboard()
+  await openComfyDetails()
 }
 
 beforeEach(() => {
@@ -143,13 +166,29 @@ beforeEach(() => {
 })
 
 describe('DashboardOverlay tabs', () => {
-  it('places ComfyUI restart in its own tab and requires confirmation', async () => {
+  it('shows installed engines and protects an in-use engine from upgrades', async () => {
+    box.engines = [{ runtime_id: 'basalt', status: 'loaded' }]
+    renderDashboard()
+    fireEvent.click(screen.getByRole('tab', { name: '引擎' }))
+    expect(screen.getByRole('heading', { name: '引擎' })).toBeVisible()
+    const row = within(await screen.findByRole('row', { name: /Basalt/ }))
+    expect(row.getByText('v0.7.3')).toBeVisible()
+    expect(row.getByText('使用中')).toBeVisible()
+    fireEvent.click(row.getByRole('button', { name: '检查版本' }))
+    expect(await row.findByRole('button', { name: '升级到 v0.7.4' })).toBeDisabled()
+    expect(screen.queryByText('/runtimes/basalt')).not.toBeInTheDocument()
+    fireEvent.click(row.getByRole('button', { name: 'Basalt 详情' }))
+    expect(screen.getByText('/runtimes/basalt')).toBeVisible()
+  })
+
+
+  it('places ComfyUI restart in the engine details and requires confirmation', async () => {
     box.confirmDialog.mockResolvedValueOnce(false).mockResolvedValueOnce(true)
-    render(<DashboardOverlay />)
+    renderDashboard()
     expect(screen.queryByRole('button', { name: '重启 ComfyUI' })).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: '查看系统状态' }))
     expect(screen.queryByRole('button', { name: '重启 ComfyUI' })).not.toBeInTheDocument()
-    fireEvent.click(screen.getByRole('tab', { name: 'ComfyUI' }))
+    await openComfyDetails()
     const restart = screen.getByRole('button', { name: '重启 ComfyUI' })
     fireEvent.click(restart)
     await waitFor(() => expect(restart.hasAttribute('disabled')).toBe(false))
@@ -158,9 +197,9 @@ describe('DashboardOverlay tabs', () => {
     await waitFor(() => expect(box.restartComfy).toHaveBeenCalledTimes(1))
   })
 
-  it('shows why restart is unavailable while there are queued tasks', () => {
+  it('shows why restart is unavailable while there are queued tasks', async () => {
     box.comfyQueue = 1
-    renderComfyPanel()
+    await renderComfyPanel()
     expect(screen.getByRole('button', { name: '重启 ComfyUI' })).toBeDisabled()
     expect(screen.getByText('任务结束后可执行维护。')).toBeVisible()
   })
@@ -170,7 +209,7 @@ describe('DashboardOverlay tabs', () => {
       mkGpu({ index: 0, memory_free_mb: 1024 }),
       mkGpu({ index: 1, memory_free_mb: 3072 }),
     ]
-    render(<DashboardOverlay />)
+    renderDashboard()
     expect(screen.getByRole('button', { name: /GPU 0 剩余显存 1\.0 GiB/ })).toBeTruthy()
     expect(screen.getByRole('button', { name: /GPU 1 剩余显存 3\.0 GiB/ })).toBeTruthy()
     expect(screen.queryByText('4.0 GiB')).toBeNull()
@@ -179,7 +218,7 @@ describe('DashboardOverlay tabs', () => {
   it('locks other maintenance actions while cache clearing is being confirmed', async () => {
     let confirm!: (value: boolean) => void
     box.confirmDialog.mockReturnValue(new Promise<boolean>((resolve) => { confirm = resolve }))
-    renderComfyPanel()
+    await renderComfyPanel()
     fireEvent.click(screen.getByRole('button', { name: '清理缓存并释放显存' }))
     expect(screen.getByRole('button', { name: '重启 ComfyUI' })).toBeDisabled()
     confirm(true)
@@ -190,16 +229,16 @@ describe('DashboardOverlay tabs', () => {
     { pending: true, result: undefined, message: '正在重启 ComfyUI，等待服务恢复…' },
     { pending: false, result: false, message: '重启请求已接收，暂未确认服务恢复。' },
     { pending: false, result: true, message: 'ComfyUI 重启成功，服务已重新上线。' },
-  ])('reports restart verification ($message)', ({ pending, result, message }) => {
+  ])('reports restart verification ($message)', async ({ pending, result, message }) => {
     box.restartPending = pending
     box.restartResult = result
-    renderComfyPanel()
+    await renderComfyPanel()
     expect(screen.getByRole('status')).toHaveTextContent(message)
   })
 
   it('requires confirmation before clearing the idle ComfyUI cache', async () => {
     box.confirmDialog.mockResolvedValue(true)
-    renderComfyPanel()
+    await renderComfyPanel()
     expect(screen.getByText('4.0 GiB')).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: '清理缓存并释放显存' }))
     await waitFor(() => expect(box.clearCache).toHaveBeenCalledOnce())
@@ -208,10 +247,10 @@ describe('DashboardOverlay tabs', () => {
 
   it.each([{ queue: 1, online: true }, { queue: 0, online: false }])(
     'blocks clearing when ComfyUI cannot confirm an idle queue (%o)',
-    ({ queue, online }) => {
+    async ({ queue, online }) => {
       box.comfyQueue = queue
       box.comfyOnline = online
-      renderComfyPanel()
+      await renderComfyPanel()
       const button = screen.getByRole<HTMLButtonElement>('button', { name: '清理缓存并释放显存' })
       expect(button.disabled).toBe(true)
       fireEvent.click(button)
@@ -252,7 +291,7 @@ describe('DashboardOverlay tabs', () => {
     expect(within(table.getByRole('row', { name: /rerank/ })).getByText('暂无查询')).toBeTruthy()
   })
 
-  it('places service and connection health immediately after resources', () => {
+  it('places service and connection health immediately after resources', async () => {
     renderSystemPanel()
     const resources = screen.getByRole('region', { name: '资源与运行时' })
     const connections = screen.getByRole('region', { name: '服务与连接' })
@@ -260,7 +299,7 @@ describe('DashboardOverlay tabs', () => {
     expect(screen.getByText('HTTP 200')).toBeTruthy()
     expect(screen.queryByText('http://127.0.0.1:8888')).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: '清理缓存并释放显存' })).not.toBeInTheDocument()
-    fireEvent.click(screen.getByRole('tab', { name: 'ComfyUI' }))
+    await openComfyDetails()
     expect(screen.getByText('队列任务')).toBeVisible()
     expect(screen.getByText('http://127.0.0.1:8888')).toBeVisible()
     expect(screen.getByText('监听地址（1）').closest('details')?.open).toBe(false)
@@ -274,7 +313,7 @@ describe('DashboardOverlay tabs', () => {
       { name: 'active-engine', status: 'loaded', type: 'llm' },
       { name: 'failed-engine', status: 'failed', type: 'llm', status_detail: 'GPU memory exhausted' },
     ]
-    render(<DashboardOverlay />)
+    renderDashboard()
     fireEvent.click(screen.getByRole('button', { name: /加载失败.*查看模型/ }))
     expect(screen.getByRole('tab', { name: '模型' }).getAttribute('aria-selected')).toBe('true')
     expect(screen.getByText('failed-engine')).toBeTruthy()

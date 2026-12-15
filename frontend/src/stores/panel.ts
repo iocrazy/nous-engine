@@ -3,7 +3,7 @@ import { create } from 'zustand'
 export type OverlayId =
   | 'dashboard'
   | 'training'
-  | 'models'           // 引擎库
+  | 'models'           // 模型库
   | 'settings'
   | 'api-keys-list'    // m10 v3 API Key 列表
   | 'api-key-detail'   // m10 详情（id 从 URL 取）

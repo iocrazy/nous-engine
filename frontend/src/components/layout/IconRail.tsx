@@ -46,7 +46,7 @@ const TOP_NAVS: { id: OverlayId; icon: typeof LayoutDashboard; label: string }[]
 ]
 
 const MID_NAVS: { id: OverlayId; icon: typeof Layers; label: string }[] = [
-  { id: 'models', icon: Layers, label: '引擎库' },
+  { id: 'models', icon: Layers, label: '模型库' },
   { id: 'api-keys-list', icon: KeyRound, label: 'API Key' },
   { id: 'history', icon: Images, label: '图库' },
   { id: 'usage', icon: BarChart3, label: '用量' },

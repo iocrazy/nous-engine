@@ -28,7 +28,7 @@ import ComfyBridgeSection from '../settings/ComfyBridgeSection'
 //
 // 现有 backend-bound "通用" 内容（路径 / GPU / 服务地址）拆到对应子页：
 //   - 引擎默认 = 路径。GPU 归属**不在这里配** —— 每模型覆盖
-//     (model_runtime_overrides 表,引擎库右键)才是真相源,没覆盖则
+//     (model_runtime_overrides 表,模型库右键)才是真相源,没覆盖则
 //     GPUAllocator.get_best_gpu 按实时空闲显存自动选卡。
 //   - 数据库 = redisUrl + apiBaseUrl
 //   其它子页 placeholder（标注"敬请期待"），结构先齐了再逐步接通。
