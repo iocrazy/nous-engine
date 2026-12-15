@@ -98,16 +98,23 @@ export function LaunchParamsEditor({
 
   const can = (k: keyof LaunchParamsBody) => editable.includes(k)
 
+  const basalt = can('vram_reserve_mib')
   const onReset = (k: keyof LaunchParamsBody) =>
     saveAndDropDraft(
       { [k]: null } as LaunchParamsBody,
-      k === 'max_model_len' && reloadOnChange,
+      basalt || (k === 'max_model_len' && reloadOnChange),
     )
   // 四个 ResetButton 的公共入参,免得每处重复三行。
   const resetProps = { overridden, disabled: update.isPending, onReset }
 
   const payload = sanitizeLaunchParams(draft)
-  const canSave = Object.keys(payload).length > 0
+  const validBasaltInputs = !basalt || (
+    Object.keys(payload).length === Object.keys(draft).length &&
+    Number(num('max_model_len')) <= 1048576 &&
+    Number(num('vram_reserve_mib')) >= 128 &&
+    Number(num('vram_reserve_mib')) <= 1048576
+  )
+  const canSave = validBasaltInputs && Object.keys(payload).length > 0
   const contextPresets = choices.max_model_len?.map((value) => ({
     label: value === 524288 ? '512K' : value === 262144 ? '256K' : value === 8192 ? '8K' : `${value}`,
     value,
@@ -134,10 +141,10 @@ export function LaunchParamsEditor({
               key={p.value}
               type="button"
               disabled={update.isPending}
-              onClick={() => saveAndDropDraft(
-                { max_model_len: p.value },
-                reloadOnChange,
-              )}
+              onClick={() => {
+                if (basalt) setDraft(previous => ({ ...previous, max_model_len: p.value }))
+                else saveAndDropDraft({ max_model_len: p.value }, reloadOnChange)
+              }}
             >
               {p.label}
             </button>
@@ -145,12 +152,33 @@ export function LaunchParamsEditor({
           <ResetButton k="max_model_len" {...resetProps} />
         </div>
         <p style={{ color: 'var(--muted)', marginTop: 4 }}>
-          {fixedContextPresets
+          {basalt
+            ? '上下文最多 1,048,576 个 token。实际容量取决于可用显存。'
+            : fixedContextPresets
             ? '切换 Strata 档位会在模型已加载时自动卸载并重新加载;有推理请求时会拒绝切换。'
             : <>上下文与并发此消彼长:同样的 KV 池,长度减半则并发翻倍。
               调大可能因 KV 装不下而<strong>起不来</strong>(vLLM 启动时会拒绝),失败原因会显示在本窗口顶部。</>}
         </p>
       </div>
+      )}
+
+      {basalt && (
+        <div>
+          <label>
+            预留显存（MiB）
+            <input
+              type="number"
+              min={128}
+              max={1048576}
+              value={num('vram_reserve_mib')}
+              onChange={event => onNumChange('vram_reserve_mib')(event.target.value)}
+              style={{ width: 110, marginLeft: 6 }}
+            />
+          </label>
+          <ResetButton k="vram_reserve_mib" {...resetProps} />
+          <p className="mt-1 text-[var(--muted)]">Basalt 会为其他程序留出这部分显存。最少 128 MiB。</p>
+          {!validBasaltInputs && <p role="alert">请填写范围内的正整数。</p>}
+        </div>
       )}
 
       {can('max_num_seqs') && (
@@ -216,24 +244,26 @@ export function LaunchParamsEditor({
           type="button"
           disabled={update.isPending || !canSave}
           onClick={() => {
-            save(payload)
+            save(payload, basalt)
             setDraft({})
           }}
         >
-          保存
+          {basalt ? '保存并应用' : '保存'}
         </button>
         <span style={{ color: 'var(--muted)' }}>
           {update.isPending
             ? '保存中…'
+            : basalt ? '已加载的模型会重新加载。正在推理时无法应用。'
             : '已保存的改动需 unload + load 才生效;起不来时失败原因会显示在本窗口顶部'}
         </span>
       </div>
 
-      <p style={{ color: 'var(--muted)', borderTop: '1px solid var(--border)', paddingTop: 8 }}>
+      {update.error && <p role="alert">{update.error.message}</p>}
+      {!basalt && <p style={{ color: 'var(--muted)', borderTop: '1px solid var(--border)', paddingTop: 8 }}>
         显存预算不在这里 —— 走「显存预算」那栏(绝对 GiB)。
         <code>gpu_memory_utilization</code> 是「占该卡总量」的比例,换卡必须重算,
         所以不作为可编辑项。
-      </p>
+      </p>}
     </div>
   )
 }

@@ -343,6 +343,7 @@ _PREFIX_CACHING_VLLM_ALIASES = ("enable-prefix-caching", "enable_prefix_caching"
 #:   - tp 是**放置结论**(_placement 定),不是调优旋钮。
 #: `tests/test_launch_params_endpoint.py` 有机检盯着这两类键别混进来。
 LAUNCH_PARAM_WHITELIST = frozenset({
+    "vram_reserve_mib",
     "max_model_len",
     "max_num_seqs",
     "max_num_batched_tokens",

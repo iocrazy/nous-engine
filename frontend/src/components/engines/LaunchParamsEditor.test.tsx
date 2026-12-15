@@ -187,3 +187,19 @@ describe('LaunchParamsEditor', () => {
     })
   })
 })
+
+it('Basalt 校验预留显存并一次应用上下文和显存设置', () => {
+  render(<LaunchParamsEditor engineName="qwen4"
+    current={{ max_model_len: 8192, vram_reserve_mib: 24576 }}
+    editable={['max_model_len', 'vram_reserve_mib']} overridden={[]} />)
+  fireEvent.click(screen.getByText('128K'))
+  const input = screen.getByLabelText('预留显存（MiB）')
+  fireEvent.change(input, { target: { value: '127' } })
+  expect(screen.getByText('保存并应用')).toBeDisabled()
+  fireEvent.change(input, { target: { value: '20480' } })
+  expect(mutate).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByText('保存并应用'))
+  expect(mutate).toHaveBeenCalledWith({
+    name: 'qwen4', body: { max_model_len: 131072, vram_reserve_mib: 20480 }, reload: true,
+  })
+})

@@ -1,31 +1,56 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/usr/bin/python3 -I
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
 
-if [[ $# -ne 2 || ! "$2" =~ ^[a-z0-9]([a-z0-9_-]{0,62}[a-z0-9])?$ ]]; then
-  echo "usage: basalt-control start|stop|check INSTANCE" >&2
-  exit 64
-fi
 
-unit="nous-engine-basalt@$2.service"
-case "$1" in
-  start)
-    [[ -r "/etc/nous-engine/basalt/$2.json" && -x /media/heygo/program/apps/nous-engine/runtimes/basalt/current/bin/basalt ]] || {
-      echo "Basalt runtime or instance configuration is missing" >&2
-      exit 78
-    }
-    exec /usr/bin/systemctl start "$unit"
-    ;;
-  stop)
-    exec /usr/bin/systemctl stop "$unit"
-    ;;
-  check)
-    state=$(/usr/bin/systemctl show --property=ActiveState --value "$unit")
-    if [[ "$state" != active && "$state" != activating ]]; then
-      echo "$unit: $state; see journalctl -u $unit" >&2
-      exit 1
-    fi
-    ;;
-  *)
-    exit 64
-    ;;
-esac
+def configure(path, context, reserve):
+    if not (1 <= context <= 1048576 and 128 <= reserve <= 1048576):
+        raise SystemExit("Invalid Basalt context or VRAM reserve")
+    config = json.loads(path.read_text())
+    model, = config["models"]
+    if model.get("max-context") == context and model.get("vram-reserve-mib") == reserve:
+        return
+    model.update({"max-context": context, "vram-reserve-mib": reserve})
+    with tempfile.TemporaryDirectory(dir=path.parent) as staging:
+        candidate = Path(staging) / path.name
+        candidate.write_text(json.dumps(config, indent=2) + "\n")
+        candidate.chmod(path.stat().st_mode & 0o777)
+        candidate.replace(path)
+
+
+def main(args):
+    if args == ["--supports-launch-params"]:
+        return
+    if len(args) not in (2, 4) or not re.fullmatch(r"[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?", args[1]):
+        raise SystemExit("usage: basalt-control start|stop|check INSTANCE [CONTEXT RESERVE_MIB]")
+    action, instance, *params = args
+    unit = f"nous-engine-basalt@{instance}.service"
+    if action == "start":
+        path = Path("/etc/nous-engine/basalt") / f"{instance}.json"
+        if not path.is_file() or path.is_symlink():
+            raise SystemExit("Missing Basalt instance configuration")
+        if not os.access("/media/heygo/program/apps/nous-engine/runtimes/basalt/current/bin/basalt", os.X_OK):
+            raise SystemExit("Missing Basalt runtime")
+        if params:
+            if not all(re.fullmatch(r"[0-9]{1,7}", value) for value in params):
+                raise SystemExit("Invalid Basalt parameters")
+            configure(path, int(params[0]), int(params[1]))
+    elif params or action not in {"stop", "check"}:
+        raise SystemExit("Invalid Basalt action")
+    if action == "check":
+        state = subprocess.check_output(
+            ["/usr/bin/systemctl", "show", "--property=ActiveState", "--value", unit], text=True
+        ).strip()
+        if state not in {"active", "activating"}:
+            raise SystemExit(f"{unit}: {state}")
+        return
+    os.execv("/usr/bin/systemctl", ["systemctl", action, unit])
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

@@ -80,3 +80,13 @@ Runner 单独迁移到 `/media/heygo/program/apps/nous-engine/runner`。新安�
 再从新目录按安装脚本重建单元和绝对路径 hook，沿用同一个 GitHub runner 注册和专用标签。
 核对服务工作目录、GitHub Online 状态以及现有 job-started 闸门后，重新允许部署。
 旧目录和兼容软链接保留到回退窗口结束。
+
+### Basalt 启动参数
+
+首次部署支持上下文和显存预留的版本前，在已审核的检出目录中由管理员更新控制脚本一次。
+
+```bash
+sudo install -m 0755 -o root -g root infra/systemd/basalt-control /usr/local/lib/nous-engine/basalt-control
+```
+
+脚本兼容两参数启动命令，无需修改 sudoers。之后在模型库右键模型，打开启动参数即可调整。保存并应用会重新加载已加载的空闲模型，未加载的模型在下次启动时读取参数。

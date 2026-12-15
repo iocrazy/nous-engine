@@ -5,7 +5,7 @@
       "alias": "qwen4_35b_a3b_uncensored_basalt",
       "model": "/media/heygo/storage/models/nous/llm/Shockem-Qwen4-35B-A3B-Uncensored-NVFP4-Basalt/Qwen4-35B-A3B-Uncensored-NVFP4.basalt",
       "gpu": 0,
-      "max-context": 8192,
+      "max-context": 131072,
       "kv": "int8",
       "vision": "dynamic",
       "vram-reserve-mib": 24576

@@ -588,6 +588,7 @@ _LAUNCH_PARAM_REDIRECTS = {
 #: 起不来的值,还得人去 DB 里捞。"哪个键、收到了什么、要求是什么"三样都要说清楚,
 #: 否则前端只能把 422/400 原样弹给用户。
 _LAUNCH_PARAM_VALIDATORS: dict[str, tuple] = {
+    "vram_reserve_mib": (lambda v: type(v) is int and 128 <= v <= 1048576, "128 至 1048576 MiB 的整数"),
     # (判定, 人话要求)。None(清除覆盖)在调用处统一放行,不进这里。
     "max_model_len": (lambda v: isinstance(v, int) and not isinstance(v, bool) and v > 0,
                       "正整数"),
@@ -733,6 +734,8 @@ async def set_launch_params(
 
     choices = _launch_param_choices(cfg)
     selected_context = body.get("max_model_len")
+    if "vram_reserve_mib" in editable and selected_context is not None and selected_context > 1048576:
+        raise HTTPException(400, detail="Basalt 上下文长度上限为 1048576")
     if selected_context is not None and choices and selected_context not in choices["max_model_len"]:
         raise HTTPException(
             400,
@@ -821,17 +824,19 @@ async def get_launch_params(name: str):
     ov_params = runtime_override_store.get_overrides().get(name, {}).get("params") or {}
     overridden = sorted(k for k in ov_params if k in _LAUNCH_PARAM_WHITELIST)
     choices = _launch_param_choices(cfg)
+    editable = sorted(_editable_launch_params(cfg))
+    reload_on_change = bool(choices) or "vram_reserve_mib" in editable
     return {
         "name": name,
         "effective": effective,
         "defaults": defaults,
         "overridden": overridden,
-        "editable": sorted(_editable_launch_params(cfg)),
+        "editable": editable,
         "choices": choices,
-        "reload_on_change": bool(choices),
+        "reload_on_change": reload_on_change,
         "hint": (
-            "选择档位后自动重新加载已加载的模型"
-            if choices else "改动需重新加载模型生效(unload + load)"
+            "应用参数后自动重新加载已加载的模型"
+            if reload_on_change else "改动需重新加载模型生效(unload + load)"
         ),
     }
 
