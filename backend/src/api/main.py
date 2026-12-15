@@ -976,6 +976,8 @@ def create_app() -> FastAPI:
     app.include_router(understand.router)
     app.include_router(generate.router)
     app.include_router(tts.router)
+    from src.api.routes import runtimes
+    app.include_router(runtimes.router)
     app.include_router(engines.router)
     app.include_router(engines.gpu_router)
     app.include_router(models_routes.router)

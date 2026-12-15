@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# -ne 2 || ! "$2" =~ ^[a-z0-9]([a-z0-9_-]{0,62}[a-z0-9])?$ ]]; then
+  echo "usage: basalt-control start|stop|check INSTANCE" >&2
+  exit 64
+fi
+
+unit="nous-engine-basalt@$2.service"
+case "$1" in
+  start)
+    [[ -r "/etc/nous-engine/basalt/$2.json" && -x /media/heygo/program/apps/nous-engine/runtimes/basalt/current/bin/basalt ]] || {
+      echo "Basalt runtime or instance configuration is missing" >&2
+      exit 78
+    }
+    exec /usr/bin/systemctl start "$unit"
+    ;;
+  stop)
+    exec /usr/bin/systemctl stop "$unit"
+    ;;
+  check)
+    state=$(/usr/bin/systemctl show --property=ActiveState --value "$unit")
+    if [[ "$state" != active && "$state" != activating ]]; then
+      echo "$unit: $state; see journalctl -u $unit" >&2
+      exit 1
+    fi
+    ;;
+  *)
+    exit 64
+    ;;
+esac

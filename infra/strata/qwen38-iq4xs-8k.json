@@ -1,11 +1,11 @@
 {
-  "exe": "/media/heygo/program/projects-code/github-repos/Strata/engine/strata",
+  "exe": "/media/heygo/program/apps/nous-engine/runtimes/strata/current/engine/strata",
   "args": [
     "--pack", "/media/heygo/storage/models/nous/runtime/strata-data/packs/orca-iq4_xs",
     "--native", "/media/heygo/storage/models/nous/llm/qwen3.8-flash-next/Uncensored-IQ4_XS/Qwen3.8-Flash-Next-Uncensored.IQ4_XS.gguf",
     "--ple-gguf", "/media/heygo/storage/models/nous/llm/qwen3.8-flash-next/Uncensored-IQ4_XS/Qwen3.8-Flash-Next-Uncensored.IQ4_XS.gguf",
     "--ple-io", "mmap",
-    "--expert-profile", "/media/heygo/program/projects-code/github-repos/Strata/data/expert-profile.bin",
+    "--expert-profile", "/media/heygo/program/apps/nous-engine/runtimes/strata/current/data/expert-profile.bin",
     "--expert-cache", "auto",
     "--prefill", "auto",
     "--spec", "4",
@@ -15,13 +15,13 @@
     "--vision",
     "--vram-reserve-mib", "5000"
   ],
-  "cwd": "/media/heygo/program/projects-code/github-repos/Strata",
+  "cwd": "/media/heygo/program/apps/nous-engine/runtimes/strata/current",
   "tokenizer": "/media/heygo/storage/models/nous/runtime/strata-data/packs/orca-iq4_xs/tokenizer",
   "model_name": "qwen3.8-flash-next-uncensored-iq4_xs-8k",
-  "log": "/media/heygo/program/projects-code/github-repos/Strata/strata-iq4_xs-8k.log",
+  "log": "/media/heygo/program/apps/nous-engine/runtimes/strata/current/strata-iq4_xs-8k.log",
   "lib_dirs": [
-    "/media/heygo/program/projects-code/github-repos/Strata/.venv/lib/python3.12/site-packages/nvidia/cu13/bin",
-    "/media/heygo/program/projects-code/github-repos/Strata/.venv/lib/python3.12/site-packages/nvidia/cu13/lib64"
+    "/media/heygo/program/apps/nous-engine/runtimes/strata/current/cuda/bin",
+    "/media/heygo/program/apps/nous-engine/runtimes/strata/current/cuda/lib64"
   ],
   "port": 18080,
   "gpu": 1,
@@ -29,7 +29,7 @@
   "host": "127.0.0.1",
   "open_browser": false,
   "vision": {
-    "exe": "/media/heygo/program/projects-code/github-repos/Strata/engine/strata-vision",
+    "exe": "/media/heygo/program/apps/nous-engine/runtimes/strata/current/engine/strata-vision",
     "mmproj": "/media/heygo/storage/models/nous/llm/qwen3.8-flash-next/Uncensored-IQ4_XS/Qwen3.8-Flash-Next-Uncensored.mmproj-f16.gguf",
     "model": "/media/heygo/storage/models/nous/llm/qwen3.8-flash-next/Uncensored-IQ4_XS/Qwen3.8-Flash-Next-Uncensored.IQ4_XS.gguf",
     "gpu": false,

@@ -20,7 +20,7 @@ class Settings(BaseSettings):
     # 路径收口(spec 2026-06-19):.env 只给两个绝对根 —— 模型库 + 代码库。各子根
     # 由 configs/model_roots.yaml 的相对结构派生(见 _derive_paths)。重格/搬盘只改这两行。
     MODELS_ROOT: str = "/media/heygo/storage/models"
-    REPOS_ROOT: str = "/media/heygo/program/projects-code/github-repos"
+    REPOS_ROOT: str = ""
 
     # 以下 5 个**留空即从根派生**(_derive_paths 填);仍是真字段 —— 消费代码 settings.XXX
     # 不变、测试可 setattr 注入、需要时也能在 .env/settings.yaml 显式覆盖单个(可选,非必需)。
@@ -34,7 +34,9 @@ class Settings(BaseSettings):
     def _derive_paths(self) -> "Settings":
         """空值的子根从 MODELS_ROOT/REPOS_ROOT + model_roots.yaml 派生。已显式给的保留。"""
         r = _model_roots()
-        m, repo = Path(self.MODELS_ROOT), Path(self.REPOS_ROOT)
+        m = Path(self.MODELS_ROOT)
+        repo = Path(self.REPOS_ROOT) if self.REPOS_ROOT else Path(self.NOUS_RUNTIME_ROOT) / "tts"
+        self.REPOS_ROOT = str(repo)
         if not self.LOCAL_MODELS_PATH:
             self.LOCAL_MODELS_PATH = str(m / r["models"]["local"])
         if not self.NAS_MODELS_PATH:
@@ -46,6 +48,8 @@ class Settings(BaseSettings):
         if not self.INDEXTTS_REPO_PATH:
             self.INDEXTTS_REPO_PATH = str(repo / r["repos"]["indextts"])
         return self
+
+    NOUS_RUNTIME_ROOT: str = "/media/heygo/program/apps/nous-engine/runtimes"
 
     VLLM_BASE_URL: str = "http://localhost:8100"
     VL_MODEL: str = "Qwen2.5-VL-7B-Instruct"  # default model for /api/v1/understand

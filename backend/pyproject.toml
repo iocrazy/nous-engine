@@ -32,23 +32,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Inference extras: vllm + modelscope pull in torch/CUDA kernels (~11GB).
-# Backend API server code does NOT import these — it talks to vllm subprocess
-# via HTTP. They are only needed in the environment that actually runs
-# `vllm serve` (see backend/scripts/start_vllm.sh) or hits modelscope directly.
-#
-# Install:
-#   - API server dev/test:  uv sync              (no inference deps, small venv)
-#   - vLLM inference host:  uv sync --extra inference
-#
-# This split prevents the pytest test-venv from dlopening libcudart on dual-GPU
-# hosts, which otherwise conflicts with gnome-shell's GPU1 compositor and
-# causes NVIDIA driver resets (X session logout). See conftest.py top-of-file
-# comment about CUDA_VISIBLE_DEVICES for additional defense-in-depth.
-# TTS extras: cosyvoice2 引擎运行时依赖**最小子集**(CosyVoice repo 经 sys.path 引入,代码不装包)。
-# 不能整套灌它的 requirements.txt —— 它钉 diffusers==0.29.0/numpy 1.26 等旧版本。
-# 本子集真机收敛验证过(import CosyVoice2 OK,不触碰 numpy/torch 钉)。
-# torchaudio 不在这里显式列:由 vllm(inference)与 voxcpm 传递引入,版本随 vllm 的 torch 钉。
+# CosyVoice loads its source tree at runtime and needs the backend CUDA/Torch stack.
 tts = [
     "hyperpyyaml>=1.2",
     "onnxruntime-gpu>=1.18",
@@ -70,19 +54,12 @@ tts = [
 ]
 
 inference = [
-    # 全栈 bump 2026-06-03(spike 2f452cf 验证可行,SSIM 0.9772):vllm 0.22.0 钉 torch==2.11.0
-    # (PyPI 默认即 cu13:cuda-toolkit==13.0.2 + nvidia-cudnn-cu13),对齐 ComfyUI 的 torch 2.11+cu130
-    # / Blackwell。vllm 0.22 依赖 nvidia-cutlass-dsl[cu13] + flashinfer 0.6.11,全 cu13。
-    # 动机:栈更新统一到 cu13(fp8 加速已证伪解耦,见 7b2758d)。
-    # 2026-09-04 升到 0.28.x(Qwen3.8/Qwen3.5 混合线性注意力 + 视觉塔架构需要 ≥0.24)。
-    # 0.28 钉 torch==2.13.0 + torchvision==0.28.0 + **torchaudio==2.11.0**(即 torchaudio
-    # 2.11 是官方认可的、可配 torch 2.13 的版本,不必为它卡在 0.26)。torchcodec>=0.14。
-    "vllm>=0.28.0",
+    "torch==2.13.0",
+    "torchvision==0.28.0",
+    "torchaudio==2.11.0",
+    "transformers==5.16.1",
+    "safetensors>=0.8",
     "modelscope>=1.34.0",
-    # ASR(Qwen3-ASR)音频解码 = vllm[audio]。vLLM 的转写端点 multimodal/media/audio.py
-    # 先试 soundfile、回退 PyAV(av)解码上传音频;缺这些 vLLM 对**任何**音频都抛
-    # "Invalid or unsupported audio file"(2026-06-21 真机踩:#583 重建 prod venv 只 `uv sync
-    # --extra inference`,没带音频库 → ASR 服务全 400)。librosa 供重采样。
     "soundfile>=0.12",
     "av>=13",
     "librosa>=0.10",

@@ -23,10 +23,10 @@ StartLimitIntervalSec=0
 Type=simple
 User=heygo
 Group=heygo
-WorkingDirectory=/media/heygo/program/projects-code/repos/nous-engine/infra/moss-asr
+WorkingDirectory=/media/heygo/program/apps/nous-engine/server/infra/moss-asr
 # 独立 venv + 全部 GPU/CUDA_HOME/PATH/端口 出口都在 start_serve.sh 里(sh 脚本启动,
 # 进程 cmdline 干净,便于 cgroup 收束)。
-ExecStart=/media/heygo/program/projects-code/repos/nous-engine/infra/moss-asr/start_serve.sh
+ExecStart=/media/heygo/program/apps/nous-engine/server/infra/moss-asr/start_serve.sh
 # UUID 钉到 index0 的 Pro 5000(72GB)。裸 cuda:0 随枚举顺序/槽位变不可靠;UUID 绑定不变。
 # 2026-09-20 两卡改造:原先钉的是 Pro 6000(GPU-d24ed424…),那张现在**由 ComfyUI 独占**,
 # ASR 绝不能落上去。start_serve.sh 里也 export 了同一 UUID(直接跑脚本时生效),这里再

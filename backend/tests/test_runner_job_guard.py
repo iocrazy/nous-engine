@@ -73,3 +73,26 @@ def test_multiple_allowed_workflows():
              RUNNER_GUARD_ALLOWED_EVENTS="push schedule workflow_dispatch",
              GITHUB_WORKFLOW_REF=other, GITHUB_EVENT_NAME="schedule")
     assert r.returncode == 0, r.stderr
+
+
+def test_runner_install_blocks_old_working_directory(tmp_path):
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    for name, body in {
+        "id": "printf 'heygo\\n'",
+        "systemctl": "printf '/old/runner-engine\\n'",
+        "gh": "exit 99",
+    }.items():
+        stub = fake_bin / name
+        stub.write_text(f"#!/bin/sh\n{body}\n")
+        stub.chmod(0o755)
+    target = tmp_path / "new-runner"
+    install_script = GUARD.with_name("install-prod-runner.sh")
+    result = subprocess.run(
+        ["bash", str(install_script)],
+        env={**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}", "RUNNER_DIR": str(target)},
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 1
+    assert "仍指向 /old/runner-engine" in result.stderr
+    assert not target.exists()

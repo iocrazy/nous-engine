@@ -39,10 +39,13 @@ def test_adapter_is_inference_adapter(tmp_path):
     assert a.estimated_vram_mb == 9000
 
 
-def test_build_env_pins_uuid_not_index(tmp_path):
+def test_build_env_pins_uuid_not_index(tmp_path, monkeypatch):
     """env 完整复刻 start_serve.sh 且 CUDA_VISIBLE_DEVICES 钉 UUID(不是 device index)。"""
     a = _make(tmp_path)
+    monkeypatch.setenv("PYTHONPATH", "/backend")
     env = a._build_env()
+    assert "PYTHONPATH" not in env
+    assert env["VIRTUAL_ENV"] == str(a._venv_dir)
     assert env["CUDA_VISIBLE_DEVICES"] == _UUID  # UUID,不是 "0"/"cuda:0"
     assert env["CUDA_DEVICE_ORDER"] == "PCI_BUS_ID"
     assert env["HF_HUB_OFFLINE"] == "1"

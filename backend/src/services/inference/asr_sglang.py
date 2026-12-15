@@ -49,6 +49,9 @@ from src.services.inference.base import (
     MediaModality,
 )
 
+from src.services.inference.runtime_catalog import omni_version
+from src.services.inference.runtime_install import SGLANG_OMNI_RUNTIME
+
 logger = logging.getLogger(__name__)
 
 
@@ -67,6 +70,8 @@ class SGLangOmniAdapter(InferenceAdapter):
     infer()  → 未实现(ASR 经端点直连 base_url 的 /v1/audio/transcriptions)
     """
 
+    runtime_id = "sglang-omni"
+    runtime_name = "SGLang Omni"
     modality = MediaModality.AUDIO
     # mem_fraction_static 0.10 × 71.7GB(Pro 5000)≈7.2GB,2026-09-20 真机实测稳态
     # 8996 MiB(profiling 峰值高于静态预算,故按实测取整报 9000)。供 UI/预算展示,
@@ -89,9 +94,11 @@ class SGLangOmniAdapter(InferenceAdapter):
         **kwargs: Any,
     ):
         super().__init__(paths=paths, device=device)
-        # 路径从仓库根推导,params 可覆盖(测试/临时实例)。
         root = _repo_root()
-        self._venv_dir = Path(venv_dir) if venv_dir else root / "infra" / "moss-asr" / ".venv"
+        self._venv_dir = (
+            Path(venv_dir) if venv_dir
+            else SGLANG_OMNI_RUNTIME.selected_directory() / ".venv"
+        )
         self._config_path = (
             Path(config_path) if config_path
             else root / "infra" / "moss-asr" / "moss_config.yaml"
@@ -138,6 +145,9 @@ class SGLangOmniAdapter(InferenceAdapter):
     def _build_env(self) -> dict[str, str]:
         """完整复刻 start_serve.sh 的运行环境。"""
         env = dict(os.environ)
+        for key in ("PYTHONHOME", "PYTHONPATH"):
+            env.pop(key, None)
+        env["VIRTUAL_ENV"] = str(self._venv_dir)
         cuda_home = self._venv_dir / "lib" / "python3.12" / "site-packages" / "nvidia" / "cu13"
         venv_bin = str(self._venv_dir / "bin")
         # torch 默认 FASTEST_FIRST 按算力排序会把 Pro 6000 排到 cuda:0(那是 ComfyUI 的卡);
@@ -192,6 +202,7 @@ class SGLangOmniAdapter(InferenceAdapter):
             self._gpu_uuid, port, " ".join(argv),
         )
 
+        self.runtime_version = omni_version(self._venv_dir)
         self._process = subprocess.Popen(
             argv,
             stdout=subprocess.PIPE,

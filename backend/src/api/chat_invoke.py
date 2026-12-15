@@ -25,6 +25,7 @@ from src.services.inference.vllm_endpoint import (
     VLLMNoEndpoint,
     VLLMNotLoaded,
     get_vllm_base_url,
+    upstream_model_name,
 )
 
 logger = logging.getLogger(__name__)
@@ -140,6 +141,7 @@ class ChatEndpoint:
     engine_name: str
     base_url: str
     max_model_len: int
+    upstream_model: str = ""
 
 
 async def resolve_chat_endpoint(
@@ -164,10 +166,9 @@ async def resolve_chat_endpoint(
         ) from e
     except VLLMNoEndpoint as e:
         raise HTTPException(500, detail=str(e)) from e
-    # adapter 只用来读 max_model_len(下游 clamp max_tokens)。
     adapter = model_mgr.get_adapter(engine_name)
     max_model_len = getattr(adapter, "max_model_len", 4096) or 4096
-    return ChatEndpoint(engine_name=engine_name, base_url=base_url, max_model_len=max_model_len)
+    return ChatEndpoint(engine_name, base_url, max_model_len, upstream_model_name(adapter))
 
 
 def clamped_max_tokens(requested: int | None, max_model_len: int) -> int | None:
@@ -199,6 +200,8 @@ async def invoke_chat_nonstream(
     `path`:默认 chat;`/v1/rerank` 等 pooling 端点复用同一套引用护栏 / 用量 / 配额
     (响应里 usage 只有 prompt_tokens/total_tokens 时 completion 记 0)。
     """
+    if path == "/v1/chat/completions" and endpoint.upstream_model:
+        body = {**body, "model": endpoint.upstream_model}
     # C3:请求期间对 engine 加引用,防 memory_guard / idle-TTL 中途 evict。finally 释放。
     proxy_ref = f"proxy-{uuid.uuid4().hex}"
     if model_mgr is not None:

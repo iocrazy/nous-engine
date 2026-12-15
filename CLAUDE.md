@@ -28,7 +28,7 @@ The UI route `/api-keys` is the React Router path users see; the backend endpoin
 
 - **自动上线(2026-09-27 起主路径)**:PR 合进 master → CI(`ci.yml`)在 master 上跑绿 →
   `.github/workflows/deploy.yml` 在**生产机本机的 self-hosted runner**(label `nous-engine-prod`,
-  服务 `actions.runner.iocrazy-nous-engine.*`,目录 `/media/heygo/program/datahub/nous/data/runner-engine`)
+  服务 `actions.runner.iocrazy-nous-engine.*`,目录 `/media/heygo/program/apps/nous-engine/runner`)
   上跑闸门 `infra/autodeploy-guard.sh`(开关关着 / ComfyUI 渲染进行中 → job 标红、不上线)→
   `deploy.sh` → 校验生产 HEAD 含该提交。被闸门拒过之后 `gh workflow run deploy.yml` 重试;
   `enginectl autodeploy off|on` 是开关。仓库是 **public**:安全靠两道闸 —— GitHub fork PR 审批
@@ -42,6 +42,7 @@ The UI route `/api-keys` is the React Router path users see; the backend endpoin
   或生产机上直接 `./infra/deploy.sh`。
 - **Python 3.13.14**(`.python-version`,2026-09-09 起;CI/生产/开发机统一)。生产 `.venv` 只装
   `--extra inference`(出图走 ComfyUI 桥,仓库已无 diffusers 依赖)。
+  vLLM 和 Basalt 的版本环境位于 `NOUS_RUNTIME_ROOT`。部署脚本在重启前校验 vLLM 当前版本。
   **uv 的 venv 目录绝不能 `mv` 改名**:`bin/*` 入口脚本是绝对路径 shebang,改名后 `bin/uvicorn`
   ENOENT、unit 起不来(2026-09-09 生产停 4.5 分钟)。要换 venv 就在最终路径 `rm -rf .venv &&
   uv sync --extra inference`(轮子全在缓存,秒级);deploy.sh 重启前会跑 `uv run uvicorn

@@ -16,6 +16,6 @@ User=heygo
 Group=heygo
 Environment=NOUS_DB_BACKUP_DIR=/mnt/heytime/Sources/backup/nous-db-dumps
 Environment=NOUS_DB_BACKUP_KEEP_DAYS=14
-ExecStart=/media/heygo/program/projects-code/repos/nous-engine/infra/db/backup.sh
+ExecStart=/media/heygo/program/apps/nous-engine/server/infra/db/backup.sh
 StandardOutput=journal
 StandardError=journal

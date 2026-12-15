@@ -4,40 +4,23 @@
 核心工具是 **`infra/bootstrap.sh`** 编排器(设计见
 `docs/superpowers/specs/2026-06-23-fresh-format-bootstrap-design.md`)。
 
-## ⚠️ 关键前提:全量 bootstrap 要在 **nous-prod 检出**里跑
+## 生产目录
 
-systemd unit(`infra/systemd/*.service`)把检出路径**写死成 `…/nous-prod`**
-(`WorkingDirectory`/`ExecStart`)。所以不管你在哪跑 bootstrap,systemd 永远 serve
-`nous-prod`。**provision 的检出必须 == 被 serve 的检出**,否则装出的服务起不来
-(services 段现在会校验:`nous-prod` 无 venv 直接拒装并提示)。
-
-> 结论:把生产检出 clone/worktree 成 `…/nous-prod`,**在它里面**跑全量 bootstrap。
-> dev 检出(`nous-engine`)是可选的、事后再加(`git worktree`)。
-
-## TL;DR
+systemd 从 `/media/heygo/program/apps/nous-engine/server` 运行后端。
+开发使用独立克隆，见 [生产目录布局](PROD_CHECKOUT.md)。
 
 ```bash
-ROOT=/media/heygo/Program/projects-code/_playground
-
-# 0. 装系统级前提(bootstrap 不代装,见下「OS 层」)
-# 1. clone 成生产检出 nous-prod(systemd 指向它)
-git clone git@github.com:iocrazy/nous-engine.git "$ROOT/nous-prod"
-cd "$ROOT/nous-prod"
-touch .nous-production            # deploy.sh 凭它放行
-
-# 2. 体检:一屏看清缺什么(只读,零改动)
+prod=/media/heygo/program/apps/nous-engine/server
+mkdir -p "${prod%/*}"
+git clone https://github.com/iocrazy/nous-engine.git "$prod"
+cd "$prod"
+touch .nous-production
 ./infra/bootstrap.sh --check
-
-# 3. 全量一键(需 root;幂等,已就位即跳过)—— 在 nous-prod 里跑
 sudo ./infra/bootstrap.sh
-#    若 .env 是新建的 → 脚本会停下让你填 DATABASE_URL 密码等,填完重跑
-#    若要从备份恢复 DB:sudo ./infra/bootstrap.sh --restore /path/to/nous_engine.dump
-
-# 4.(可选)事后加 dev 检出,各用各的 worktree,不抢生产
-git -C "$ROOT/nous-prod" worktree add "$ROOT/nous-engine" master
 ```
 
-跑完 `--check` 应全 OK,本机 `http://127.0.0.1:8000/healthz` 返回 200(公网隧道已退役,无公网入口)。
+首次生成 `.env` 后，补齐生产配置并重新运行。恢复数据库时可用
+`sudo ./infra/bootstrap.sh --restore /path/to/nous_engine.dump`。
 
 ## OS 层(bootstrap 不代装,只 `--check` 报缺)
 
@@ -70,21 +53,12 @@ git -C "$ROOT/nous-prod" worktree add "$ROOT/nous-engine" master
 | preflight | OS/盘/驱动/CLI 体检(只读) | 任意 |
 | secrets   | `.env`(模板+admin secret) | root |
 | db        | apt 装 pg17(自动加 PGDG 源)+ 建 role/库 + 可选 `--restore` | root |
-| deps      | 后端 `uv sync --extra inference` | 真实用户(非 root) |
+| deps      | 后端依赖及独立 vLLM 运行时 | 真实用户(非 root) |
 | build     | 前端 `npm ci` + `npm run build` | 真实用户 |
-| checkout  | 派生专用 prod worktree + 标记 + `.env` symlink | 真实用户 |
+| checkout  | 独立生产克隆和生产标记 | 真实用户 |
 | services  | `install.sh`(单元+enginectl+sudoers+enable)+ healthz 自检 | root |
 
 单独重跑某段:`sudo ./infra/bootstrap.sh --stage db`。
-
-## 生产/dev 检出分离(可选但推荐)
-
-systemd 单元指向**专用 prod 检出** `…/nous-prod`(detached,deploy 独占),dev 用
-`nous-engine`,互不抢检出。详见 [PROD_CHECKOUT.md](PROD_CHECKOUT.md)。
-
-要点:**venv/dist 是 per-checkout 的 gitignore 物**。所以 prod 检出建好后,要在
-**它内部**再跑一遍 deps/build(即 `cd …/nous-prod && sudo ./infra/bootstrap.sh`),
-否则 systemd 起 backend 时缺 vllm → 常驻 0/N。
 
 ## 验收
 

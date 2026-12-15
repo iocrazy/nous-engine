@@ -79,6 +79,10 @@ class EngineInfo(BaseModel):
     # 该引擎的适配器接不接受 GPU 组(只有 vLLM / SGLang 这类子进程型 LLM 为 True)。
     # 前端据此决定要不要显示「组合」子菜单项 —— 给别的引擎配组是幻影预留(审查 #21)。
     supports_gpu_group: bool = False
+    supports_gpu_selection: bool = True
+    runtime_id: str | None = None
+    runtime_name: str | None = None
+    runtime_version: str | None = None
     vram_gb: float
     resident: bool
     # 目录条目种类。2026-09-26 自建图像引擎删除后只剩 model(整模型 / registry 引擎);

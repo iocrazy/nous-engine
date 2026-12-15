@@ -40,7 +40,7 @@ export CUDA_VISIBLE_DEVICES=GPU-f4334111-b8d2-4df3-ea0f-6177698f8ce9
 # 三样缺一不可(PR-0 主循环 serve 调通实证):CUDA_HOME 定工具链根;PATH 里 venv/bin 找 ninja、
 # cu13/bin 找 nvcc;LD_LIBRARY_PATH 让链接/运行期找到 libcudart 等。warm cache 时不重编(秒级起),
 # 但首次部署冷启会真编,缺这些直接编不过。
-VENV="$(pwd)/.venv"
+VENV="${NOUS_RUNTIME_ROOT:-/media/heygo/program/apps/nous-engine/runtimes}/sglang-omni/current/.venv"
 export CUDA_HOME="$VENV/lib/python3.12/site-packages/nvidia/cu13"
 export PATH="$VENV/bin:$CUDA_HOME/bin:$PATH"
 export LD_LIBRARY_PATH="$CUDA_HOME/lib:${LD_LIBRARY_PATH:-}"

@@ -47,6 +47,8 @@ async def _tts_progress_ticker(
 
 
 class TTSEngine(InferenceAdapter):
+    runtime_id = "tts"
+    runtime_name = "TTS Runner"
     modality = MediaModality.AUDIO
     estimated_vram_mb = 0
 

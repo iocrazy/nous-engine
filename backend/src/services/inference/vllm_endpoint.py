@@ -60,3 +60,8 @@ def get_vllm_base_url(model_manager: Any, engine_name: str) -> str:
             f"模型 '{engine_name}' 已加载但没有 HTTP 推理端点（base_url 为空）"
         )
     return base_url
+
+
+def upstream_model_name(adapter: Any) -> str:
+    model = getattr(adapter, "upstream_model", None)
+    return model if isinstance(model, str) else ""

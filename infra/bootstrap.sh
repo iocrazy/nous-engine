@@ -13,7 +13,7 @@
 #   secrets    .env admin secret(缺则报缺指源,不伪造)
 #   deps       后端 uv sync --extra inference
 #   build      前端 npm ci + npm run build
-#   checkout   (可选)派生 sibling 检出 + .nous-production 标记
+#   checkout   创建独立生产检出
 #   services   调 install.sh(装单元+enginectl+sudoers+enable)+ healthz 自检
 #
 # 用法:
@@ -22,9 +22,7 @@
 #   sudo ./infra/bootstrap.sh --stage db  # 只跑某阶段
 #   sudo ./infra/bootstrap.sh --restore <dump>   # db 段从备份恢复
 #
-# ⚠️ systemd unit 把检出路径写死成 nous-prod(WorkingDirectory)→ 实际 serve 的永远是
-#    nous-prod。所以**全量 bootstrap 要在 nous-prod 检出内跑**(provision 的就是被 serve
-#    的检出);在别的检出跑会 provision 错对象,services 段会因 nous-prod 无 venv 而拒装。
+# 全量 bootstrap 在 /media/heygo/program/apps/nous-engine/server 执行。
 #
 # 全量 run 需 root(db/services 要 apt/systemd);deps/build 以真实用户跑(venv 不落 root)。
 # 机器特定 secret(DATABASE_URL 密码等)不伪造,缺则报缺指源。
@@ -37,7 +35,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 BACKEND="$REPO_ROOT/backend"
 FRONTEND="$REPO_ROOT/frontend"
 ENV_FILE="$BACKEND/.env"
-PROD_CHECKOUT="$(cd "$REPO_ROOT/.." && pwd)/nous-prod"
+PROD_CHECKOUT="/media/heygo/program/apps/nous-engine/server"
 
 # ── 颜色 / 计数 ─────────────────────────────────────────────────────────────
 if [[ -t 1 ]]; then
@@ -182,19 +180,24 @@ check_secrets() {
   fi
 }
 
-# ── deps:后端 venv(含 vllm)────────────────────────────────────────────
+# ── deps:后端与独立 vLLM 运行时────────────────────────────────────────────
 check_deps() {
-  section "deps — 后端 venv(inference)"
-
+  section "deps — 后端与独立 vLLM 运行时"
   local bpy="$BACKEND/.venv/bin/python"
-  if [[ -x "$bpy" ]]; then
-    if "$bpy" -c 'import vllm' 2>/dev/null; then ok "后端 venv 有 vllm(--extra inference 已装)";
-    else miss "后端 venv 缺 vllm" "cd backend && uv sync --extra inference(漏 --extra 会常驻 0/N)"; fi
-  else
-    miss "无后端 venv($BACKEND/.venv)" "cd backend && uv sync --extra inference"
+  if [[ ! -x "$bpy" ]]; then
+    miss "无后端 venv($BACKEND/.venv)" "./infra/bootstrap.sh deps"
+    return
   fi
-
-  # 不再检查 aligner venv —— ForcedAligner 微服务已退役并删除(见 do_deps 注释)。
+  if (cd "$BACKEND" && "$bpy" -m src.services.runtime_setup vllm-python) >/dev/null 2>&1; then
+    ok "独立 vLLM 运行时已安装"
+  else
+    miss "独立 vLLM 运行时缺失" "./infra/bootstrap.sh deps"
+  fi
+  if (cd "$BACKEND" && "$bpy" -m src.services.runtime_setup check-sglang-omni) >/dev/null 2>&1; then
+    ok "独立 SGLang Omni 运行时已安装"
+  else
+    miss "独立 SGLang Omni 运行时缺失" "./infra/bootstrap.sh deps"
+  fi
 }
 
 # ── build:前端依赖 + dist ───────────────────────────────────────────────
@@ -210,7 +213,7 @@ check_checkout() {
   if [[ -d "$PROD_CHECKOUT/.git" || -f "$PROD_CHECKOUT/.git" ]]; then
     ok "prod 检出存在($PROD_CHECKOUT)"
     [[ -f "$PROD_CHECKOUT/.nous-production" ]] && ok ".nous-production 标记在位(deploy 凭它放行)" || miss "prod 检出缺 .nous-production 标记" "touch $PROD_CHECKOUT/.nous-production"
-    [[ -L "$PROD_CHECKOUT/backend/.env" ]] && ok "prod .env symlink → 单一来源" || warn "prod backend/.env 非 symlink(应 ln -s 到 nous-engine/backend/.env)"
+    [[ -f "$PROD_CHECKOUT/backend/.env" ]] && ok "生产 .env 已就位" || miss "缺生产 .env" "见 infra/PROD_CHECKOUT.md"
   else
     manual "无专用 prod 检出($PROD_CHECKOUT)" "见 infra/PROD_CHECKOUT.md 一次性搭建序列"
   fi
@@ -315,18 +318,14 @@ do_db() {
 }
 
 do_deps() {
-  section "deps — 后端 venv(inference)"
-  [[ ${EUID} -eq 0 && -z "${SUDO_USER:-}" ]] && die "deps 不要以纯 root 跑(venv 会落 root 所有);用普通用户或 sudo(带 SUDO_USER)"
-  local bpy="$BACKEND/.venv/bin/python"
-  if [[ -x "$bpy" ]] && "$bpy" -c 'import vllm' 2>/dev/null; then
-    ok "后端 venv 已含 vllm — 跳过"
-  else
-    log "后端 uv sync --extra inference(~分钟级,装 vllm/torch)"
-    as_user "cd '$BACKEND' && uv sync --extra inference" || die "uv sync 失败"
-    ok "后端依赖就位"
-  fi
-  # 不再建 aligner venv —— ForcedAligner 微服务已退役(MOSS 内建时间戳/说话人分离);
-  # 2026-07-30 单元、源码、模型、venv 已全部删除,bootstrap 无需再管它。
+  section "deps — 后端与独立 vLLM 运行时"
+  [[ ${EUID} -eq 0 && -z "${SUDO_USER:-}" ]] && die "deps 需以应用用户运行"
+  as_user "cd '$BACKEND' && uv sync --extra inference" || die "后端环境同步失败"
+  as_user "cd '$BACKEND' && uv run --no-sync python -m src.services.runtime_setup ensure-vllm" ||
+    die "独立 vLLM 环境校验失败"
+  as_user "cd '$BACKEND' && uv run --no-sync python -m src.services.runtime_setup ensure-sglang-omni" ||
+    die "独立 SGLang Omni 环境校验失败"
+  ok "后端与独立 vLLM、SGLang Omni 环境就位"
 }
 
 # dist 是否比最新源文件新(借 deploy 的时间戳思路,避免无谓重 build)。
@@ -389,26 +388,17 @@ do_secrets() {
   fi
 }
 
-# 专用生产检出:从当前(dev)检出派生 worktree。注意 venv/dist 是 per-checkout 的
-# gitignore 物,prod 检出建好后须在其内部再跑一遍 deps/build(即在 prod 内重跑
-# bootstrap)。本阶段只负责「建出 + 标记 + .env 单一来源」。
 do_checkout() {
   section "checkout — 专用生产检出(systemd 指它)"
-  if [[ -e "$PROD_CHECKOUT/.git" ]]; then
-    ok "prod 检出已存在 — 跳过"
+  if [[ -d "$PROD_CHECKOUT/.git" ]]; then
+    ok "生产检出已存在"
   else
-    log "建 prod 检出:git worktree add --detach $PROD_CHECKOUT origin/master"
-    as_user "cd '$REPO_ROOT' && git fetch origin -q && git worktree add --detach '$PROD_CHECKOUT' origin/master" \
-      || die "建 worktree 失败"
-    ok "prod 检出建好($PROD_CHECKOUT)"
-    warn "prod 检出的 venv/dist 需在其内部 provision:cd $PROD_CHECKOUT && sudo ./infra/bootstrap.sh"
+    as_user "mkdir -p '${PROD_CHECKOUT%/*}' && git clone --branch master https://github.com/iocrazy/nous-engine.git '$PROD_CHECKOUT'" ||
+      die "创建生产检出失败"
+    ok "生产检出已创建($PROD_CHECKOUT)"
   fi
-  [[ -f "$PROD_CHECKOUT/.nous-production" ]] || { as_user "touch '$PROD_CHECKOUT/.nous-production'"; ok "打 .nous-production 标记"; }
-  if [[ ! -e "$PROD_CHECKOUT/backend/.env" ]]; then
-    as_user "ln -s '$ENV_FILE' '$PROD_CHECKOUT/backend/.env'"; ok "prod backend/.env symlink → 单一来源"
-  else
-    ok "prod backend/.env 已在位"
-  fi
+  [[ -f "$PROD_CHECKOUT/.nous-production" ]] || as_user "touch '$PROD_CHECKOUT/.nous-production'" ||
+    die "写入生产检出标记失败"
 }
 
 do_services() {
@@ -471,6 +461,7 @@ case "${1:-}" in
   "") # 默认全量:secrets → db → deps → build → checkout → services → 体检。
       # 每段幂等(已就位即跳过)。需 root(db/services)。
       require_root "(全量)"
+      [[ "$REPO_ROOT" == "$PROD_CHECKOUT" ]] || die "请在 $PROD_CHECKOUT 运行全量 bootstrap"
       log "bootstrap 全量:secrets → db → deps → build → checkout → services"
       do_secrets
       if (( ENV_FRESH )); then

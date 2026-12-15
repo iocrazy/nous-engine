@@ -8,6 +8,6 @@ After=network-online.target
 Type=oneshot
 User=heygo
 Group=heygo
-ExecStart=/media/heygo/program/projects-code/repos/nous-engine/infra/monitoring/nous-healthprobe.sh
+ExecStart=/media/heygo/program/apps/nous-engine/server/infra/monitoring/nous-healthprobe.sh
 StandardOutput=journal
 StandardError=journal

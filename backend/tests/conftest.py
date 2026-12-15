@@ -108,7 +108,7 @@ os.environ["NOUS_DISABLE_ORPHAN_SWEEP"] = "1"
 import subprocess as _subprocess
 
 _real_popen = _subprocess.Popen
-_INFERENCE_SERVER_MARKERS = ("vllm.entrypoints", "sglang.launch_server", "sgl-omni")
+_INFERENCE_SERVER_MARKERS = ("vllm.entrypoints", "sglang.launch_server", "sgl-omni", "basalt-control")
 
 
 class _GuardedPopen(_real_popen):

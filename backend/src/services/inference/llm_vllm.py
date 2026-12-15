@@ -9,7 +9,6 @@ import os
 import re
 import signal
 import subprocess
-import sys
 import threading
 import time
 import urllib.parse
@@ -35,6 +34,7 @@ from src.services.inference._placement import (
     estimate_model_size_gb,
     resolve_launch_placement,
 )
+from src.services.inference.runtime_install import VLLM_RUNTIME
 from src.utils.constants import ALLOWED_LLM_HOSTS
 
 logger = logging.getLogger(__name__)
@@ -306,6 +306,9 @@ class VLLMAdapter(InferenceAdapter):
     infer_stream() → SSE stream → yields StreamEvent("delta"|"done")
     """
 
+    runtime_id = "vllm"
+    runtime_name = "vLLM"
+    runtime_version: str | None = None
     modality = MediaModality.TEXT
     estimated_vram_mb = 0  # Determined at runtime
     # 接受 manager 传下来的 GPU 组(张量并行)。见 InferenceAdapter.supports_gpu_group。
@@ -513,6 +516,7 @@ class VLLMAdapter(InferenceAdapter):
         # First check if vLLM is already running on this port
         if self._base_url and await self._health_check():
             self._model = True
+            self.runtime_version = await self._fetch_remote_version()
             # 回填 max_model_len(关键):快速返回路径(重连存活 vLLM / adopt orphan)若不设,
             # _clamp_max_tokens 退回 4096 → backend 重启重连后长输出被静默砍到 ~3.5k。优先用
             # yaml 配的 _max_model_len,否则从运行中 vLLM 的 /v1/models 读。
@@ -575,8 +579,9 @@ class VLLMAdapter(InferenceAdapter):
             model_path = str(self.model_path)  # Try as absolute path
 
         # Build vLLM command
+        runtime = VLLM_RUNTIME.selected_directory()
         cmd = [
-            sys.executable, "-m", "vllm.entrypoints.openai.api_server",
+            str(runtime / VLLM_RUNTIME.executable), "-m", "vllm.entrypoints.openai.api_server",
             "--model", model_path,
             "--port", str(port),
             "--max-model-len", str(max_model_len),
@@ -649,8 +654,11 @@ class VLLMAdapter(InferenceAdapter):
 
         # Set cache directories to persistent storage (avoid re-compilation)
         env = dict(os.environ)
-        from src.config import get_settings
-        _cache_root = str(Path(get_settings().LOCAL_MODELS_PATH) / ".cache")
+        for key in ("PYTHONHOME", "PYTHONPATH"):
+            env.pop(key, None)
+        env["VIRTUAL_ENV"] = str(runtime / ".venv")
+        env["PATH"] = f"{runtime / '.venv/bin'}{os.pathsep}{os.environ.get('PATH', os.defpath)}"
+        _cache_root = str(Path(settings.LOCAL_MODELS_PATH) / ".cache")
         env["TORCH_HOME"] = str(Path(_cache_root) / "torch")
         env["XDG_CACHE_HOME"] = _cache_root
 
@@ -670,14 +678,18 @@ class VLLMAdapter(InferenceAdapter):
             cmd, "vLLM",
         )
 
-        self._process = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            env=env,
-            start_new_session=True,  # Create process group for clean kill
-        )
+        try:
+            self._process = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                env=env,
+                start_new_session=True,  # Create process group for clean kill
+            )
+        except FileNotFoundError as exc:
+            raise RuntimeError("vLLM 独立运行时未安装，请在引擎库的运行时管理中安装") from exc
+        self.runtime_version = runtime.name if runtime.name != "current" else None
         self._managed = True
         # 启动后台抽干线程(daemon),持续读 stdout 进 deque 防 PIPE 填满死锁。
         # 进程退出 → stdout EOF → 线程自然结束。
@@ -844,6 +856,14 @@ class VLLMAdapter(InferenceAdapter):
             return resp.status_code == 200
         except Exception:
             return False
+
+    async def _fetch_remote_version(self) -> str | None:
+        try:
+            response = await self._client.get(f"{self._base_url}/version", timeout=3)
+            version = response.raise_for_status().json().get("version")
+            return f"v{version}" if isinstance(version, str) else None
+        except (httpx.HTTPError, ValueError, AttributeError):
+            return None
 
     async def _fetch_remote_max_model_len(self) -> int | None:
         """从运行中 vLLM 的 /v1/models 读 max_model_len(model card 暴露)。重连/adopt 时

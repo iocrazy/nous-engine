@@ -5,7 +5,7 @@
 #   ./infra/runner/install-prod-runner.sh
 #
 # 做五件事:
-#   1. 在 RUNNER_DIR 解出 runner(复用 nous-app runner 目录里的 runner.tgz,同版本、免下载)
+#   1. 在 Engine 的 RUNNER_DIR 解出 runner.tgz
 #   2. 注册到 iocrazy/nous-engine:--no-default-labels,只有专属 label nous-engine-prod
 #   3. 装 job-started 硬闸 hook(infra/runner/job-started-guard.sh 拷到仓库**之外**)+ 白名单
 #   4. sudoers:只放行 deploy.sh 用到的那一条 `systemctl --no-block restart nous-engine-backend`
@@ -14,10 +14,10 @@
 set -euo pipefail
 
 REPO_SLUG="${REPO_SLUG:-iocrazy/nous-engine}"
-RUNNER_DIR="${RUNNER_DIR:-/media/heygo/program/datahub/nous/data/runner-engine}"
+RUNNER_DIR="${RUNNER_DIR:-/media/heygo/program/apps/nous-engine/runner}"
 RUNNER_NAME="${RUNNER_NAME:-heygo-ubuntu-engine}"
 RUNNER_LABEL="${RUNNER_LABEL:-nous-engine-prod}"
-TGZ_SOURCE="${TGZ_SOURCE:-/media/heygo/program/datahub/nous/data/runner/runner.tgz}"
+TGZ_SOURCE="${TGZ_SOURCE:-$RUNNER_DIR/runner.tgz}"
 ALLOWED_WORKFLOWS="${REPO_SLUG}/.github/workflows/deploy.yml@refs/heads/master"
 ALLOWED_EVENTS="workflow_run workflow_dispatch"
 SUDOERS_FILE=/etc/sudoers.d/nous-engine-deploy
@@ -28,6 +28,15 @@ ok()   { printf '\033[1;32m✅ %s\033[0m\n' "$*"; }
 die()  { printf '\033[1;31m❌ %s\033[0m\n' "$*" >&2; exit 1; }
 
 [[ "$(id -un)" == "heygo" ]] || die "请以 heygo 身份运行(runner 与 deploy.sh 都以 heygo 跑),不要 sudo 整个脚本。"
+svc="actions.runner.${REPO_SLUG//\//-}.${RUNNER_NAME}.service"
+if [[ -s "$RUNNER_DIR/.service" ]]; then
+  svc="$(< "$RUNNER_DIR/.service")"
+fi
+configured_dir="$(systemctl show -p WorkingDirectory --value "$svc")" ||
+  die "无法核对 runner 服务路径: $svc"
+if [[ -n "$configured_dir" && "$configured_dir" != "$RUNNER_DIR" ]]; then
+  die "$svc 仍指向 $configured_dir。请先在维护窗口迁移服务，再从 $RUNNER_DIR 安装。"
+fi
 command -v gh >/dev/null || die "缺 gh CLI。"
 gh auth status >/dev/null 2>&1 || die "gh 未登录(gh auth login)。"
 
@@ -88,7 +97,7 @@ fi
 # ---------- 服务 ----------
 step "systemd 服务"
 svc="$(cd "$RUNNER_DIR" && cat .service 2>/dev/null || true)"
-if [[ -z "$svc" ]]; then
+if [[ -z "$svc" ]] || [[ "$(systemctl show -p LoadState --value "$svc")" == "not-found" ]]; then
   (cd "$RUNNER_DIR" && sudo ./svc.sh install heygo)
   svc="$(cat "$RUNNER_DIR/.service")"
 fi

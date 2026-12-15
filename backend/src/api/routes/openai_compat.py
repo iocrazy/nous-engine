@@ -215,7 +215,7 @@ async def chat_completions(
     )
     engine_name, base_url = endpoint.engine_name, endpoint.base_url
 
-    body["model"] = ""  # vLLM uses its own model path
+    body["model"] = endpoint.upstream_model
 
     # Resolve agent (top-level or extra_body.agent). vLLM rejects unknown
     # top-level fields, so always pop — even when injection is disabled.

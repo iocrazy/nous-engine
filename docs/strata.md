@@ -55,13 +55,13 @@ Strata 安装、pack 和 MTP 准备仍是一次性 provisioning，不在模型�
 
 - 原始 GGUF：`/media/heygo/storage/models/nous/llm/<model>/`
 - pack、MTP：`/media/heygo/storage/models/nous/runtime/strata-data/`
-- Strata 配置：`/media/heygo/program/projects-code/github-repos/Strata/strata-<model>.json`
-- Strata checkout 和 venv：`/media/heygo/program/projects-code/github-repos/Strata/`
+- Strata 配置：`/media/heygo/program/apps/nous-engine/runtimes/strata/strata-<model>.json`
+- Strata checkout 和 venv：`/media/heygo/program/apps/nous-engine/runtimes/strata/`
 
 每个实例需要 root 创建 `/etc/nous-engine/strata/<instance>.env`，例如：
 
 ```text
-STRATA_CONFIG=/media/heygo/program/projects-code/github-repos/Strata/strata-iq3_s.json
+STRATA_CONFIG=/media/heygo/program/apps/nous-engine/runtimes/strata/strata-iq3_s.json
 STRATA_PORT=18080
 ```
 

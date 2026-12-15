@@ -15,6 +15,7 @@ import DeleteModelDialog from '../models/DeleteModelDialog'
 import { buildGpuAssignSubmenu } from '../models/gpuAssignMenu'
 import { LaunchParamsEditor } from '../engines/LaunchParamsEditor'
 import { LaunchParamsStatus } from '../engines/LaunchParamsStatus'
+import RuntimeManager from '../engines/RuntimeManager'
 import { useLaunchParams } from '../../api/vllm'
 import { copyTextOrToast } from '../../utils/clipboard'
 
@@ -98,6 +99,7 @@ export default function ModelsOverlay() {
   const [imageBucket, setImageBucket] = useState<string>('all')
   // 跨 tab/桶的名称搜索 —— 在当前可见列表里再按 display_name/name/路径 子串过滤。统一模型管理收尾 PR-3。
   const [search, setSearch] = useState('')
+  const [showRuntimes, setShowRuntimes] = useState(false)
 
   const closeMenu = useCallback(() => {
     setCtxMenu((prev) => ({ ...prev, visible: false }))
@@ -159,7 +161,7 @@ export default function ModelsOverlay() {
         { label: '', divider: true },
         {
           label: 'GPU 分配',
-          disabled: false,
+          disabled: ctxMenu.model.supports_gpu_selection === false,
           // 单卡 + 组合（张量并行）。组合项来自 /api/v1/gpu/groups（只列同型号组合）。
           submenu: buildGpuAssignSubmenu({
             devices: gpuData?.devices ?? [],
@@ -219,7 +221,7 @@ export default function ModelsOverlay() {
           disabled: false,
         },
         // 显存预算:只对 vLLM 类(llm/embedding/vl)开放 —— image/tts 走别的机制。
-        ...(VLLM_TYPES.has(ctxMenu.model.type)
+        ...(VLLM_TYPES.has(ctxMenu.model.type) && ctxMenu.model.supports_gpu_selection !== false
           ? [
               { label: '', divider: true } as MenuItem,
               {
@@ -346,6 +348,9 @@ export default function ModelsOverlay() {
             </p>
           </div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            <button className="rounded border border-[var(--border)] px-3 py-1.5 text-xs disabled:opacity-50" aria-expanded={showRuntimes} onClick={() => setShowRuntimes(value => !value)}>
+              运行时管理
+            </button>
             <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
               <Search
                 size={13}
@@ -416,6 +421,13 @@ export default function ModelsOverlay() {
             )}
           </div>
         </div>
+
+        {showRuntimes && (
+          <RuntimeManager activeRuntimeIds={new Set(allEngines.flatMap(engine =>
+            engine.runtime_id && (engine.status === 'loaded' || engine.status === 'loading')
+              ? [engine.runtime_id] : [],
+          ))} />
+        )}
 
         {/* m11 tabs row: all / per-type (with non-zero count) / loaded */}
         <div
@@ -901,6 +913,9 @@ function ModelCard({
         >
           {TYPE_LABELS[model.type]?.split(' ')[0] ?? model.type}
         </Tag>
+        {model.runtime_name && (
+          <Tag>{model.runtime_name}{model.runtime_version ? ` ${model.runtime_version}` : ''}</Tag>
+        )}
         {model.model_size && <Tag icon="📦">{model.model_size}</Tag>}
         {model.frameworks?.map((f) => (
           <Tag key={f} icon="⚙">{f}</Tag>

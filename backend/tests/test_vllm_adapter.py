@@ -64,7 +64,7 @@ async def test_load_fetches_remote_max_model_len_when_unconfigured(tmp_path):
     assert a.max_model_len == 200000  # 从 /v1/models 读到
 
 
-async def test_load_fails_if_no_vllm_and_bad_model(adapter):
+async def test_load_fails_if_no_vllm_and_bad_model(adapter, tmp_path):
     """If vLLM is not running and the spawned server dies, load() raises RuntimeError.
 
     子进程是**假的**(Popen 被换成一个已退出、returncode=1 的桩):这个用例验证的是
@@ -87,9 +87,11 @@ async def test_load_fails_if_no_vllm_and_bad_model(adapter):
     fake_proc.wait = MagicMock(return_value=1)
 
     import src.services.inference.llm_vllm as _mod
+    runtime = tmp_path / "v0.28.0"
     # Health check fails (no existing vLLM); Popen 换成桩;_kill_process 不去信号一个假 pid
     with patch.object(adapter, "_health_check", new_callable=AsyncMock, return_value=False), \
          patch.object(adapter, "_auto_configure", return_value=auto_result), \
+         patch.object(_mod.VLLM_RUNTIME, "selected_directory", return_value=runtime), \
          patch.object(_mod.subprocess, "Popen", return_value=fake_proc) as popen, \
          patch.object(adapter, "_kill_process"):
         with pytest.raises(RuntimeError, match="vLLM failed to start"):
@@ -104,7 +106,7 @@ async def test_load_fails_if_no_vllm_and_bad_model(adapter):
     #    现在 cpu / 无落卡结论一律钉空串(见 _placement.apply_visible_devices)。
     assert popen.call_count == 1
     argv = popen.call_args.args[0]
-    assert "vllm.entrypoints.openai.api_server" in argv
+    assert argv[:3] == [str(runtime / ".venv/bin/python"), "-m", "vllm.entrypoints.openai.api_server"]
     assert popen.call_args.kwargs["env"]["CUDA_VISIBLE_DEVICES"] == ""
 
 

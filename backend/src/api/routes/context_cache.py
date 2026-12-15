@@ -38,6 +38,7 @@ from src.services.inference.vllm_endpoint import (
     VLLMNoEndpoint,
     VLLMNotLoaded,
     get_vllm_base_url,
+    upstream_model_name,
 )
 from src.services.context_cache_service import (
     create_cache_row,
@@ -104,7 +105,7 @@ async def create_context(
         req.messages + [{"role": "user", "content": "."}]
     )
     warm_body = {
-        "model": "",
+        "model": upstream_model_name(model_mgr.get_adapter(engine_name)),
         "messages": warm_messages,
         "max_tokens": 1,
         "temperature": 0,

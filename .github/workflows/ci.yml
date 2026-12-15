@@ -37,10 +37,6 @@ jobs:
           enable-cache: true
 
       - name: Sync deps
-        # vllm + modelscope now live in [project.optional-dependencies].inference
-        # (see backend/pyproject.toml). API server code does NOT import them,
-        # so CI test venv stays small. Integration tests that genuinely need
-        # vllm are in the ignore list below.
         run: uv sync --frozen
 
       - name: Lint (ruff)
