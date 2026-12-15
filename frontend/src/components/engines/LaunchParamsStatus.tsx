@@ -6,7 +6,8 @@
  * 悬停提示里,而且当时还是被截掉的包装异常。
  */
 
-function fmt(v: unknown): string {
+function fmt(v: unknown, key: string): string {
+  if (key === 'vram_reserve_mib' && typeof v === 'number') return `${v} MiB`
   if (typeof v === 'number' && v >= 1024 && v % 1024 === 0) return `${v}(${v / 1024}K)`
   if (typeof v === 'boolean') return v ? '开' : '关'
   return v == null ? '未设置' : String(v)
@@ -51,7 +52,7 @@ export function LaunchParamsStatus({
         <div style={{ fontSize: 11, color: 'var(--warn)', lineHeight: 1.7 }}>
           {overridden.map((k) => (
             <div key={k}>
-              已覆盖 <code>{k}</code> = {fmt(effective[k])}(yaml 默认 {fmt(defaults[k])})
+              已覆盖 <code>{k}</code> = {fmt(effective[k], k)}(yaml 默认 {fmt(defaults[k], k)})
             </div>
           ))}
           <div style={{ color: 'var(--muted)' }}>其余参数为 models.d 的 yaml 默认。</div>

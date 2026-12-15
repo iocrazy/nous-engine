@@ -9,6 +9,7 @@ export const CTX_PRESETS = [
 
 export const NUMERIC_KEYS = [
   'max_model_len',
+  'vram_reserve_mib',
   'max_num_seqs',
   'max_num_batched_tokens',
 ] as const

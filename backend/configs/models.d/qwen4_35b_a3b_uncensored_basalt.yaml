@@ -13,4 +13,6 @@ params:
   basalt_instance: qwen4-35b-a3b
   basalt_model: qwen4_35b_a3b_uncensored_basalt
   basalt_gpu: 0
+  max_model_len: 131072
+  vram_reserve_mib: 24576
   vision: true

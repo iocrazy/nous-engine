@@ -56,6 +56,10 @@ step "同步到 origin/master"
 served_backend="$(systemctl show -p WorkingDirectory --value nous-engine-backend.service)" ||
   die "无法读取后端单元的运行目录。"
 [[ "$served_backend" == "$REPO/backend" ]] || die "后端单元未指向 $REPO/backend，请先完成生产目录切换。"
+basalt_control=/usr/local/lib/nous-engine/basalt-control
+if [[ -f /etc/nous-engine/basalt/qwen4-35b-a3b.json ]] && ! "$basalt_control" --supports-launch-params; then
+  die "请按 infra/PROD_CHECKOUT.md 更新 basalt-control 后重新部署。"
+fi
 git fetch origin master -q || die "git fetch 失败。"
 # 脏树守卫(2026-09-07 安全审查):`reset --hard` 会**不吭一声**丢掉生产机上的本地改动
 # (就地调过的 models.d/*.yaml 之类)。本仓库别处都是 fail-loud(dist 时间戳校验、

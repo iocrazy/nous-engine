@@ -30,6 +30,8 @@ class ManagedBasaltAdapter(LocalChatAdapter):
         basalt_instance: str,
         basalt_model: str,
         basalt_gpu: int,
+        max_model_len: int = 8192,
+        vram_reserve_mib: int = 24576,
         startup_timeout: float = 600,
         startup_poll_interval: float = 2,
         **kwargs: Any,
@@ -42,13 +44,18 @@ class ManagedBasaltAdapter(LocalChatAdapter):
         self.upstream_model = basalt_model
         self._instance = basalt_instance
         self._gpu = basalt_gpu
+        self._context = max_model_len
+        self._reserve_mib = vram_reserve_mib
         self._startup_timeout = startup_timeout
         self._startup_poll_interval = startup_poll_interval
 
     def _control(self, action: str) -> None:
+        command = ["sudo", "-n", _CONTROL, action, self._instance]
+        if action == "start":
+            command.extend([str(self._context), str(self._reserve_mib)])
         try:
             subprocess.run(
-                ["sudo", "-n", _CONTROL, action, self._instance],
+                command,
                 capture_output=True, text=True, timeout=120, check=True,
             )
         except subprocess.CalledProcessError as exc:
@@ -78,6 +85,8 @@ class ManagedBasaltAdapter(LocalChatAdapter):
                         raise RuntimeError(f"Basalt 启动超时：{exc}") from exc
                     await asyncio.to_thread(self._control, "check")
                     await asyncio.sleep(self._startup_poll_interval)
+            if self.max_model_len != self._context:
+                raise RuntimeError(f"Basalt 实际上下文 {self.max_model_len} 与配置 {self._context} 不符")
             try:
                 response = await self._require_client().get(f"{self.base_url}/v1/status", timeout=3)
                 status = response.raise_for_status().json()

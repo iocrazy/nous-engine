@@ -1,6 +1,8 @@
 import fcntl
 import hashlib
 import io
+import json
+import runpy
 import tarfile
 from pathlib import Path
 
@@ -135,3 +137,30 @@ def test_prepared_runtime_selects_only_completed_versions(tmp_path, monkeypatch)
     assert installer.installed() == "v0.45.5"
     installer.install(installer.release())
     assert installer.installed() == "v0.45.6"
+
+
+def test_basalt_control_parameters(monkeypatch):
+    commands = []
+    monkeypatch.setattr("subprocess.run", lambda args, **kw: commands.append(args))
+    adapter = ManagedBasaltAdapter(
+        {}, basalt_url="http://127.0.0.1:18081", basalt_instance="test",
+        basalt_model="registered", basalt_gpu=0, max_model_len=131072, vram_reserve_mib=20480,
+    )
+    adapter._control("start")
+    adapter._control("stop")
+    assert commands[0][3:] == ["start", "test", "131072", "20480"]
+    assert commands[1][3:] == ["stop", "test"]
+
+
+def test_basalt_config_only_updates_launch_params(tmp_path):
+    configure = runpy.run_path(str(Path(__file__).resolve().parents[2] / "infra/systemd/basalt-control"))["configure"]
+    path = tmp_path / "instance.json"
+    config = {"models": [{"model": "fixed", "gpu": 0}], "server": {"port": 18081}}
+    path.write_text(json.dumps(config))
+    configure(path, 131072, 24576)
+    config["models"][0].update({"max-context": 131072, "vram-reserve-mib": 24576})
+    assert json.loads(path.read_text()) == config
+    for args in [(0, 128), (1048577, 128), (8192, 127), (8192, 1048577)]:
+        with pytest.raises(SystemExit):
+            configure(path, *args)
+    assert json.loads(path.read_text()) == config

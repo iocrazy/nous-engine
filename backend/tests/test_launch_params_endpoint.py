@@ -190,7 +190,7 @@ def test_editable_launch_params_by_adapter_signature():
 
     vllm = _editable_launch_params(
         {"adapter": "src.services.inference.llm_vllm.VLLMAdapter"})
-    assert vllm == LAUNCH_PARAM_WHITELIST      # 6 个键全接
+    assert vllm == LAUNCH_PARAM_WHITELIST - {"vram_reserve_mib"}
 
     asr = _editable_launch_params(
         {"adapter": "src.services.inference.asr_sglang.SGLangOmniAdapter"})
@@ -272,3 +272,20 @@ async def test_patch_null_clears_single_key(db_client):
                               json={"max_num_seqs": None})
     assert r.status_code == 200
     assert r.json()["params"] == {"max_model_len": 16384}
+
+
+@pytest.mark.asyncio
+async def test_basalt_launch_params(db_client):
+    url = "/api/v1/engines/qwen4_35b_a3b_uncensored_basalt/launch-params"
+    defaults = {"max_model_len": 131072, "vram_reserve_mib": 24576}
+    view = (await db_client.get(url)).json()
+    assert view["reload_on_change"] is True
+    assert set(view["editable"]) == set(defaults)
+    assert view["defaults"] == defaults
+    for key, values in [("max_model_len", [0, -1, True, 1048577]), ("vram_reserve_mib", [127, True, 1048577])]:
+        for value in values:
+            assert (await db_client.patch(url, json={key: value})).status_code == 400
+    params = {"max_model_len": 32768, "vram_reserve_mib": 16384}
+    response = await db_client.patch(url, json=params)
+    assert response.status_code == 200, response.text
+    assert (await db_client.get(url)).json()["effective"] == params

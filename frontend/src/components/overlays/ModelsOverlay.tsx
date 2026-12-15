@@ -227,6 +227,11 @@ export default function ModelsOverlay() {
                 onClick: () => setBudgetTarget(ctxMenu.model!),
                 disabled: false,
               } as MenuItem,
+            ]
+          : []),
+        ...(ctxMenu.model.runtime_id === 'basalt' ||
+          (VLLM_TYPES.has(ctxMenu.model.type) && ctxMenu.model.supports_gpu_selection !== false)
+          ? [
               {
                 label: '启动参数…',
                 onClick: () => setParamsTarget(ctxMenu.model!),

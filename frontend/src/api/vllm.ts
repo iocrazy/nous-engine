@@ -47,6 +47,7 @@ export function useVLLMMetrics(opts?: { refetchInterval?: number }) {
 // null = 清除该覆盖,回退 models.d 的 yaml 值。
 export type LaunchParamsBody = {
   max_model_len?: number | null
+  vram_reserve_mib?: number | null
   max_num_seqs?: number | null
   max_num_batched_tokens?: number | null
   enable_prefix_caching?: boolean | null
