@@ -60,6 +60,35 @@ def _release(version):
     return runtime_install.Release(version, f"{name}.tar.gz", len(payload), hashlib.sha256(payload).hexdigest()), payload
 
 
+@pytest.mark.parametrize("version", [None, "v0.7.4"])
+def test_basalt_release_handles_github_api_rate_limit(version, monkeypatch):
+    release, _ = _release("v0.7.4")
+    monkeypatch.setattr(runtime_install.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(runtime_install.platform, "system", lambda: "Linux")
+
+    def respond(request):
+        path = request.url.path
+        if request.url.host == "api.github.com":
+            return httpx.Response(403, headers={"x-ratelimit-remaining": "0"})
+        if path.endswith("/latest"):
+            return httpx.Response(302, headers={"location": "/jesdga95/basalt/releases/tag/v0.7.4"})
+        if path.endswith("/expanded_assets/v0.7.4"):
+            return httpx.Response(200, text=(
+                '<clipboard-copy aria-label="Copy to clipboard digest for other.tar.gz" '
+                f'value="sha256:{"f" * 64}"></clipboard-copy>'
+                f'<clipboard-copy value="sha256:{release.digest}" '
+                f'aria-label="Copy to clipboard digest for {release.asset}"></clipboard-copy>'
+            ))
+        assert request.method == "HEAD"
+        assert path.endswith(f"/download/v0.7.4/{release.asset}")
+        return httpx.Response(200, headers={"content-length": str(release.size)})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        monkeypatch.setattr(runtime_install.httpx, "get", client.get)
+        monkeypatch.setattr(runtime_install.httpx, "head", client.head)
+        assert runtime_install.BasaltInstaller().release(version) == release
+
+
 def test_runtime_upgrade_locks_running_instances_and_preserves_previous_version(tmp_path, monkeypatch):
     monkeypatch.setattr(runtime_install.BasaltInstaller, "root", tmp_path)
     installer = runtime_install.INSTALLERS["basalt"]

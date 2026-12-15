@@ -73,9 +73,11 @@ vi.mock('../../api/client', () => ({
       return [
         { id: 'basalt', name: 'Basalt', installed_version: 'v0.7.3', path: '/runtimes/basalt', provisioning: 'release' },
         { id: 'comfyui', name: 'ComfyUI', installed_version: 'v0.45.5', path: '/runtimes/comfyui', provisioning: 'prepared' },
+        { id: 'sglang-omni', name: 'SGLang Omni', installed_version: 'v0.1.0', path: '/runtimes/sglang-omni', provisioning: 'pinned', pinned_version: 'v0.1.0' },
       ]
     }
     if (path === '/api/v1/runtimes/basalt/latest') return { version: 'v0.7.4' }
+    if (path === '/api/v1/runtimes/comfyui/latest') return { version: 'v0.45.5' }
     throw new Error(`Unexpected API request: ${path}`)
   }),
 }))
@@ -170,17 +172,31 @@ describe('DashboardOverlay tabs', () => {
     box.engines = [{ runtime_id: 'basalt', status: 'loaded' }]
     renderDashboard()
     fireEvent.click(screen.getByRole('tab', { name: '引擎' }))
-    expect(screen.getByRole('heading', { name: '引擎' })).toBeVisible()
+    expect(await screen.findByRole('heading', { name: '引擎' })).toBeVisible()
     const row = within(await screen.findByRole('row', { name: /Basalt/ }))
     expect(row.getByText('v0.7.3')).toBeVisible()
     expect(row.getByText('使用中')).toBeVisible()
-    fireEvent.click(row.getByRole('button', { name: '检查版本' }))
+    fireEvent.click(screen.getByRole('button', { name: '检查更新' }))
     expect(await row.findByRole('button', { name: '升级到 v0.7.4' })).toBeDisabled()
+    expect(row.getByText('请先卸载关联模型')).toBeVisible()
     expect(screen.queryByText('/runtimes/basalt')).not.toBeInTheDocument()
     fireEvent.click(row.getByRole('button', { name: 'Basalt 详情' }))
     expect(screen.getByText('/runtimes/basalt')).toBeVisible()
   })
 
+
+  it('distinguishes fixed versions and locally prepared versions from online upgrades', async () => {
+    renderDashboard()
+    fireEvent.click(screen.getByRole('tab', { name: '引擎' }))
+    const pinned = within(await screen.findByRole('row', { name: /SGLang Omni/ }))
+    expect(pinned.getByText('已安装固定版本')).toBeVisible()
+    expect(pinned.queryByRole('button', { name: /检查/ })).not.toBeInTheDocument()
+
+    const prepared = within(screen.getByRole('row', { name: /ComfyUI/ }))
+    fireEvent.click(screen.getByRole('button', { name: '检查更新' }))
+    expect(await prepared.findByText('本机暂无新版本')).toBeVisible()
+    expect(prepared.queryByRole('button', { name: '启用' })).not.toBeInTheDocument()
+  })
 
   it('places ComfyUI restart in the engine details and requires confirmation', async () => {
     box.confirmDialog.mockResolvedValueOnce(false).mockResolvedValueOnce(true)

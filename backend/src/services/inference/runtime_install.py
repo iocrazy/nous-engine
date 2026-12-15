@@ -10,6 +10,7 @@ import subprocess
 import tarfile
 import tempfile
 from dataclasses import dataclass
+from html.parser import HTMLParser
 from pathlib import Path
 
 import httpx
@@ -19,7 +20,9 @@ from src.config import get_settings
 _VERSION = re.compile(r"v(\d+)\.(\d+)\.(\d+)(?:\.post\d+)?")
 _MIN_BASALT = (0, 7, 3)
 VLLM_BASELINE = "v0.28.0"
-_API = "https://api.github.com/repos/jesdga95/basalt/releases"
+_BASALT_REPO = "jesdga95/basalt"
+_API = f"https://api.github.com/repos/{_BASALT_REPO}/releases"
+_BASALT_RELEASES = f"https://github.com/{_BASALT_REPO}/releases"
 
 
 def runtime_path(runtime_id: str) -> Path:
@@ -131,6 +134,20 @@ class RuntimeInstaller:
             raise RuntimeError((exc.stderr or exc.stdout or str(exc)).strip()[-1000:]) from exc
 
 
+class _AssetDigest(HTMLParser):
+    def __init__(self, filename: str):
+        super().__init__()
+        self.label = f"Copy to clipboard digest for {filename}"
+        self.digest: str | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        values = dict(attrs)
+        if tag == "clipboard-copy" and values.get("aria-label") == self.label:
+            value = values.get("value") or ""
+            if re.fullmatch(r"sha256:[a-f0-9]{64}", value):
+                self.digest = value.removeprefix("sha256:")
+
+
 class BasaltInstaller(RuntimeInstaller):
     id = "basalt"
     name = "Basalt"
@@ -144,6 +161,12 @@ class BasaltInstaller(RuntimeInstaller):
             raise RuntimeError("Basalt 页面安装支持 Linux x86-64 和 ARM64")
         suffix = f"tags/{version}" if version else "latest"
         response = httpx.get(f"{_API}/{suffix}", timeout=10)
+        rate_limited = response.status_code == 429 or (
+            response.status_code == 403
+            and (response.headers.get("x-ratelimit-remaining") == "0" or "retry-after" in response.headers)
+        )
+        if rate_limited:
+            return self._web_release(version, arch)
         response.raise_for_status()
         info = response.json()
         tag = info["tag_name"]
@@ -158,6 +181,36 @@ class BasaltInstaller(RuntimeInstaller):
             if asset["name"] == filename and re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
                 return Release(tag, filename, asset["size"], digest.removeprefix("sha256:"))
         raise RuntimeError("Basalt 发行版缺少当前平台的安装包或 SHA-256")
+
+    @staticmethod
+    def _web_release(version: str | None, arch: str) -> Release:
+        latest = httpx.get(f"{_BASALT_RELEASES}/latest", follow_redirects=False, timeout=10)
+        if latest.status_code not in (301, 302, 307, 308) or "location" not in latest.headers:
+            latest.raise_for_status()
+            raise RuntimeError("GitHub 未返回 Basalt 正式版本")
+        target = latest.url.join(latest.headers["location"])
+        prefix = f"/{_BASALT_REPO}/releases/tag/"
+        tag = target.path.removeprefix(prefix)
+        match = _VERSION.fullmatch(tag)
+        if target.scheme != "https" or target.host != "github.com" or not match:
+            raise RuntimeError("GitHub 未返回 Basalt 正式版本")
+        if version is not None and tag != version:
+            raise RuntimeError("Basalt 的最新发行版已变化，请重新检查版本")
+        if tuple(map(int, match.groups())) < _MIN_BASALT:
+            raise RuntimeError("Nous Engine 需要 Basalt v0.7.3 或更新版本")
+        filename = f"basalt-{tag}-linux-{arch}.tar.gz"
+        assets = httpx.get(f"{_BASALT_RELEASES}/expanded_assets/{tag}", timeout=10)
+        assets.raise_for_status()
+        parser = _AssetDigest(filename)
+        parser.feed(assets.text)
+        if parser.digest is None:
+            raise RuntimeError("Basalt 发行版缺少当前平台的安装包或 SHA-256")
+        package = httpx.head(f"{_BASALT_RELEASES}/download/{tag}/{filename}", follow_redirects=True, timeout=10)
+        package.raise_for_status()
+        size = int(package.headers.get("content-length", "0"))
+        if size <= 0:
+            raise RuntimeError("GitHub 未返回 Basalt 安装包大小")
+        return Release(tag, filename, size, parser.digest)
 
     def prepare(self, destination: Path, release: Release) -> None:
         with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
@@ -191,7 +244,7 @@ class BasaltInstaller(RuntimeInstaller):
     def _download(release: Release, archive: Path) -> None:
         digest = hashlib.sha256()
         size = 0
-        url = f"https://github.com/jesdga95/basalt/releases/download/{release.version}/{release.asset}"
+        url = f"{_BASALT_RELEASES}/download/{release.version}/{release.asset}"
         with httpx.stream("GET", url, follow_redirects=True, timeout=30) as response, archive.open("wb") as output:
             response.raise_for_status()
             for chunk in response.iter_bytes(1024 * 1024):
@@ -251,13 +304,14 @@ class SGLangOmniInstaller(RuntimeInstaller):
     id = "sglang-omni"
     name = "SGLang Omni"
     executable = ".venv/bin/sgl-omni"
+    provisioning = "pinned"
     provisioning_label = "生产固定版本"
+    pinned_version = "v0.1.0"
 
     def release(self, version: str | None = None) -> RuntimeRelease:
-        pinned = "v0.1.0"
-        if version not in (None, pinned):
-            raise ValueError(f"SGLang Omni 的生产配置要求 {pinned}")
-        return RuntimeRelease(pinned)
+        if version not in (None, self.pinned_version):
+            raise ValueError(f"SGLang Omni 的生产配置要求 {self.pinned_version}")
+        return RuntimeRelease(self.pinned_version)
 
     def prepare(self, destination: Path, release: RuntimeRelease) -> None:
         destination.mkdir()

@@ -40,7 +40,8 @@ def runtime_overview() -> list[dict]:
     entries = [
         {"id": key, "name": item.name, "path": str(item.root),
          "installed_version": item.installed(), "provisioning": getattr(item, "provisioning", "release"),
-         "provisioning_label": getattr(item, "provisioning_label", None), "locked": item.locked()}
+         "provisioning_label": getattr(item, "provisioning_label", None),
+         "pinned_version": getattr(item, "pinned_version", None), "locked": item.locked()}
         for key, item in INSTALLERS.items()
     ]
     entries.append({

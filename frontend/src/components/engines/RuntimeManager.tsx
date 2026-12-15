@@ -1,5 +1,5 @@
 import { useId, useState, type ReactNode } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQueries, useQuery, useQueryClient, type UseQueryResult } from '@tanstack/react-query'
 import { apiFetch } from '../../api/client'
 
 interface RuntimeInfo {
@@ -9,7 +9,8 @@ interface RuntimeInfo {
   path: string
   source_path?: string
   locked?: boolean
-  provisioning: 'release' | 'prepared' | 'deployment'
+  provisioning: 'release' | 'prepared' | 'pinned' | 'deployment'
+  pinned_version?: string | null
   provisioning_label?: string
   job: {
     status: 'installing' | 'installed' | 'failed'
@@ -22,33 +23,64 @@ export default function RuntimeManager({ activeRuntimeIds, comfyDetails }: {
   activeRuntimeIds: Set<string>
   comfyDetails: ReactNode
 }) {
+  const [expandedRuntime, setExpandedRuntime] = useState<string | null>(null)
   const runtimes = useQuery({
     queryKey: ['runtimes'],
     queryFn: () => apiFetch<RuntimeInfo[]>('/api/v1/runtimes'),
     refetchInterval: query => query.state.data?.some(runtime => runtime.job?.status === 'installing') ? 1_000 : 5_000,
   })
 
+  const rows = runtimes.data ?? []
+  const checks = useQueries({
+    queries: rows.map(runtime => ({
+      queryKey: ['runtime-version', runtime.id],
+      queryFn: () => apiFetch<{ version: string }>(`/api/v1/runtimes/${runtime.id}/latest`),
+      enabled: false,
+      retry: false,
+    })),
+  })
+  const checking = checks.some(check => check.isFetching)
+  function checkVersions() {
+    rows.forEach((runtime, index) => {
+      if (runtime.job?.status === 'installing') return
+      if (runtime.provisioning === 'release' || runtime.provisioning === 'prepared') {
+        void checks[index].refetch()
+      }
+    })
+  }
+
   if (runtimes.isPending) return <p role="status">正在读取引擎…</p>
   if (runtimes.isError && !runtimes.data) return <p role="alert">{runtimes.error.message}</p>
 
   return (
     <>
+      <div className="mb-3 flex items-center justify-between gap-3">
+        <h2 id="dashboard-engines-title" className="text-lg font-semibold">引擎</h2>
+        <button className={actionClass} disabled={checking} onClick={checkVersions}>
+          {checking ? '正在检查…' : '检查更新'}
+        </button>
+      </div>
       {runtimes.isError && <p role="alert">{runtimes.error.message}</p>}
       <div className="console-card console-table-wrap">
-        <table className="console-table" aria-label="推理引擎">
+        <table className="console-table min-w-[680px] table-fixed" aria-label="推理引擎">
           <thead>
             <tr>
-              <th scope="col">引擎</th>
-              <th scope="col">已安装版本</th>
-              <th scope="col">操作</th>
+              <th scope="col" className="w-[20%]">引擎</th>
+              <th scope="col" className="w-[14%]">已安装版本</th>
+              <th scope="col" className="w-[16%]">可用版本</th>
+              <th scope="col" className="w-[24%]">状态</th>
+              <th scope="col" className="w-[26%] text-right">操作</th>
             </tr>
           </thead>
           <tbody>
-            {runtimes.data?.map(runtime => (
+            {rows.map((runtime, index) => (
               <RuntimeRow
                 key={runtime.id}
                 runtime={runtime}
+                latest={checks[index]}
                 active={activeRuntimeIds.has(runtime.id)}
+                expanded={expandedRuntime === runtime.id}
+                toggleDetails={() => setExpandedRuntime(current => current === runtime.id ? null : runtime.id)}
                 details={runtime.id === 'comfyui' ? comfyDetails : runtime.id === 'tts' ? <TtsDependencies /> : null}
               />
             ))}
@@ -61,17 +93,23 @@ export default function RuntimeManager({ activeRuntimeIds, comfyDetails }: {
 
 const actionClass = 'rounded border border-[var(--border)] px-3 py-1.5 text-xs disabled:opacity-50'
 
-function RuntimeRow({ runtime, active, details }: {
+const VERSION_SOURCE: Record<RuntimeInfo['provisioning'], string> = {
+  release: '在线更新',
+  prepared: '本机已部署版本',
+  pinned: '固定版本',
+  deployment: '后端环境',
+}
+
+function RuntimeRow({ runtime, latest, active, expanded, toggleDetails, details }: {
   runtime: RuntimeInfo
+  latest: UseQueryResult<{ version: string }>
   active: boolean
+  expanded: boolean
+  toggleDetails: () => void
   details: ReactNode
 }) {
-  const [expanded, setExpanded] = useState(false)
   const detailsId = useId()
   const queryClient = useQueryClient()
-  const latest = useMutation({
-    mutationFn: () => apiFetch<{ version: string }>(`/api/v1/runtimes/${runtime.id}/latest`),
-  })
   const install = useMutation({
     mutationFn: (version: string) => apiFetch(`/api/v1/runtimes/${runtime.id}/install`, {
       method: 'POST',
@@ -80,35 +118,60 @@ function RuntimeRow({ runtime, active, details }: {
     }),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['runtimes'] }),
   })
-  const managed = runtime.provisioning !== 'deployment'
+  const prepared = runtime.provisioning === 'prepared'
+  const pinned = runtime.provisioning === 'pinned'
   const busy = runtime.job?.status === 'installing' || install.isPending
   const blocked = runtime.locked || active
-  const available = latest.data?.version
-  const update = available && available !== runtime.installed_version
+  const installed = runtime.installed_version
+  const available = pinned ? runtime.pinned_version : latest.isError ? undefined : latest.data?.version
+  const update = available && available !== installed && (
+    !installed || pinned || available.localeCompare(installed, undefined, { numeric: true }) > 0
+  )
+  const action = prepared ? '启用' : !installed || pinned ? '安装' : '升级'
   const error = install.error?.message || latest.error?.message
-    || (runtime.job?.status === 'failed' ? runtime.job.detail : null)
+  const failed = runtime.job?.status === 'failed'
+
+  let state = runtime.provisioning === 'deployment' ? '随服务部署' : '尚未检查'
+  if (busy) state = `${action}中 ${runtime.job?.version ?? available ?? ''}`.trim()
+  else if (failed) state = '操作失败，查看详情'
+  else if (latest.isFetching) state = '正在检查…'
+  else if (error) state = ''
+  else if (update && active) state = '请先卸载关联模型'
+  else if (update && blocked) state = '请先停止引擎'
+  else if (update) state = `可${action}`
+  else if (available === installed && installed) {
+    state = prepared ? '本机暂无新版本' : pinned ? '已安装固定版本' : '已是最新发行版'
+  } else if (available) state = '已安装版本较新'
 
   return (
     <>
-      <tr>
+      <tr className="[&>td]:align-middle">
         <th scope="row">
           <strong>{runtime.name}</strong>
-          {active && <span className="metric-detail">使用中</span>}
+          {blocked && !busy && <span className="ml-2 text-xs text-[var(--ok)]">使用中</span>}
+          <span className="metric-detail">{VERSION_SOURCE[runtime.provisioning]}</span>
         </th>
-        <td>
-          {runtime.installed_version ?? '未安装'}
-          {runtime.provisioning_label && <span className="metric-detail">{runtime.provisioning_label}</span>}
+        <td>{installed ?? '未安装'}</td>
+        <td>{available ?? '—'}</td>
+        <td className="[overflow-wrap:anywhere]">
+          {state && <p role={busy ? 'status' : undefined} className={update && !blocked ? 'text-[var(--accent)]' : ''}>{state}</p>}
+          {error && <p className="metric-detail" role="alert">{error}</p>}
         </td>
         <td>
-          <div className="flex flex-wrap items-center gap-2">
-            {managed && (
-              <button className={actionClass} disabled={latest.isPending || busy} onClick={() => latest.mutate()}>
-                {latest.isPending ? '查询中…' : '检查版本'}
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            {latest.isError && (
+              <button className={actionClass} disabled={latest.isFetching || busy} onClick={() => void latest.refetch()}>
+                重试
               </button>
             )}
-            {managed && update && (
-              <button className={actionClass} disabled={busy || blocked} onClick={() => install.mutate(available)}>
-                {runtime.provisioning === 'prepared' ? '启用' : runtime.installed_version ? '升级到' : '安装'} {available}
+            {update && (
+              <button
+                className={actionClass}
+                aria-label={`${action}${action === '升级' ? '到' : ''} ${available}`}
+                disabled={busy || blocked || latest.isFetching}
+                onClick={() => install.mutate(available)}
+              >
+                {action}
               </button>
             )}
             <button
@@ -116,21 +179,21 @@ function RuntimeRow({ runtime, active, details }: {
               aria-expanded={expanded}
               aria-controls={detailsId}
               aria-label={`${runtime.name} 详情`}
-              onClick={() => setExpanded(value => !value)}
+              onClick={toggleDetails}
             >
-              详情
+              {expanded ? '收起' : '详情'}
             </button>
           </div>
-          {busy && <p role="status">正在安装 {runtime.job?.version ?? available}…</p>}
-          {managed && blocked && update && <p className="metric-detail">启用新版本前需停止该引擎</p>}
-          {!update && available && <p className="metric-detail">版本已就绪</p>}
-          {error && <p role="alert">{error}</p>}
         </td>
       </tr>
       <tr id={detailsId} hidden={!expanded}>
-        <td colSpan={3}>
+        <td colSpan={5}>
           {expanded && (
             <>
+              {runtime.provisioning_label && <p className="metric-detail mb-2">{runtime.provisioning_label}</p>}
+              {failed && runtime.job?.detail && (
+                <p role="alert" className="mb-2 [overflow-wrap:anywhere]">{runtime.job.detail}</p>
+              )}
               <dl className="mb-3 grid gap-2 [overflow-wrap:anywhere]">
                 <div><dt className="metric-detail">安装目录</dt><dd className="font-mono">{runtime.path}</dd></div>
                 {runtime.source_path && (
