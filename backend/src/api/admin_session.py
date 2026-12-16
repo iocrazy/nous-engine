@@ -88,6 +88,28 @@ def request_is_authed(request: Request) -> bool:
     return admin_token_matches(request.headers.get("Authorization"))
 
 
+_LOCAL_PEERS = frozenset({"127.0.0.1", "::1"})
+# 反代转发时一定会带上的头。本机 Caddy 也是回环对端,靠这些头把它和本机上直连端口的
+# 进程(healthprobe / 状态页)分开。
+_FORWARDING_HEADERS = ("x-forwarded-for", "cf-connecting-ip", "forwarded", "x-real-ip")
+
+
+def request_is_local_direct(request: Request) -> bool:
+    """调用方是不是「本机上直连这个端口的进程」。
+
+    True:socket 对端是回环地址,且请求不带任何转发头。
+    False:对端不是回环(LAN / tailnet 直连),或带转发头(经本机反代进来的外部请求),
+    或取不到对端。
+
+    只用来决定给不给看非敏感的运行细节,**不是**鉴权:本机上不加转发头的反代会被当成本机
+    进程。要挡写操作或密钥,用 ``request_is_authed``。
+    """
+    peer = request.client.host if request.client else None
+    if peer not in _LOCAL_PEERS:
+        return False
+    return not any(request.headers.get(h) for h in _FORWARDING_HEADERS)
+
+
 def websocket_is_authed(websocket: WebSocket) -> bool:
     if not is_login_required():
         return True

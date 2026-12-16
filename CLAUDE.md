@@ -3,11 +3,25 @@
 Single-admin inference infra (推理算力层). Repo/product renamed **nous-center →
 nous-engine** (裸 `nous-` 前缀在**仓库/单元命名**上让给上层平台;对外**服务名**反而强制
 `nous-` 开头,见「API endpoint vs UI route」下的服务名规则;systemd 单元全套 `nous-engine-*`,CLI
-`enginectl`). Production deploy = `backend serve frontend/dist` on `:8000`, reachable **only
-on this host / LAN / Tailscale (tailnet 名 `heygo-ubuntu`;地址见 `infra/network.env`)** — the Cloudflare tunnel (`api.iocrazy.com`,
-`nous-engine-cloudflared`) was **retired 2026-09-06 by the user's decision**: 不要再给
-nous-engine 加任何对外暴露的入口(隧道/反代/端口映射),上层平台 nous-app 有自己的隧道,
-它只经内网调 nous-engine。vite dev (`:9999`) is **local-only** for frontend hot reload.
+`enginectl`). Production deploy = `backend serve frontend/dist` on `:8000`, reachable on
+this host / LAN / Tailscale (tailnet 名 `heygo-ubuntu`;地址见 `infra/network.env`), **and
+since 2026-12-16 from the internet at `https://engine.iocrazy.com` (the user's decision)**.
+That entrance is the Caddy that already serves nous-app on the same host (L2TP 专线 → MikroTik
+443 → Caddy → `127.0.0.1:8000`); its config lives outside this repo and is described in
+nous-app `docs/runbook/network-topology.md`. It replaces the 2026-09-06 rule "不要再给
+nous-engine 加任何对外暴露的入口". What follows from it:
+- **Everything not behind a credential is public.** `/api/*` needs the admin session
+  (password + TOTP), `/v1/*` an API key, `/health` shows only `status` to anonymous callers.
+  A new route outside those prefixes is readable by anyone: gate it or keep it free of detail.
+- **Caddy is a loopback peer.** Code that treats "peer is 127.0.0.1" as "local and trusted"
+  is wrong for requests that carry a forwarding header; use
+  `admin_session.request_is_local_direct`. Caddy strips client-sent `CF-Connecting-IP`
+  (the login throttle reads it) and hides `/docs`, `/redoc`, `/openapi.json`.
+- The Cloudflare tunnel (`api.iocrazy.com`, `nous-engine-cloudflared`) stays retired; do not
+  add a second entrance (tunnel / port mapping) next to Caddy. nous-app still calls the
+  engine over the internal network only.
+
+vite dev (`:9999`) is **local-only** for frontend hot reload.
 
 ## API endpoint vs UI route — DON'T MIX
 

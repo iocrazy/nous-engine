@@ -887,7 +887,15 @@ def create_app() -> FastAPI:
         return {"status": "ok"}
 
     @app.get("/health")
-    async def health_check():
+    async def health_check(request: Request):
+        """后端自报健康。
+
+        ``status``(ok / degraded)对任何人可见。其余细节(GPU 数、已加载模型、加载失败原因、
+        runner 状态、ComfyUI 监听地址)只给两类调用方:已登录的管理员(cookie 或 ADMIN_TOKEN),
+        和本机上直连端口的进程(healthprobe、状态页)。其他人只拿到 ``{"status": ...}``:
+        控制台经反代对公网开放后,这些细节不该不登录就能读。
+        未开启登录(ADMIN_PASSWORD 与 ADMIN_TOKEN 都空)时所有人都拿到完整内容。
+        """
         checks: dict = {"status": "ok"}
 
         # Check database
@@ -963,7 +971,7 @@ def create_app() -> FastAPI:
             checks["status"] = "degraded"
 
         # ComfyUI sidecar 体检(2026-09-26):在线 + 身份是 systemd 那个 + 监听地址齐全。
-        # 2026-09-25 它被换成手工实例停了一天多,顶栏/状态页/巡检全无反应。/health 无鉴权,
+        # 2026-09-25 它被换成手工实例停了一天多,顶栏/状态页/巡检全无反应。
         # 只挑这几个字段(不放 unit_active/checked_at;problems 里的外来 pid 是给人排障用的)。
         from src.services.comfy import sidecar_status as _comfy_sidecar
         comfy = await _comfy_sidecar.sidecar_status()
@@ -972,7 +980,10 @@ def create_app() -> FastAPI:
         if comfy["state"] != "ok":
             checks["status"] = "degraded"
 
-        return checks
+        from src.api.admin_session import request_is_authed, request_is_local_direct
+        if request_is_authed(request) or request_is_local_direct(request):
+            return checks
+        return {"status": checks["status"]}
     app.include_router(understand.router)
     app.include_router(generate.router)
     app.include_router(tts.router)
