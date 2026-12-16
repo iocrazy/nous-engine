@@ -1,0 +1,18 @@
+id: qwen4_35b_a3b_koko_mxfp8
+type: llm
+adapter: src.services.inference.llm_basalt.ManagedBasaltAdapter
+source: KokoAdvice/Qwen4-35B-A3B-Uncensored-MXFP8-Basalt
+paths:
+  main: llm/KokoAdvice-Qwen4-35B-A3B-Uncensored-MXFP8-Basalt
+gpu: 0
+resident: false
+ttl_seconds: 3600
+vram_mb: 38912
+params:
+  basalt_url: http://127.0.0.1:18089
+  basalt_instance: qwen4-35b-a3b-koko-mxfp8
+  basalt_model: qwen4_35b_a3b_koko_mxfp8
+  basalt_gpu: 0
+  max_model_len: 4096
+  vram_reserve_mib: 8192
+  vision: true

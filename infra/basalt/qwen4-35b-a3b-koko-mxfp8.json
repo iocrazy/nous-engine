@@ -1,0 +1,19 @@
+{
+  "server": {
+    "host": "127.0.0.1",
+    "port": 18089
+  },
+  "models": [
+    {
+      "alias": "qwen4_35b_a3b_koko_mxfp8",
+      "model": "/media/heygo/storage/models/nous/llm/KokoAdvice-Qwen4-35B-A3B-Uncensored-MXFP8-Basalt/Qwen4-35B-A3B-Uncensored-MXFP8.basalt",
+      "gpu": 0,
+      "max-context": 4096,
+      "max-running": 1,
+      "kv": "int8",
+      "vision": "dynamic",
+      "ple-io": "direct",
+      "vram-reserve-mib": 8192
+    }
+  ]
+}
