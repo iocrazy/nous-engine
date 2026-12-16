@@ -16,6 +16,17 @@
 
 文生图和图片反推共用 `model`。其余功能由 `input_mode` 决定运行模型。最终输出字段为 `image_url`。处理模式可选用 SeedVR2 放大结果。额外参考图留空时由桥剪掉各自的预处理支路。
 
+## MOSS 画幅
+
+`moss_aspect_ratio` 默认为 `原始比例`。图片反推使用主图宽高比，文字生图回落到 16:9。
+`moss_megapixels` 控制面积，默认 2 MP。宽高分别就近取整到 16 的倍数，画幅可能有轻微误差。
+仍支持原有八种固定画幅。选择 `自定义宽高` 时使用 `moss_width` 和 `moss_height`，按 32 的倍数取整。
+
+对现有模板执行 `./upgrade.sh --preview-ratio` 可预览画幅迁移。预览按旧映射检查，
+只应提示 `moss_aspect_ratio` 和 `moss_megapixels` 需要重新绑定。
+`./upgrade.sh --apply-ratio` 同时更新工作流和字段映射，保留其他节点、模型连接器和 LoRA。
+已迁移的模板无需重复应用。运行环境需要 GoohaiRatioAndResolution 和 CR String To Combo 节点。
+
 ## 原位更新
 
 对已注册的 MOSS/Qwen/OLDX 模板，可用 `./upgrade.sh --preview-model` 检查模型路由更新，再用 `./upgrade.sh --apply-model` 应用。操作使用模板版本号并保留当前模板和映射的快照。

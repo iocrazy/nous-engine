@@ -59,7 +59,7 @@ def migrate_loras(workflow, params, canvas=None):
         if node["class_type"] not in (STACK, POWER):
             raise ValueError(f"节点 #{base} 的类型不符合预期")
         rows = list(rows_for(base))
-        if extension in graph:
+        if extension in graph and (node["class_type"] == STACK or graph[extension]["class_type"] == STACK):
             extra = graph[extension]
             if extra["class_type"] != STACK or extra["inputs"].get("model") != [base, 0]:
                 raise ValueError(f"节点 #{extension} 的类型或连线不符合预期")
@@ -75,7 +75,7 @@ def migrate_loras(workflow, params, canvas=None):
         inputs = {k: v for k, v in node["inputs"].items() if k in ("model", "clip")}
         inputs.update({f"lora_{index}": row for index, row in enumerate(rows, 1)})
         node["inputs"] = inputs
-        fields = [field for field in fields if field["comfy_node_id"] not in {base, extension}]
+        fields = [field for field in fields if field["comfy_node_id"] != base and field["comfy_node_id"] not in replaced]
         fields.append({
             "key": key, "label": label, "type": "lora_list",
             "comfy_node_id": base, "comfy_input": "loras", "required": False,

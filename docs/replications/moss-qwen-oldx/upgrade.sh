@@ -8,8 +8,8 @@ name=nous-qwen21-all-in-one
 : "${ADMIN_TOKEN:?需要 Nous Engine 管理令牌}"
 
 case ${1:---preview} in
-  --preview|--apply|--preview-loras|--apply-loras|--preview-model|--apply-model) action=${1:---preview} ;;
-  *) printf 'usage: %s [--preview|--apply|--preview-loras|--apply-loras|--preview-model|--apply-model]\n' "$0" >&2; exit 2 ;;
+  --preview|--apply|--preview-loras|--apply-loras|--preview-model|--apply-model|--preview-ratio|--apply-ratio) action=${1:---preview} ;;
+  *) printf 'usage: %s [--preview|--apply|--preview-loras|--apply-loras|--preview-model|--apply-model|--preview-ratio|--apply-ratio]\n' "$0" >&2; exit 2 ;;
 esac
 
 engine() {
@@ -22,7 +22,9 @@ id=$(engine "$base/api/v1/comfy-templates" | jq -er --arg name "$name" \
   '[.[] | select(.service_name == $name)] | select(length == 1) | .[0].id')
 url="$base/api/v1/comfy-templates/$id"
 current=$(engine "$url")
-if [[ "$action" == *-model ]]; then
+if [[ "$action" == *-ratio ]]; then
+  payload=$(python3 migrate_moss_ratio.py <<< "$current")
+elif [[ "$action" == *-model ]]; then
   payload=$(python3 migrate_model_input.py <<< "$current")
 elif [[ "$action" == *-loras ]]; then
   payload=$(python3 migrate_loras.py <<< "$current")
