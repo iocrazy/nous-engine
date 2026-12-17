@@ -58,8 +58,9 @@ class ShotBoundaryAdapter(InferenceAdapter):
     runtime_id = "shot-boundary"
     runtime_name = "TransNetV2"
     modality = MediaModality.VIDEO
-    # 占位,等真机量过再改(Task 7);权重 30 MB,一次一个 100 帧窗口。
-    estimated_vram_mb = 1024
+    # 2026-12-17 Pro 5000 实测进程占用 674 MiB(一次一个 100 帧窗口,fp32),留余量。
+    # 与 configs/models.d/transnetv2.yaml 的 vram_mb 同一个数。
+    estimated_vram_mb = 800
 
     def __init__(
         self,

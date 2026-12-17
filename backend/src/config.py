@@ -294,11 +294,11 @@ def load_model_configs(path: str = "configs/models.yaml",
 
 def recommend_vram_budget_gb(model_type: str, weights_gb: float) -> float:
     """每模型显存预算推荐值(GB)—— 权重 + 该模态典型激活/KV 余量(spec 2026-06-13)。
-    embedding/tts 几乎不用 KV(单次前向)→ ×1.25;llm/vl 自回归解码要 KV → +6G 一档实用。
+    embedding/tts/shot_boundary 几乎不用 KV(单次前向)→ ×1.25;llm/vl 自回归解码要 KV → +6G 一档实用。
     其余(保守)×1.3。给 UI 显示「推荐」+ auto 落地参考。"""
     w = max(0.0, float(weights_gb or 0))
     t = (model_type or "").lower()
-    if t in ("embedding", "rerank", "tts"):
+    if t in ("embedding", "rerank", "tts", "shot_boundary"):
         rec = w * 1.25
     elif t in ("llm", "understand", "vl"):
         rec = w + 6.0
