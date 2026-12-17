@@ -3,13 +3,15 @@ import importlib
 import logging
 import time
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from functools import lru_cache
 
 from pydantic import BaseModel
 
+from src.api.chat_invoke import preflight_quota
+from src.api.service_access import Auth, auth_bearer_or_admin_session, resolve_service_for_call
 from src.api.deps_admin import require_admin
 from src.api.response_cache import cached, invalidate
 from src.config import LAUNCH_PARAM_WHITELIST
@@ -39,6 +41,7 @@ def _spawn_bg(coro) -> asyncio.Task:
     return t
 
 router = APIRouter(prefix="/api/v1/engines", tags=["engines"])
+warmup_router = APIRouter(prefix="/v1/services", tags=["services"])
 # GPU 拓扑(卡组)另起一个前缀:它讲的是**机器的卡**,不是某个引擎 —— 挂在
 # /api/v1/engines 下会读成"引擎的组"。main.py 一并 include。
 gpu_router = APIRouter(prefix="/api/v1/gpu", tags=["gpu"])
@@ -143,7 +146,7 @@ def _build_engine_info(key: str, cfg: dict, meta, local_dirs: set[str], request:
 
     adapter_class = _get_adapter_class(cfg.get("adapter"))
     manager = _get_model_manager(request) if request is not None else None
-    adapter = manager.get_adapter(key) if loaded and manager is not None else None
+    adapter = manager.get_adapter(key, touch=False) if loaded and manager is not None else None
 
     runtime_version = getattr(adapter, "runtime_version", None)
 
@@ -316,6 +319,35 @@ async def unload_loaded_adapter(request: Request, body: dict = Body(...)):
         break
     invalidate("engines")
     return {"status": "accepted", "model_id": model_id, "unloaded": unloaded}
+
+
+@warmup_router.post("/{name}/warmup", responses={202: {"description": "Model loading"}})
+async def warmup_service(
+    name: str, request: Request, response: Response,
+    auth: Auth = Depends(auth_bearer_or_admin_session),
+    session: AsyncSession = Depends(get_async_session),
+    retry: bool = False,
+):
+    """Start or poll an opted-in model. Wait for 200 before submitting media."""
+    instance, key = await resolve_service_for_call(session, auth, name)
+    engine = instance.source_name
+    cfg = scan_models().get(engine) or {}
+    if instance.source_type != "model" or (cfg.get("params") or {}).get("allow_api_warmup") is not True:
+        raise HTTPException(403, detail="该服务未开放按需加载")
+    if key is not None:
+        await preflight_quota(session, key.id, instance.id)
+    manager = request.app.state.model_manager
+    if manager.is_loaded(engine):
+        manager.get_adapter(engine)
+        return {"model": name, "status": "ready"}
+    if not retry and _loading_states.get(engine, {}).get("status") == "failed":
+        raise HTTPException(503, detail="模型加载失败，请检查显存和引擎日志后使用 retry=true 重试")
+    result = await load_engine(engine, request)
+    if result.status == "loaded":
+        return {"model": name, "status": "ready"}
+    response.status_code = 202
+    response.headers["Retry-After"] = "5"
+    return {"model": name, "status": "loading"}
 
 
 @router.post("/{name}/load", response_model=EngineLoadResponse, dependencies=[Depends(require_admin)])
