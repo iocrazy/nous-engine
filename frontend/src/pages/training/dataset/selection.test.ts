@@ -1,11 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import type { Sample } from '../api'
 import {
-  invertSelection, naturalCompare, orderPickedForLaunch, replaceVisiblePicked, selectInterval, sortSamples,
+  invertSelection, naturalCompare, orderPickedForLaunch, removePicked, replaceVisiblePicked, selectInterval,
+  sortSamples,
 } from './selection'
 
-const sample = (id: string, name: string, position: number): Sample => ({
-  id, name, caption: '', width: 1, height: 1, folder_id: null, position, size: null, caption_error: null,
+const sample = (id: string, name: string, position: number, created_at = '2026-12-17T00:00:00+00:00'): Sample => ({
+  id, name, caption: '', width: 1, height: 1, folder_id: null, position, size: null, caption_error: null, created_at,
 })
 
 describe('selection', () => {
@@ -33,7 +34,7 @@ describe('selection', () => {
     const list = [sample('1', '10.jpg', 0), sample('2', '2.jpg', 2), sample('3', '1.jpg', 1)]
     expect(sortSamples(list, 'name').map(s => s.id)).toEqual(['3', '2', '1'])
     expect(sortSamples(list, 'manual').map(s => s.id)).toEqual(['1', '3', '2'])
-    expect(sortSamples(list, 'imported').map(s => s.id)).toEqual(['1', '3', '2'])
+    expect(sortSamples(list, 'imported').map(s => s.id)).toEqual(['1', '3', '2'])  // same created_at → position
     expect(list.map(s => s.id)).toEqual(['1', '2', '3'])
   })
 
@@ -50,5 +51,21 @@ describe('selection', () => {
   it('orders the picked ids for launch by display order and drops ids that no longer exist', () => {
     expect(orderPickedForLaunch(['a', 'b', 'c', 'd'], ['d', 'gone', 'a'])).toEqual(['a', 'd'])
     expect(orderPickedForLaunch(['a', 'b'], [])).toEqual([])
+  })
+
+  it('sorts by import time, which differs from manual order after a reorder', () => {
+    // Imported a, b, c in that order, then manually reordered to c, a, b.
+    const list = [
+      sample('a', 'a.jpg', 1, '2026-12-17T01:00:00+00:00'),
+      sample('b', 'b.jpg', 2, '2026-12-17T02:00:00+00:00'),
+      sample('c', 'c.jpg', 0, '2026-12-17T03:00:00+00:00'),
+    ]
+    expect(sortSamples(list, 'manual').map(s => s.id)).toEqual(['c', 'a', 'b'])
+    expect(sortSamples(list, 'imported').map(s => s.id)).toEqual(['a', 'b', 'c'])
+  })
+
+  it('removes deleted ids from the picked list and keeps the rest in order', () => {
+    expect(removePicked(['c', 'a', 'b', 'x'], ['a', 'x'])).toEqual(['c', 'b'])
+    expect(removePicked(['a'], [])).toEqual(['a'])
   })
 })

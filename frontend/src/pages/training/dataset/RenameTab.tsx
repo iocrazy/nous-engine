@@ -26,7 +26,7 @@ export default function RenameTab({ ctx }: { ctx: BatchContext }) {
   return (
     <div className="training-batch-body">
       <div className="training-toolbar">
-        <label>前缀<input value={prefix} maxLength={80} onChange={e => setPrefix(e.target.value)} /></label>
+        <label>前缀<input value={prefix} maxLength={100} onChange={e => setPrefix(e.target.value)} /></label>
         <label>起始序号<input type="number" min={0} value={start} onChange={e => setStart(Number(e.target.value))} /></label>
         <label>位数<input type="number" min={1} max={6} value={digits} onChange={e => setDigits(Number(e.target.value))} /></label>
       </div>

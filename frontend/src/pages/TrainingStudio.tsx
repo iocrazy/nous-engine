@@ -5,12 +5,16 @@ import ModelsTab from './training/ModelsTab'
 import PreviewTab from './training/PreviewTab'
 import RunsTab from './training/RunsTab'
 import { TABS, type Tab } from './training/api'
+import { orderPickedForLaunch } from './training/dataset/selection'
 import './TrainingStudio.css'
 
 export default function TrainingStudio() {
   const [tab, setTab] = useState<Tab>('数据集')
   const [datasetId, setDatasetId] = useState('')
   const [picked, setPicked] = useState<string[]>([])
+  // The dataset tab's display order; launch gets the picked ids in that order, minus deleted ones.
+  const [displayIds, setDisplayIds] = useState<string[]>([])
+  const launchIds = useMemo(() => orderPickedForLaunch(displayIds, picked), [displayIds, picked])
   const [jobId, setJobId] = useState('')
   const [status, setStatus] = useState('')
   const [divider, setDivider] = useState(50)
@@ -36,11 +40,12 @@ export default function TrainingStudio() {
 
       <div hidden={hide('数据集')}>
         <DatasetTab active={tab === '数据集'} datasetId={datasetId} setDatasetId={setDatasetId} picked={picked}
-          setPicked={setPicked} setTab={setTab} setStatus={setStatus} onError={report['数据集']} />
+          setPicked={setPicked} onDisplayIds={setDisplayIds} setTab={setTab} setStatus={setStatus}
+          onError={report['数据集']} />
       </div>
       <div hidden={hide('模型与目录')}><ModelsTab active={tab === '模型与目录'} envActive={env} onError={report['模型与目录']} /></div>
       <div hidden={hide('发起训练')}>
-        <LaunchTab active={tab === '发起训练'} envActive={env} datasetId={datasetId} picked={picked} setTab={setTab}
+        <LaunchTab active={tab === '发起训练'} envActive={env} datasetId={datasetId} picked={launchIds} setTab={setTab}
           setJobId={setJobId} onError={report['发起训练']} />
       </div>
       <div hidden={hide('训练记录')}>

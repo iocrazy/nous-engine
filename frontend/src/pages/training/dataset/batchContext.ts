@@ -13,6 +13,8 @@ export type BatchContext = {
   /** Whether the studio's dataset tab is the one on screen; heavy rendering waits for it. */
   active: boolean
   setPicked: (ids: string[]) => void
+  /** Drop these ids from the picked list (after they were deleted). */
+  dropPicked: (ids: string[]) => void
   setStatus: (status: string) => void
   setSortMode: (mode: SortMode) => void
   refresh: () => Promise<unknown>

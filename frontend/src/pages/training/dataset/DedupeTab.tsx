@@ -25,8 +25,9 @@ export default function DedupeTab({ ctx }: { ctx: BatchContext }) {
     mutationFn: (ids: string[]) => postBatch(ctx.datasetId, ids, { action: 'delete' }),
     onMutate: () => ctx.onFail(null),
     onError: ctx.onFail,
-    onSuccess: async result => {
+    onSuccess: async (result, ids) => {
       setGroups(null)
+      ctx.dropPicked(ids)
       ctx.setStatus(`已删除 ${result.affected} 张相似素材`)
       await ctx.refresh()
     },

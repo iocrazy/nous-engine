@@ -16,6 +16,7 @@ export type Folder = { id: string; name: string; count: number }
 export type Sample = {
   id: string; name: string; caption: string; width: number; height: number;
   folder_id: string | null; position: number; size: number | null; caption_error: string | null;
+  created_at: string;
 }
 export type DatasetDetail = Dataset & { samples: Sample[]; folders: Folder[] }
 export type Run = {

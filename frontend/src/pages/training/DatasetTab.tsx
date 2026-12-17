@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { confirmDialog } from '../../stores/confirm'
 import { apiFetch } from '../../api/client'
@@ -12,7 +12,9 @@ import FolderList from './dataset/FolderList'
 import type { ViewMode } from './dataset/format'
 import SampleList from './dataset/SampleList'
 import SelectionBar from './dataset/SelectionBar'
-import { orderPickedForLaunch, replaceVisiblePicked, sortSamples, type SortMode } from './dataset/selection'
+import {
+  orderPickedForLaunch, removePicked, replaceVisiblePicked, sortSamples, type SortMode,
+} from './dataset/selection'
 
 type CaptionFilter = 'all' | 'labeled' | 'empty' | 'failed'
 
@@ -28,12 +30,16 @@ type Props = {
   setDatasetId: (id: string) => void
   picked: string[]
   setPicked: (update: string[] | ((current: string[]) => string[])) => void
+  /** Reports every sample id in the current sort order, so the shell can order the launch selection. */
+  onDisplayIds: (ids: string[]) => void
   setTab: (tab: Tab) => void
   setStatus: (status: string) => void
   onError: (error: Error | null) => void
 }
 
-export default function DatasetTab({ active, datasetId, setDatasetId, picked, setPicked, setTab, setStatus, onError }: Props) {
+export default function DatasetTab({
+  active, datasetId, setDatasetId, picked, setPicked, onDisplayIds, setTab, setStatus, onError,
+}: Props) {
   const client = useQueryClient()
   const [search, setSearch] = useState('')
   const [captionFilter, setCaptionFilter] = useState<CaptionFilter>('all')
@@ -150,7 +156,9 @@ export default function DatasetTab({ active, datasetId, setDatasetId, picked, se
     onSuccess: () => refreshDataset(datasetId),
   })
 
-  useReportError(onError, datasets.error || dataset.error || makeDataset.error || upload.error || saveCaption.error || folderOp.error || batchError)
+  // A batch failure is the newest thing the user did; it wins over older upload / folder errors.
+  useReportError(onError, datasets.error || dataset.error || batchError || makeDataset.error || upload.error
+    || saveCaption.error || folderOp.error)
 
   const samples = useMemo(() => dataset.data?.samples ?? [], [dataset.data])
   const folders = dataset.data?.folders ?? []
@@ -165,12 +173,14 @@ export default function DatasetTab({ active, datasetId, setDatasetId, picked, se
   }), [samples, sortMode, effectiveFolder, search, captionFilter])
   const visibleIds = visibleSamples.map(sample => sample.id)
   const displayIds = useMemo(() => sortSamples(samples, sortMode).map(sample => sample.id), [samples, sortMode])
+  useEffect(() => onDisplayIds(displayIds), [displayIds, onDisplayIds])
   const targetIds = orderPickedForLaunch(displayIds, picked)
   const pickedCount = targetIds.length
   const pickedSet = useMemo(() => new Set(picked), [picked])
   const byId = new Map(samples.map(sample => [sample.id, sample]))
   const batchContext: BatchContext = {
     datasetId, samples, folders, active, displayIds, setPicked, setStatus, setSortMode,
+    dropPicked: ids => setPicked(current => removePicked(current, ids)),
     targets: targetIds.flatMap(id => byId.get(id) ?? []),
     refresh: () => refreshDataset(datasetId), onFail: setBatchError,
   }
@@ -204,16 +214,16 @@ export default function DatasetTab({ active, datasetId, setDatasetId, picked, se
       {datasetId && (
         <>
           <div className="training-toolbar">
-            <label>导入图片和同名 TXT
-              <input type="file" accept=".jpg,.jpeg,.png,.webp,.txt" multiple disabled={upload.isPending}
+            <label className="training-file">导入图片和同名 TXT
+              <input type="file" aria-label="导入图片和同名 TXT" accept=".jpg,.jpeg,.png,.webp,.txt" multiple disabled={upload.isPending}
                 onChange={e => {
                   const files = [...(e.target.files ?? [])]
                   if (files.length) upload.mutate({ id: datasetId, files, origin: 'upload', subfolders: false, folders })
                   e.target.value = ''
                 }} />
             </label>
-            <label>导入文件夹
-              <input type="file" multiple disabled={upload.isPending} {...{ webkitdirectory: '' }}
+            <label className="training-file">导入文件夹
+              <input type="file" aria-label="导入文件夹" multiple disabled={upload.isPending} {...{ webkitdirectory: '' }}
                 onChange={e => {
                   const files = [...(e.target.files ?? [])].filter(file => /\.(jpe?g|png|webp|txt)$/i.test(file.name))
                   if (files.length) upload.mutate({ id: datasetId, files, origin: 'upload', subfolders: folderImport, folders })

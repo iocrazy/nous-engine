@@ -8,10 +8,16 @@ export function naturalCompare(a: string, b: string): number {
   return collator.compare(a, b)
 }
 
-/** `manual` and `imported` both follow `position`; `name` is natural order on the display name. */
+/**
+ * `manual` follows `position`; `imported` is `created_at` ascending (ties by `position`);
+ * `name` is natural order on the display name.
+ */
 export function sortSamples(samples: Sample[], mode: SortMode): Sample[] {
   const copy = [...samples]
   if (mode === 'name') return copy.sort((a, b) => naturalCompare(a.name, b.name) || a.position - b.position)
+  if (mode === 'imported') {
+    return copy.sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at) || a.position - b.position)
+  }
   return copy.sort((a, b) => a.position - b.position)
 }
 
@@ -42,4 +48,10 @@ export function replaceVisiblePicked(current: string[], visibleIds: string[], ne
 export function orderPickedForLaunch(displayIds: string[], picked: string[]): string[] {
   const keep = new Set(picked)
   return displayIds.filter(id => keep.has(id))
+}
+
+/** `current` without the `removed` ids, order kept (after a batch delete). */
+export function removePicked(current: string[], removed: string[]): string[] {
+  const gone = new Set(removed)
+  return current.filter(id => !gone.has(id))
 }

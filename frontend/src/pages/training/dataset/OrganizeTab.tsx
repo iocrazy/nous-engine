@@ -20,8 +20,7 @@ export default function OrganizeTab({ ctx }: { ctx: BatchContext }) {
     ...options,
     mutationFn: () => postBatch(ctx.datasetId, ids, { action: 'delete' }),
     onSuccess: async result => {
-      const gone = new Set(ids)
-      ctx.setPicked(ctx.targets.map(sample => sample.id).filter(id => !gone.has(id)))
+      ctx.dropPicked(ids)
       ctx.setStatus(`已删除 ${result.affected} 张素材`)
       await ctx.refresh()
     },
