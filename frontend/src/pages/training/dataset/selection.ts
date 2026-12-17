@@ -27,3 +27,19 @@ export function invertSelection(ids: string[], picked: string[]): string[] {
   const set = new Set(picked)
   return ids.filter(id => !set.has(id))
 }
+
+/**
+ * New picked list after a selection tool acted on the visible ids: picked ids outside `visibleIds`
+ * stay exactly as they were, the visible part becomes `next` (kept in display order).
+ */
+export function replaceVisiblePicked(current: string[], visibleIds: string[], next: string[]): string[] {
+  const keep = new Set(next)
+  const shown = new Set(visibleIds)
+  return [...current.filter(id => !shown.has(id)), ...visibleIds.filter(id => keep.has(id))]
+}
+
+/** Picked ids in the dataset's display order (`displayIds`), ignoring picked ids that no longer exist. */
+export function orderPickedForLaunch(displayIds: string[], picked: string[]): string[] {
+  const keep = new Set(picked)
+  return displayIds.filter(id => keep.has(id))
+}

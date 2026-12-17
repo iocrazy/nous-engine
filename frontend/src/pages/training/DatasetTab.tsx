@@ -4,11 +4,15 @@ import { confirmDialog } from '../../stores/confirm'
 import { apiFetch } from '../../api/client'
 import GalleryImagePicker from '../../components/playground/GalleryImagePicker'
 import { ROOT, request, useDatasetDetail, useReportError, type Dataset, type Folder, type Tab } from './api'
+import BatchPanel from './dataset/BatchPanel'
+import type { BatchContext } from './dataset/batchContext'
+import { errorDetail } from './dataset/batch'
+import { planImport } from './dataset/importPlan'
 import FolderList from './dataset/FolderList'
 import type { ViewMode } from './dataset/format'
 import SampleList from './dataset/SampleList'
 import SelectionBar from './dataset/SelectionBar'
-import { sortSamples, type SortMode } from './dataset/selection'
+import { orderPickedForLaunch, replaceVisiblePicked, sortSamples, type SortMode } from './dataset/selection'
 
 type CaptionFilter = 'all' | 'labeled' | 'empty' | 'failed'
 
@@ -38,9 +42,9 @@ export default function DatasetTab({ active, datasetId, setDatasetId, picked, se
   const [folderId, setFolderId] = useState('')
   const [sampleId, setSampleId] = useState('')
   const [caption, setCaption] = useState('')
-  const [captionPrompt, setCaptionPrompt] = useState('描述画面主体、环境、构图和光线，输出适用于图片训练的简洁描述。')
-  const [replaceCaptions, setReplaceCaptions] = useState(false)
-  const [captionFailures, setCaptionFailures] = useState<string[]>([])
+  const [captionBusy, setCaptionBusy] = useState(false)
+  const [batchError, setBatchError] = useState<Error | null>(null)
+  const [folderImport, setFolderImport] = useState(true)
   const [datasetName, setDatasetName] = useState('')
   const [picker, setPicker] = useState(false)
 
@@ -61,7 +65,7 @@ export default function DatasetTab({ active, datasetId, setDatasetId, picked, se
   const changeDataset = (id: string) => {
     setDatasetId(id)
     setPicked([])
-    setCaptionFailures([])
+    setBatchError(null)
     setSampleId('')
     setCaption('')
     setFolderId('')
@@ -77,30 +81,47 @@ export default function DatasetTab({ active, datasetId, setDatasetId, picked, se
   })
 
   const upload = useMutation({
-    mutationFn: async ({ id, files, origin }: { id: string; files: File[]; origin: 'gallery' | 'upload' }) => {
-      const txt = new Map(files.filter(f => /\.txt$/i.test(f.name)).map(f => [f.name.slice(0, -4), f]))
-      const images = files.filter(f => !/\.txt$/i.test(f.name))
-      if (images.length === 0) throw new Error('请选择图片，或同时选择图片和同名 TXT')
-      const used = new Set<string>()
+    mutationFn: async ({ id, files, origin, subfolders, folders: existingFolders }: {
+      id: string; files: File[]; origin: 'gallery' | 'upload'; subfolders: boolean; folders: Folder[]
+    }) => {
+      const { items, unmatched } = planImport(files, subfolders)
+      if (items.length === 0) throw new Error('请选择图片，或同时选择图片和同名 TXT')
       const errors: string[] = []
-      let completed = 0
-      for (const image of images) {
+      // Reuse folders by name, create the missing ones once before any upload.
+      const folderIds = new Map(existingFolders.map(folder => [folder.name, folder.id]))
+      const failedFolders = new Set<string>()
+      for (const name of new Set(items.flatMap(item => item.folder ? [item.folder] : []))) {
+        if (folderIds.has(name)) continue
         try {
-          const stem = image.name.replace(/\.[^.]+$/, '')
-          const form = new FormData()
-          form.set('file', image)
-          form.set('caption', await captionSidecar(txt.get(stem)))
-          form.set('origin', origin)
-          await request(`/datasets/${id}/samples`, 'POST', form)
-          completed++
-          used.add(stem)
+          folderIds.set(name, (await request<Folder>(`/datasets/${id}/folders`, 'POST', { name })).id)
         } catch (err) {
-          errors.push(`${image.name} · ${(err as Error).message}`)
+          failedFolders.add(name)
+          errors.push(`文件夹「${name}」· ${(err as Error).message}`)
         }
       }
-      const unmatched = [...txt.keys()].filter(name => !used.has(name)).map(name => `${name}.txt`)
+      let completed = 0
+      let duplicates = 0
+      for (const { image, caption, folder } of items) {
+        if (folder && failedFolders.has(folder)) {
+          errors.push(`${image.name} · 文件夹「${folder}」创建失败，已跳过`)
+          continue
+        }
+        try {
+          const form = new FormData()
+          form.set('file', image)
+          form.set('caption', await captionSidecar(caption))
+          form.set('origin', origin)
+          if (folder) form.set('folder_id', folderIds.get(folder)!)
+          await request(`/datasets/${id}/samples`, 'POST', form)
+          completed++
+        } catch (err) {
+          if (errorDetail(err).duplicate_of) duplicates++
+          else errors.push(`${image.name} · ${(err as Error).message}`)
+        }
+      }
       return [
         `已添加 ${completed} 张图片`,
+        ...(duplicates ? [`跳过 ${duplicates} 张重复`] : []),
         ...(unmatched.length ? [`未配对 TXT · ${unmatched.join('、')}`] : []),
         ...errors,
       ].join('\n')
@@ -129,38 +150,7 @@ export default function DatasetTab({ active, datasetId, setDatasetId, picked, se
     onSuccess: () => refreshDataset(datasetId),
   })
 
-  const captionBatch = useMutation({
-    mutationFn: async ({ id, ids }: { id: string; ids: string[] }) => {
-      const failed: string[] = []
-      let done = 0
-      let skipped = 0
-      for (const sample of ids) {
-        try {
-          const response = await request<{ state: 'saved' | 'skipped' }>(
-            `/datasets/${id}/samples/${sample}/caption`, 'POST',
-            { instruction: captionPrompt, overwrite: replaceCaptions },
-          )
-          if (response.state === 'saved') done++
-          else skipped++
-        } catch {
-          failed.push(sample)
-        }
-        setStatus(`已标注 ${done} · 跳过 ${skipped} · 失败 ${failed.length} / ${ids.length} 张`)
-      }
-      return failed
-    },
-    onSuccess: setCaptionFailures,
-    onSettled: async (_result, _error, variables) => refreshDataset(variables.id),
-  })
-
-  async function requestCaptions(ids: string[]) {
-    if (replaceCaptions && !await confirmDialog({
-      message: `重新生成所选 ${ids.length} 张素材的描述？`, confirmText: '覆盖描述',
-    })) return
-    captionBatch.mutate({ id: datasetId, ids })
-  }
-
-  useReportError(onError, datasets.error || dataset.error || makeDataset.error || upload.error || saveCaption.error || folderOp.error)
+  useReportError(onError, datasets.error || dataset.error || makeDataset.error || upload.error || saveCaption.error || folderOp.error || batchError)
 
   const samples = useMemo(() => dataset.data?.samples ?? [], [dataset.data])
   const folders = dataset.data?.folders ?? []
@@ -174,24 +164,26 @@ export default function DatasetTab({ active, datasetId, setDatasetId, picked, se
     return true
   }), [samples, sortMode, effectiveFolder, search, captionFilter])
   const visibleIds = visibleSamples.map(sample => sample.id)
-  const existing = new Set(samples.map(sample => sample.id))
-  const pickedCount = picked.filter(id => existing.has(id)).length
+  const displayIds = useMemo(() => sortSamples(samples, sortMode).map(sample => sample.id), [samples, sortMode])
+  const targetIds = orderPickedForLaunch(displayIds, picked)
+  const pickedCount = targetIds.length
+  const pickedSet = useMemo(() => new Set(picked), [picked])
+  const byId = new Map(samples.map(sample => [sample.id, sample]))
+  const batchContext: BatchContext = {
+    datasetId, samples, folders, active, displayIds, setPicked, setStatus, setSortMode,
+    targets: targetIds.flatMap(id => byId.get(id) ?? []),
+    refresh: () => refreshDataset(datasetId), onFail: setBatchError,
+  }
   const focused = samples.find(item => item.id === sampleId)
 
   function toggleSample(id: string) {
     setPicked(current => current.includes(id) ? current.filter(item => item !== id) : [...current, id])
   }
 
-  // Replace the picked state of the visible samples; picked ids outside the view stay as they are.
-  function replaceVisible(next: string[]) {
-    const keep = new Set(next)
-    const shown = new Set(visibleIds)
-    setPicked(current => [...current.filter(id => !shown.has(id)), ...visibleIds.filter(id => keep.has(id))])
-  }
+  const replaceVisible = (next: string[]) => setPicked(current => replaceVisiblePicked(current, visibleIds, next))
 
   function trainPicked() {
-    const keep = new Set(picked)
-    setPicked(sortSamples(samples, sortMode).map(sample => sample.id).filter(id => keep.has(id)))
+    setPicked(targetIds)
     setTab('发起训练')
   }
 
@@ -199,14 +191,14 @@ export default function DatasetTab({ active, datasetId, setDatasetId, picked, se
     <>
       <div className="training-toolbar">
         <label>数据集
-          <select value={datasetId} disabled={captionBatch.isPending} onChange={e => changeDataset(e.target.value)}>
+          <select value={datasetId} disabled={captionBusy} onChange={e => changeDataset(e.target.value)}>
             <option value="">选择数据集</option>
             {datasets.data?.map(item => <option key={item.id} value={item.id}>{item.name} · {item.count} 张</option>)}
           </select>
         </label>
         <form onSubmit={e => { e.preventDefault(); makeDataset.mutate() }}>
           <label>新建数据集<input value={datasetName} maxLength={120} onChange={e => setDatasetName(e.target.value)} /></label>
-          <button disabled={!datasetName.trim() || makeDataset.isPending || captionBatch.isPending}>创建</button>
+          <button disabled={!datasetName.trim() || makeDataset.isPending || captionBusy}>创建</button>
         </form>
       </div>
       {datasetId && (
@@ -216,30 +208,29 @@ export default function DatasetTab({ active, datasetId, setDatasetId, picked, se
               <input type="file" accept=".jpg,.jpeg,.png,.webp,.txt" multiple disabled={upload.isPending}
                 onChange={e => {
                   const files = [...(e.target.files ?? [])]
-                  if (files.length) upload.mutate({ id: datasetId, files, origin: 'upload' })
+                  if (files.length) upload.mutate({ id: datasetId, files, origin: 'upload', subfolders: false, folders })
                   e.target.value = ''
                 }} />
             </label>
+            <label>导入文件夹
+              <input type="file" multiple disabled={upload.isPending} {...{ webkitdirectory: '' }}
+                onChange={e => {
+                  const files = [...(e.target.files ?? [])].filter(file => /\.(jpe?g|png|webp|txt)$/i.test(file.name))
+                  if (files.length) upload.mutate({ id: datasetId, files, origin: 'upload', subfolders: folderImport, folders })
+                  e.target.value = ''
+                }} />
+            </label>
+            <label className="training-check"><input type="checkbox" checked={folderImport}
+              onChange={e => setFolderImport(e.target.checked)} />把一级子目录作为文件夹</label>
             <button disabled={upload.isPending} onClick={() => setPicker(true)}>从图库添加</button>
+            {samples.length > 0
+              ? <a className="training-button" href={`${ROOT}/datasets/${datasetId}/export`} download>导出数据集</a>
+              : <button disabled>导出数据集</button>}
             <button className="training-primary" disabled={!pickedCount} onClick={trainPicked}>
               训练所选素材 →
             </button>
           </div>
-          {captionModel.data?.model && (
-            <details className="training-panel">
-              <summary>AI 批量标注 · {captionModel.data.model}</summary>
-              <label>描述指令<textarea value={captionPrompt} maxLength={1200} disabled={captionBatch.isPending}
-                onChange={e => setCaptionPrompt(e.target.value)} /></label>
-              <label className="training-check"><input type="checkbox" checked={replaceCaptions} disabled={captionBatch.isPending}
-                onChange={e => setReplaceCaptions(e.target.checked)} />覆盖已有描述</label>
-              <div className="training-toolbar">
-                <button disabled={!picked.length || !captionPrompt.trim() || captionBatch.isPending}
-                  onClick={() => void requestCaptions(picked)}>标注所选素材</button>
-                {captionFailures.length > 0 && <button disabled={captionBatch.isPending || !captionPrompt.trim()}
-                  onClick={() => void requestCaptions(captionFailures)}>重试失败的 {captionFailures.length} 张</button>}
-              </div>
-            </details>
-          )}
+          <BatchPanel ctx={batchContext} captionModel={captionModel.data?.model ?? null} onCaptionBusy={setCaptionBusy} />
           {upload.isPending && <p role="status">正在导入素材…</p>}
           <div className="training-dataset">
             <aside className="training-sidebar">
@@ -269,7 +260,7 @@ export default function DatasetTab({ active, datasetId, setDatasetId, picked, se
               <SelectionBar visibleIds={visibleIds} picked={picked} pickedCount={pickedCount}
                 onReplaceVisible={replaceVisible} onClear={() => setPicked([])} />
               <div className="training-split">
-                {active && <SampleList datasetId={datasetId} samples={visibleSamples} view={view} picked={picked}
+                {active && <SampleList datasetId={datasetId} samples={visibleSamples} view={view} picked={pickedSet}
                   focusedId={sampleId} onToggle={toggleSample}
                   onFocus={sample => { setSampleId(sample.id); setCaption(sample.caption) }} />}
                 {focused && (
@@ -290,7 +281,10 @@ export default function DatasetTab({ active, datasetId, setDatasetId, picked, se
         <GalleryImagePicker destination={dataset.data?.name ?? '训练数据集'} onClose={() => setPicker(false)}
           onSelect={blob => {
             setPicker(false)
-            upload.mutate({ id: datasetId, files: [new File([blob], 'gallery-image', { type: blob.type })], origin: 'gallery' })
+            upload.mutate({
+              id: datasetId, files: [new File([blob], 'gallery-image', { type: blob.type })], origin: 'gallery',
+              subfolders: false, folders,
+            })
           }} />
       )}
     </>

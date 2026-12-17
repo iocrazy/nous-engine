@@ -5,7 +5,7 @@ type Props = {
   datasetId: string
   samples: Sample[]
   view: ViewMode
-  picked: string[]
+  picked: ReadonlySet<string>
   focusedId: string
   onFocus: (sample: Sample) => void
   onToggle: (id: string) => void
@@ -21,7 +21,7 @@ export default function SampleList({ datasetId, samples, view, picked, focusedId
             <button type="button" onClick={() => onFocus(sample)}>
               <img loading="lazy" src={url(sample)} alt={sample.name} />
             </button>
-            <label><input type="checkbox" checked={picked.includes(sample.id)} onChange={() => onToggle(sample.id)} />
+            <label><input type="checkbox" checked={picked.has(sample.id)} onChange={() => onToggle(sample.id)} />
               {sample.name}</label>
             <small title={sample.caption_error ?? undefined}>{captionState(sample)}</small>
           </article>
@@ -37,7 +37,7 @@ export default function SampleList({ datasetId, samples, view, picked, focusedId
       <tbody>
         {samples.map(sample => (
           <tr key={sample.id} data-focused={sample.id === focusedId || undefined}>
-            <td><input type="checkbox" aria-label={`选择 ${sample.name}`} checked={picked.includes(sample.id)}
+            <td><input type="checkbox" aria-label={`选择 ${sample.name}`} checked={picked.has(sample.id)}
               onChange={() => onToggle(sample.id)} /></td>
             <td><button type="button" onClick={() => onFocus(sample)}>
               <img loading="lazy" src={url(sample)} alt={sample.name} /></button></td>

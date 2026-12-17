@@ -20,7 +20,7 @@ export default function SelectionBar({ visibleIds, picked, pickedCount, onReplac
     <div className="training-toolbar training-selection" role="group" aria-label="选择工具">
       <button disabled={!visibleIds.length} onClick={() => onReplaceVisible(visibleIds)}>全选</button>
       <button disabled={!visibleIds.length} onClick={() => onReplaceVisible(invertSelection(visibleIds, picked))}>反选</button>
-      <button disabled={!pickedCount} onClick={onClear}>清空</button>
+      <button disabled={!picked.length} onClick={onClear}>清空</button>
       <label>起始<input type="number" min={1} value={start} onChange={e => setStart(Number(e.target.value))} /></label>
       <label>间隔<input type="number" min={1} value={step} onChange={e => setStep(Number(e.target.value))} /></label>
       <button disabled={!visibleIds.length} onClick={() => onReplaceVisible(selectInterval(visibleIds, start, step))}>按间隔选择</button>

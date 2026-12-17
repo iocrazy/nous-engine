@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import type { Sample } from '../api'
-import { invertSelection, naturalCompare, selectInterval, sortSamples } from './selection'
+import {
+  invertSelection, naturalCompare, orderPickedForLaunch, replaceVisiblePicked, selectInterval, sortSamples,
+} from './selection'
 
 const sample = (id: string, name: string, position: number): Sample => ({
   id, name, caption: '', width: 1, height: 1, folder_id: null, position, size: null, caption_error: null,
@@ -33,5 +35,20 @@ describe('selection', () => {
     expect(sortSamples(list, 'manual').map(s => s.id)).toEqual(['1', '3', '2'])
     expect(sortSamples(list, 'imported').map(s => s.id)).toEqual(['1', '3', '2'])
     expect(list.map(s => s.id)).toEqual(['1', '2', '3'])
+  })
+
+  it('replaces picked among visible ids and leaves non-visible picked ids untouched', () => {
+    // x, y are picked but not visible; a stays visible+picked, b is dropped, c is added.
+    expect(replaceVisiblePicked(['x', 'a', 'b', 'y'], ['a', 'b', 'c'], ['a', 'c'])).toEqual(['x', 'y', 'a', 'c'])
+    expect(replaceVisiblePicked(['x', 'a'], ['a', 'b'], [])).toEqual(['x'])
+  })
+
+  it('replaces visible picks in display order, not in the order they were passed', () => {
+    expect(replaceVisiblePicked([], ['a', 'b', 'c'], ['c', 'a'])).toEqual(['a', 'c'])
+  })
+
+  it('orders the picked ids for launch by display order and drops ids that no longer exist', () => {
+    expect(orderPickedForLaunch(['a', 'b', 'c', 'd'], ['d', 'gone', 'a'])).toEqual(['a', 'd'])
+    expect(orderPickedForLaunch(['a', 'b'], [])).toEqual([])
   })
 })

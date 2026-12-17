@@ -23,7 +23,7 @@
 .training-facts { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: .35rem .75rem; }
 .training-facts dd { overflow-wrap: anywhere; }
 .training-message { white-space: pre-wrap; }
-.training-error { color: var(--err, #ef6464); }
+.training-error { color: var(--error); }
 .training-panel pre { white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto; max-height: 20rem; font-size: .8rem; }
 .training-panel a { color: var(--accent); }
 .training-panel progress { width: 100%; }
@@ -56,3 +56,10 @@
 @media (max-width: 680px) {
   .training-dataset { grid-template-columns: minmax(0, 1fr); }
 }
+.training-button { display: inline-block; border: 1px solid var(--border); border-radius: 6px; padding: .45rem .7rem; text-decoration: none; color: inherit; }
+.training-batch-body { display: grid; gap: .65rem; margin-top: .65rem; }
+.training-panel [hidden] { display: none; }
+.training-dupes { display: flex; gap: .5rem; overflow-x: auto; padding: .5rem; border: 1px solid var(--border); border-radius: 6px; }
+.training-dupe { flex: 0 0 9rem; min-width: 0; overflow-wrap: anywhere; }
+.training-dupe img { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 4px; }
+.training-dupe span { display: flex; align-items: center; gap: .35rem; }
