@@ -41,6 +41,7 @@ const MODALITY_LABEL: Record<string, string> = {
   llm: '对话 (chat)',
   embedding: '向量 (embedding)',
   rerank: '重排 (rerank)',
+  shot_boundary: '镜头边界 (shot boundary)',
   image: '图像 (image)',
   tts: '语音合成 (tts)',
   asr: '语音转写 (asr)',
@@ -957,6 +958,17 @@ function buildSnippets(
     "model": "${model}",
     "input": ["第一段文本", "second text"]
   }'`,
+    }
+  }
+  if (category === 'shot_boundary') {
+    // 体是 48×27 RGB24 原始帧首尾相接(每帧 3888 字节);ffmpeg 一条命令就能出。
+    return {
+      shot_boundaries: `ffmpeg -v error -i video.mp4 -vf scale=48:27 -pix_fmt rgb24 -f rawvideo frames.rgb
+# frames = 文件字节数 / 3888
+curl "${baseUrl}/v1/shot-boundaries?model=${model}&frames=$(( $(stat -c %s frames.rgb) / 3888 ))" \\
+  -H "Content-Type: application/octet-stream" \\
+  -H "Authorization: Bearer ${apiKey}" \\
+  --data-binary @frames.rgb`,
     }
   }
   if (category === 'rerank') {
