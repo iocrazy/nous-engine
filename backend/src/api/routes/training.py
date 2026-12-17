@@ -154,7 +154,9 @@ async def _enqueue(session: AsyncSession, dataset_id: str, name: str, spec: dict
 @router.post("/runs", status_code=202)
 async def create_run(body: RunInput, session: AsyncSession = Depends(get_async_session)):
     data = await _dataset(session, body.dataset_id)
-    by_id = {row.id: row for row in await ds.load_samples(session, data.id)}
+    # 行锁持到下面插入 run 的事务提交:并发的批量删除要么等我们(随后看到引用、保留文件),
+    # 要么先删完(我们随后找不到 id,返回 422)。
+    by_id = {row.id: row for row in await ds.load_samples(session, data.id, lock=True)}
     if len(set(body.sample_ids)) != len(body.sample_ids) or any(item not in by_id for item in body.sample_ids):
         raise HTTPException(422, "素材选择有重复或不属于当前数据集")
     samples = [ds.sample_view(by_id[item]) for item in body.sample_ids]

@@ -506,3 +506,13 @@ async def test_batch_rejects_foreign_sample_id(db_client, tmp_path, monkeypatch)
     assert len(await current(db_client, dataset_id)) == 1
     assert len(await current(db_client, other)) == 1
     assert (await batch(db_client, "0" * 32, action="delete", sample_ids=ids)).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_run_with_deleted_sample_is_rejected(db_client, tmp_path, monkeypatch):
+    dataset_id, ids = await seed(db_client, tmp_path, monkeypatch, count=2)
+    assert (await batch(db_client, dataset_id, action="delete", sample_ids=ids[:1])).status_code == 200
+    response = await db_client.post("/api/v1/training/runs", json={
+        "name": "训练", "dataset_id": dataset_id, "sample_ids": ids})
+    assert response.status_code == 422
+
