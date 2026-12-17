@@ -310,6 +310,21 @@ The UI route `/api-keys` is the React Router path users see; the backend endpoin
 - 2B 与 8B 分数尺度不同(8B 整体偏低),调用方别拿一个阈值套两档。
 - 改这两份 yaml 或升 vLLM 后跑 `uv run python tests/manual/verify_rerank.py`(真模型,非 CI)。
 
+## 镜头边界 (shot boundary)
+
+- `POST /v1/shot-boundaries?model=&frames=`,请求体是 48×27 RGB24 原始帧,返回每帧切点概率;
+  接入说明 `docs/shot-boundary.md`。模型 yaml `type: shot_boundary` → 服务 category 同名;
+  路由只接这一类(否则 400 `not_a_shot_boundary_model`)。调用方是 nous-app 的切镜。
+- **不是 vLLM 模型**:`ShotBoundaryAdapter` 起本仓库自己的子进程
+  (`python -m src.services.shot_boundary.server`,backend 的 venv,要 inference extra 里的 torch)。
+  `params.gpu_uuid` / `params.sha256` 必填、适配器不给缺省值 —— 漏写在构造时就报错。
+  `gpu` 索引与 `gpu_uuid` 必须是同一张卡(`tests/test_shot_boundary_model_config.py` 拿 MOSS 的 yaml 对)。
+- `src/services/shot_boundary/` 里只有 `transnetv2.py` 与 `server.main()` 碰 torch;`windows.py` 和
+  `build_app` 必须保持不 import torch(CI 不装 inference extra)。conftest 的 Popen 护栏已认
+  `shot_boundary.server`,适配器测试一律 mock `subprocess.Popen`。
+- 网络定义是上游原文(MIT,只删不改)。动它之后跑 `tests/manual/verify_shot_boundary_vendor.py`
+  与上游包逐帧比对;改 yaml 或换卡后跑 `tests/manual/verify_shot_boundary.py`(真模型,非 CI)。
+
 ## 图像引擎 —— 已删除(2026-09-27)
 
 自建原生图像引擎(Modular Diffusers / SeedVR2 超分 / Anima DiT / LCS 锐化)及其组件库、LoRA 库、

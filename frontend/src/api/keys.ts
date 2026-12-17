@@ -204,7 +204,7 @@ export interface EndpointInfo {
 
 /** 给某个 key + service 组合渲染调用 endpoint URL —— **按服务 category 给对端点**:
  *  llm→chat/completions(+ollama/anthropic) / embedding→embeddings / image→images
- *  generations / tts→audio/speech / rerank→rerank。null/未知 → 退回 chat(向后兼容)。 */
+ *  generations / tts→audio/speech / rerank→rerank / shot_boundary→shot-boundaries。null/未知 → 退回 chat(向后兼容)。 */
 export function endpointsFor(
   serviceName: string,
   baseUrl: string,
@@ -216,6 +216,16 @@ export function endpointsFor(
   }
   if (category === 'rerank') {
     return { rerank: { label: 'Rerank (Cohere/Jina 兼容)', url: `${baseUrl}/v1/rerank`, hint } }
+  }
+  if (category === 'shot_boundary') {
+    // 原始帧二进制体,模型名走查询参数(不是 JSON body 里的 model 字段)。
+    return {
+      shot_boundaries: {
+        label: '镜头边界 (原始帧)',
+        url: `${baseUrl}/v1/shot-boundaries`,
+        hint: `?model=${serviceName}&frames=<n>`,
+      },
+    }
   }
   if (category === 'image') {
     return { images: { label: 'OpenAI 兼容 · Images', url: `${baseUrl}/v1/images/generations`, hint } }

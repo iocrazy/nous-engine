@@ -9,6 +9,7 @@ describe('endpointFor — 服务卡端点提示按 category', () => {
     expect(ep('llm')).toContain('/v1/chat/completions')
     expect(ep('embedding')).toContain('/v1/embeddings')
     expect(ep('rerank')).toContain('/v1/rerank')
+    expect(ep('shot_boundary')).toContain('/v1/shot-boundaries')
     expect(ep('tts')).toContain('/v1/audio/speech')
     expect(ep('asr')).toContain('/v1/audio/transcriptions')
     expect(ep('image')).toContain('/v1/images/generations')

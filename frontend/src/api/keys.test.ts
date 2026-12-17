@@ -21,6 +21,12 @@ describe('endpointsFor — 按服务 category 给对端点', () => {
     expect(endpointsFor('rr', base, 'rerank').rerank.url).toBe(`${base}/v1/rerank`)
   })
 
+  it('shot_boundary → /v1/shot-boundaries(别退回 chat)', () => {
+    const eps = endpointsFor('nous-transnetv2', base, 'shot_boundary')
+    expect(Object.keys(eps)).toEqual(['shot_boundaries'])
+    expect(eps.shot_boundaries.url).toBe(`${base}/v1/shot-boundaries`)
+  })
+
   it('tts → /v1/audio/speech(与 asr 区分,别串)', () => {
     expect(endpointsFor('tts', base, 'tts').audio.url).toBe(`${base}/v1/audio/speech`)
   })

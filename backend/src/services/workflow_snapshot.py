@@ -24,6 +24,7 @@ NAME_RULE_MSG = "服务名必须以 nous- 开头,只允许小写字母、数字�
 # category → 计量维度。发布/快速置备/类别回填共用的纯数据映射。
 _METER_DIM_BY_CATEGORY = {
     "llm": "tokens", "tts": "chars", "vl": "calls", "image": "images", "rerank": "tokens",
+    "shot_boundary": "calls",
 }
 
 # 暴露输出字段白名单:`_IMAGE_NODE_TYPES` 里的产出节点只能引用这些字段。

@@ -1,0 +1,26 @@
+# transnetv2 — 镜头边界检测(每帧一个「这里是切点」的概率)
+# 一模型一文件(configs/models.d/);改此模型只动本文件。
+#
+# TransNetV2(Souček & Lokoč,MIT)的 PyTorch 权重,取自 transnetv2-pytorch 1.0.5。
+# 不是 vLLM 模型:适配器起本仓库自己的子进程(src/services/shot_boundary/server.py),
+# 对外入口 POST /v1/shot-boundaries。调用方是 nous-app 的切镜(镜头索引)。见 docs/shot-boundary.md。
+adapter: src.services.inference.shot_boundary.ShotBoundaryAdapter
+id: transnetv2
+source: allenday/transnetv2_pytorch
+paths:
+  main: vision/TransNetV2
+type: shot_boundary
+# 2026-12-17 Pro 5000 实测:进程占用 674 MiB(torch reserved 248 MiB + CUDA 上下文),
+# 一次一个 100 帧窗口、fp32。服务端串行推理,占用不随请求数增长。留余量报 800。
+vram_mb: 800
+# 常驻在 GPU 0(Pro 5000,推理卡;Pro 6000 是 ComfyUI 独占)。数据面不懒加载,不常驻就会
+# 503 model_not_ready,nous-app 的切镜会整轮失败。
+# GPU 0 常驻:MOSS 9000 + qwen3.8 25500 + WeMM-4B 24800 + reranker-2B 8060 + 本模型 800
+# = 68160 MiB(tests/test_resident_capacity.py 兜)。
+gpu: 0
+resident: true
+params:
+  # 与 `gpu: 0` 必须是同一张卡(tests/test_shot_boundary_model_config.py 盯着)。
+  gpu_uuid: GPU-f4334111-b8d2-4df3-ea0f-6177698f8ce9
+  # transnetv2-pytorch-weights.pth 的 sha256;子进程启动时校验,不符即退出(exit 2)。
+  sha256: a313d0b3bebfa9a71914b375bfdf918a30b5c3b1e6be51972d35dd8078b442de
