@@ -37,3 +37,22 @@
 .training-loss { min-width: 0; }
 .training-selected { display: flex; gap: .5rem; overflow-x: auto; padding-bottom: .35rem; }
 .training-selected img { width: 56px; height: 56px; object-fit: cover; border-radius: 4px; }
+.training-dataset { display: grid; grid-template-columns: minmax(12rem, 22%) minmax(0, 1fr); gap: .8rem; margin-top: .75rem; }
+.training-sidebar, .training-main { display: grid; gap: .65rem; align-content: start; min-width: 0; }
+.training-folders { display: grid; gap: .5rem; }
+.training-folders h2 { font-weight: 600; }
+.training-folders ul { display: grid; gap: .25rem; list-style: none; padding: 0; margin: 0; }
+.training-folders li { display: flex; gap: .25rem; align-items: center; flex-wrap: wrap; }
+.training-folders li > button:first-child { flex: 1; display: flex; justify-content: space-between; gap: .5rem; min-width: 0; text-align: left; }
+.training-folders li form { display: flex; gap: .25rem; width: 100%; }
+.training-folders small { color: var(--muted); }
+.training-segment { display: flex; flex-wrap: wrap; gap: .25rem; }
+.training-selection input[type="number"] { width: 5rem; }
+.training-card[data-focused], .training-table tr[data-focused] { outline: 1px solid var(--accent); }
+.training-table { width: 100%; border-collapse: collapse; margin-top: .75rem; font-size: .85rem; }
+.training-table :is(th, td) { padding: .35rem .5rem; text-align: left; border-bottom: 1px solid var(--border); }
+.training-table img { width: 48px; height: 48px; object-fit: cover; border-radius: 4px; display: block; }
+.training-table button { padding: 0; border: 0; }
+@media (max-width: 680px) {
+  .training-dataset { grid-template-columns: minmax(0, 1fr); }
+}

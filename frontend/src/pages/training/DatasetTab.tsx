@@ -1,9 +1,16 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { confirmDialog } from '../../stores/confirm'
 import { apiFetch } from '../../api/client'
 import GalleryImagePicker from '../../components/playground/GalleryImagePicker'
-import { ROOT, request, useDatasetDetail, useReportError, type Dataset, type Tab } from './api'
+import { ROOT, request, useDatasetDetail, useReportError, type Dataset, type Folder, type Tab } from './api'
+import FolderList from './dataset/FolderList'
+import type { ViewMode } from './dataset/format'
+import SampleList from './dataset/SampleList'
+import SelectionBar from './dataset/SelectionBar'
+import { sortSamples, type SortMode } from './dataset/selection'
+
+type CaptionFilter = 'all' | 'labeled' | 'empty' | 'failed'
 
 async function captionSidecar(file: File | undefined) {
   if (!file) return ''
@@ -25,7 +32,10 @@ type Props = {
 export default function DatasetTab({ active, datasetId, setDatasetId, picked, setPicked, setTab, setStatus, onError }: Props) {
   const client = useQueryClient()
   const [search, setSearch] = useState('')
-  const [captionFilter, setCaptionFilter] = useState('all')
+  const [captionFilter, setCaptionFilter] = useState<CaptionFilter>('all')
+  const [sortMode, setSortMode] = useState<SortMode>('manual')
+  const [view, setView] = useState<ViewMode>('grid')
+  const [folderId, setFolderId] = useState('')
   const [sampleId, setSampleId] = useState('')
   const [caption, setCaption] = useState('')
   const [captionPrompt, setCaptionPrompt] = useState('描述画面主体、环境、构图和光线，输出适用于图片训练的简洁描述。')
@@ -54,6 +64,7 @@ export default function DatasetTab({ active, datasetId, setDatasetId, picked, se
     setCaptionFailures([])
     setSampleId('')
     setCaption('')
+    setFolderId('')
   }
 
   const makeDataset = useMutation({
@@ -98,6 +109,21 @@ export default function DatasetTab({ active, datasetId, setDatasetId, picked, se
     onSettled: async (_result, _error, variable) => refreshDataset(variable.id),
   })
 
+  const folderOp = useMutation({
+    mutationFn: ({ method, id, name }: { method: 'POST' | 'PATCH' | 'DELETE'; id?: string; name?: string }) =>
+      request(`/datasets/${datasetId}/folders${id ? '/' + id : ''}`, method, name === undefined ? undefined : { name }),
+    onSettled: () => refreshDataset(datasetId),
+  })
+
+  async function removeFolder(folder: Folder) {
+    if (!await confirmDialog({
+      title: '删除文件夹', message: `删除文件夹「${folder.name}」？其中 ${folder.count} 张素材会保留，只是不再属于任何文件夹。`,
+      confirmText: '删除文件夹', danger: true,
+    })) return
+    if (folderId === folder.id) setFolderId('')
+    folderOp.mutate({ method: 'DELETE', id: folder.id })
+  }
+
   const saveCaption = useMutation({
     mutationFn: () => request(`/datasets/${datasetId}/samples/${sampleId}`, 'PATCH', { caption }),
     onSuccess: () => refreshDataset(datasetId),
@@ -134,17 +160,39 @@ export default function DatasetTab({ active, datasetId, setDatasetId, picked, se
     captionBatch.mutate({ id: datasetId, ids })
   }
 
-  useReportError(onError, datasets.error || dataset.error || makeDataset.error || upload.error || saveCaption.error)
+  useReportError(onError, datasets.error || dataset.error || makeDataset.error || upload.error || saveCaption.error || folderOp.error)
 
-  const samples = dataset.data?.samples ?? []
-  const visibleSamples = samples.filter(sample => {
-    const matches = sample.name.toLowerCase().includes(search.trim().toLowerCase())
-    return matches && (captionFilter === 'all' || Boolean(sample.caption) === (captionFilter === 'labeled'))
-  })
+  const samples = useMemo(() => dataset.data?.samples ?? [], [dataset.data])
+  const folders = dataset.data?.folders ?? []
+  const effectiveFolder = folders.some(folder => folder.id === folderId) ? folderId : ''
+  const visibleSamples = useMemo(() => sortSamples(samples, sortMode).filter(sample => {
+    if (effectiveFolder && sample.folder_id !== effectiveFolder) return false
+    if (!sample.name.toLowerCase().includes(search.trim().toLowerCase())) return false
+    if (captionFilter === 'labeled') return Boolean(sample.caption)
+    if (captionFilter === 'empty') return !sample.caption
+    if (captionFilter === 'failed') return Boolean(sample.caption_error)
+    return true
+  }), [samples, sortMode, effectiveFolder, search, captionFilter])
+  const visibleIds = visibleSamples.map(sample => sample.id)
+  const existing = new Set(samples.map(sample => sample.id))
+  const pickedCount = picked.filter(id => existing.has(id)).length
   const focused = samples.find(item => item.id === sampleId)
 
   function toggleSample(id: string) {
     setPicked(current => current.includes(id) ? current.filter(item => item !== id) : [...current, id])
+  }
+
+  // Replace the picked state of the visible samples; picked ids outside the view stay as they are.
+  function replaceVisible(next: string[]) {
+    const keep = new Set(next)
+    const shown = new Set(visibleIds)
+    setPicked(current => [...current.filter(id => !shown.has(id)), ...visibleIds.filter(id => keep.has(id))])
+  }
+
+  function trainPicked() {
+    const keep = new Set(picked)
+    setPicked(sortSamples(samples, sortMode).map(sample => sample.id).filter(id => keep.has(id)))
+    setTab('发起训练')
   }
 
   return (
@@ -173,18 +221,8 @@ export default function DatasetTab({ active, datasetId, setDatasetId, picked, se
                 }} />
             </label>
             <button disabled={upload.isPending} onClick={() => setPicker(true)}>从图库添加</button>
-            <label>搜索素材<input type="search" value={search} onChange={e => setSearch(e.target.value)} /></label>
-            <label>标注状态<select value={captionFilter} onChange={e => setCaptionFilter(e.target.value)}>
-              <option value="all">全部</option>
-              <option value="labeled">已标注</option>
-              <option value="empty">待标注</option>
-            </select></label>
-            <button disabled={!visibleSamples.length} onClick={() =>
-              setPicked(current => [...new Set([...current, ...visibleSamples.map(sample => sample.id)])])
-            }>全选当前结果</button>
-            <button disabled={!picked.length} onClick={() => setPicked([])}>清空选择</button>
-            <button className="training-primary" disabled={!picked.length} onClick={() => setTab('发起训练')}>
-              训练所选素材 · {picked.length} 张
+            <button className="training-primary" disabled={!pickedCount} onClick={trainPicked}>
+              训练所选素材 →
             </button>
           </div>
           {captionModel.data?.model && (
@@ -203,28 +241,48 @@ export default function DatasetTab({ active, datasetId, setDatasetId, picked, se
             </details>
           )}
           {upload.isPending && <p role="status">正在导入素材…</p>}
-          <div className="training-split">
-            <div className="training-grid">
-              {active && visibleSamples.map(sample => (
-                <article key={sample.id} className="training-card">
-                  <button type="button" onClick={() => { setSampleId(sample.id); setCaption(sample.caption) }}>
-                    <img loading="lazy" src={`${ROOT}/datasets/${datasetId}/samples/${sample.id}`} alt={sample.name} />
-                  </button>
-                  <label><input type="checkbox" checked={picked.includes(sample.id)} onChange={() => toggleSample(sample.id)} />
-                    {sample.name}</label>
-                  <small>{sample.caption ? '已标注' : '待标注'}</small>
-                </article>
-              ))}
+          <div className="training-dataset">
+            <aside className="training-sidebar">
+              <FolderList folders={folders} total={samples.length} selected={effectiveFolder}
+                busy={folderOp.isPending} onSelect={setFolderId}
+                onCreate={name => folderOp.mutate({ method: 'POST', name })}
+                onRename={(id, name) => folderOp.mutate({ method: 'PATCH', id, name })}
+                onDelete={folder => void removeFolder(folder)} />
+              <label>搜索素材<input type="search" value={search} onChange={e => setSearch(e.target.value)} /></label>
+              <div className="training-segment" role="group" aria-label="描述筛选">
+                {([['all', '全部'], ['labeled', '有描述'], ['empty', '无描述'], ['failed', '反推失败']] as const).map(([key, label]) => (
+                  <button type="button" key={key} aria-pressed={captionFilter === key}
+                    onClick={() => setCaptionFilter(key)}>{label}</button>
+                ))}
+              </div>
+              <label>排序<select value={sortMode} onChange={e => setSortMode(e.target.value as SortMode)}>
+                <option value="manual">手动</option>
+                <option value="name">名称</option>
+                <option value="imported">导入时间</option>
+              </select></label>
+              <div className="training-segment" role="group" aria-label="视图">
+                <button type="button" aria-pressed={view === 'grid'} onClick={() => setView('grid')}>网格</button>
+                <button type="button" aria-pressed={view === 'list'} onClick={() => setView('list')}>列表</button>
+              </div>
+            </aside>
+            <div className="training-main">
+              <SelectionBar visibleIds={visibleIds} picked={picked} pickedCount={pickedCount}
+                onReplaceVisible={replaceVisible} onClear={() => setPicked([])} />
+              <div className="training-split">
+                {active && <SampleList datasetId={datasetId} samples={visibleSamples} view={view} picked={picked}
+                  focusedId={sampleId} onToggle={toggleSample}
+                  onFocus={sample => { setSampleId(sample.id); setCaption(sample.caption) }} />}
+                {focused && (
+                  <aside className="training-panel">
+                    <h2>{focused.name}</h2>
+                    <p>{focused.width} × {focused.height}</p>
+                    <label>训练描述<textarea rows={8} value={caption} maxLength={8000}
+                      onChange={e => setCaption(e.target.value)} /></label>
+                    <button disabled={saveCaption.isPending} onClick={() => saveCaption.mutate()}>保存描述</button>
+                  </aside>
+                )}
+              </div>
             </div>
-            {focused && (
-              <aside className="training-panel">
-                <h2>{focused.name}</h2>
-                <p>{focused.width} × {focused.height}</p>
-                <label>训练描述<textarea rows={8} value={caption} maxLength={8000}
-                  onChange={e => setCaption(e.target.value)} /></label>
-                <button disabled={saveCaption.isPending} onClick={() => saveCaption.mutate()}>保存描述</button>
-              </aside>
-            )}
           </div>
         </>
       )}
