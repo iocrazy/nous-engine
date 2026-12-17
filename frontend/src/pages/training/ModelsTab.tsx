@@ -10,10 +10,10 @@ const DOWNLOAD_STATUS: Record<string, string> = {
 }
 const ACTIVE_DOWNLOAD = ['queued', 'downloading', 'verifying', 'cancelling']
 
-export default function ModelsTab({ active, onError }: { active: boolean; onError: (error: Error | null) => void }) {
+export default function ModelsTab({ active, envActive, onError }: { active: boolean; envActive: boolean; onError: (error: Error | null) => void }) {
   const client = useQueryClient()
   const [downloadSource, setDownloadSource] = useState('modelscope')
-  const check = useEnvironment(active)
+  const check = useEnvironment(envActive)
   const download = useQuery({
     queryKey: ['training', 'download'], enabled: active,
     queryFn: ({ signal }) => apiFetch<Download>(ROOT + '/model-download', { signal }),

@@ -7,18 +7,21 @@ import { ROOT, request, type Run } from './api'
 
 type Props = {
   active: boolean
+  viewing: boolean
   jobId: string
   setJobId: (id: string) => void
   setStatus: (status: string) => void
+  divider: number
+  setDivider: (value: number) => void
+  onPick: () => void
   onError: (error: Error | null) => void
 }
 
-export default function PreviewTab({ active, jobId, setJobId, setStatus, onError }: Props) {
+export default function PreviewTab({ active, viewing, jobId, setJobId, setStatus, divider, setDivider, onPick, onError }: Props) {
   const client = useQueryClient()
   const [checkpoint, setCheckpoint] = useState('')
   const [previewPrompt, setPreviewPrompt] = useState('')
   const [seed, setSeed] = useState(42)
-  const [divider, setDivider] = useState(50)
   const [filename, setFilename] = useState('')
 
   const createPreview = useMutation({
@@ -45,8 +48,8 @@ export default function PreviewTab({ active, jobId, setJobId, setStatus, onError
   })
 
   return (
-    <JobShell active={active} jobId={jobId} setJobId={setJobId} setStatus={setStatus} onError={onError}
-      error={createPreview.error || publish.error} onSelect={() => setDivider(50)}>
+    <JobShell active={active} viewing={viewing} jobId={jobId} setJobId={setJobId} setStatus={setStatus} onError={onError}
+      error={createPreview.error || publish.error} onSelect={onPick}>
       {run => {
         const selectedCheckpoint = run.artifacts.includes(checkpoint) ? checkpoint : run.artifacts[0]
         return (

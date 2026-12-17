@@ -15,6 +15,7 @@ const SETTINGS: { key: keyof typeof DEFAULTS; label: string; min: number; max: n
 
 type Props = {
   active: boolean
+  envActive: boolean
   datasetId: string
   picked: string[]
   setTab: (tab: Tab) => void
@@ -22,12 +23,12 @@ type Props = {
   onError: (error: Error | null) => void
 }
 
-export default function LaunchTab({ active, datasetId, picked, setTab, setJobId, onError }: Props) {
+export default function LaunchTab({ active, envActive, datasetId, picked, setTab, setJobId, onError }: Props) {
   const client = useQueryClient()
   const [jobName, setJobName] = useState('')
   const [params, setParams] = useState(DEFAULTS)
   const [allowBlank, setAllowBlank] = useState(false)
-  const check = useEnvironment(active)
+  const check = useEnvironment(envActive)
   const dataset = useDatasetDetail(datasetId)
 
   const submit = useMutation({

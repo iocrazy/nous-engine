@@ -5,6 +5,8 @@ import { ACTIVE, ROOT, RUN_STATUS, useReportError, type Run, type RunDetail } fr
 
 type Props = {
   active: boolean
+  /** Runs or Preview tab is showing: the old page's single `viewingJobs` gate for queries and polling. */
+  viewing: boolean
   jobId: string
   setJobId: (id: string) => void
   setStatus: (status: string) => void
@@ -16,15 +18,15 @@ type Props = {
 }
 
 /** The job list and run header shared by the 训练记录 and 效果预览 tabs. */
-export default function JobShell({ active, jobId, setJobId, setStatus, onError, error, onSelect, children }: Props) {
+export default function JobShell({ active, viewing, jobId, setJobId, setStatus, onError, error, onSelect, children }: Props) {
   const jobs = useQuery({
-    queryKey: ['training', 'runs'], enabled: active,
-    queryFn: ({ signal }) => apiFetch<Run[]>(ROOT + '/runs', { signal }), refetchInterval: active ? 4000 : false,
+    queryKey: ['training', 'runs'], enabled: viewing,
+    queryFn: ({ signal }) => apiFetch<Run[]>(ROOT + '/runs', { signal }), refetchInterval: viewing ? 4000 : false,
   })
   const job = useQuery({
-    queryKey: ['training', 'run', jobId], enabled: active && Boolean(jobId),
+    queryKey: ['training', 'run', jobId], enabled: viewing && Boolean(jobId),
     queryFn: ({ signal }) => apiFetch<RunDetail>(ROOT + '/runs/' + jobId, { signal }),
-    refetchInterval: active ? (query) => ACTIVE.includes(query.state.data?.status ?? 'queued') ? 2000 : false : false,
+    refetchInterval: viewing ? (query) => ACTIVE.includes(query.state.data?.status ?? 'queued') ? 2000 : false : false,
   })
   useReportError(onError, jobs.error || job.error || error)
   const run = job.data
