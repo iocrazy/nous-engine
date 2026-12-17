@@ -10,14 +10,14 @@ const DOWNLOAD_STATUS: Record<string, string> = {
 }
 const ACTIVE_DOWNLOAD = ['queued', 'downloading', 'verifying', 'cancelling']
 
-export default function ModelsTab({ onError }: { onError: (error: Error | null) => void }) {
+export default function ModelsTab({ active, onError }: { active: boolean; onError: (error: Error | null) => void }) {
   const client = useQueryClient()
   const [downloadSource, setDownloadSource] = useState('modelscope')
-  const check = useEnvironment()
+  const check = useEnvironment(active)
   const download = useQuery({
-    queryKey: ['training', 'download'],
+    queryKey: ['training', 'download'], enabled: active,
     queryFn: ({ signal }) => apiFetch<Download>(ROOT + '/model-download', { signal }),
-    refetchInterval: 2500,
+    refetchInterval: active ? 2500 : false,
   })
   const downloadDone = download.data?.state === 'completed'
   useEffect(() => {

@@ -12,6 +12,7 @@ async function captionSidecar(file: File | undefined) {
 }
 
 type Props = {
+  active: boolean
   datasetId: string
   setDatasetId: (id: string) => void
   picked: string[]
@@ -21,7 +22,7 @@ type Props = {
   onError: (error: Error | null) => void
 }
 
-export default function DatasetTab({ datasetId, setDatasetId, picked, setPicked, setTab, setStatus, onError }: Props) {
+export default function DatasetTab({ active, datasetId, setDatasetId, picked, setPicked, setTab, setStatus, onError }: Props) {
   const client = useQueryClient()
   const [search, setSearch] = useState('')
   const [captionFilter, setCaptionFilter] = useState('all')
@@ -38,7 +39,7 @@ export default function DatasetTab({ datasetId, setDatasetId, picked, setPicked,
   })
   const dataset = useDatasetDetail(datasetId)
   const captionModel = useQuery({
-    queryKey: ['training', 'caption-model'],
+    queryKey: ['training', 'caption-model'], enabled: active,
     queryFn: () => apiFetch<{ model: string | null }>(ROOT + '/caption-model'),
   })
 
@@ -204,7 +205,7 @@ export default function DatasetTab({ datasetId, setDatasetId, picked, setPicked,
           {upload.isPending && <p role="status">正在导入素材…</p>}
           <div className="training-split">
             <div className="training-grid">
-              {visibleSamples.map(sample => (
+              {active && visibleSamples.map(sample => (
                 <article key={sample.id} className="training-card">
                   <button type="button" onClick={() => { setSampleId(sample.id); setCaption(sample.caption) }}>
                     <img loading="lazy" src={`${ROOT}/datasets/${datasetId}/samples/${sample.id}`} alt={sample.name} />
@@ -227,7 +228,7 @@ export default function DatasetTab({ datasetId, setDatasetId, picked, setPicked,
           </div>
         </>
       )}
-      {picker && (
+      {active && picker && (
         <GalleryImagePicker destination={dataset.data?.name ?? '训练数据集'} onClose={() => setPicker(false)}
           onSelect={blob => {
             setPicker(false)

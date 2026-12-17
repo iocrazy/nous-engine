@@ -6,13 +6,14 @@ import JobShell from './JobShell'
 import { ROOT, request, type Run } from './api'
 
 type Props = {
+  active: boolean
   jobId: string
   setJobId: (id: string) => void
   setStatus: (status: string) => void
   onError: (error: Error | null) => void
 }
 
-export default function PreviewTab({ jobId, setJobId, setStatus, onError }: Props) {
+export default function PreviewTab({ active, jobId, setJobId, setStatus, onError }: Props) {
   const client = useQueryClient()
   const [checkpoint, setCheckpoint] = useState('')
   const [previewPrompt, setPreviewPrompt] = useState('')
@@ -44,7 +45,7 @@ export default function PreviewTab({ jobId, setJobId, setStatus, onError }: Prop
   })
 
   return (
-    <JobShell jobId={jobId} setJobId={setJobId} setStatus={setStatus} onError={onError}
+    <JobShell active={active} jobId={jobId} setJobId={setJobId} setStatus={setStatus} onError={onError}
       error={createPreview.error || publish.error} onSelect={() => setDivider(50)}>
       {run => {
         const selectedCheckpoint = run.artifacts.includes(checkpoint) ? checkpoint : run.artifacts[0]

@@ -5,6 +5,7 @@ import { ACTIVE, request, type Run, type Tab } from './api'
 const RETRYABLE = ['failed', 'interrupted', 'cancelled']
 
 type Props = {
+  active: boolean
   jobId: string
   setJobId: (id: string) => void
   setTab: (tab: Tab) => void
@@ -12,7 +13,7 @@ type Props = {
   onError: (error: Error | null) => void
 }
 
-export default function RunsTab({ jobId, setJobId, setTab, setStatus, onError }: Props) {
+export default function RunsTab({ active, jobId, setJobId, setTab, setStatus, onError }: Props) {
   const client = useQueryClient()
   const manageRun = useMutation({
     mutationFn: (action: 'cancel' | 'retry') => request<Run>(`/runs/${jobId}/${action}`, 'POST'),
@@ -26,7 +27,7 @@ export default function RunsTab({ jobId, setJobId, setTab, setStatus, onError }:
   })
 
   return (
-    <JobShell jobId={jobId} setJobId={setJobId} setStatus={setStatus} onError={onError} error={manageRun.error}>
+    <JobShell active={active} jobId={jobId} setJobId={setJobId} setStatus={setStatus} onError={onError} error={manageRun.error}>
       {run => (
         <>
           {ACTIVE.includes(run.status) && <button disabled={manageRun.isPending || run.status === 'cancelling'}

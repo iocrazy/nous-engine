@@ -14,6 +14,7 @@ const SETTINGS: { key: keyof typeof DEFAULTS; label: string; min: number; max: n
 ]
 
 type Props = {
+  active: boolean
   datasetId: string
   picked: string[]
   setTab: (tab: Tab) => void
@@ -21,12 +22,12 @@ type Props = {
   onError: (error: Error | null) => void
 }
 
-export default function LaunchTab({ datasetId, picked, setTab, setJobId, onError }: Props) {
+export default function LaunchTab({ active, datasetId, picked, setTab, setJobId, onError }: Props) {
   const client = useQueryClient()
   const [jobName, setJobName] = useState('')
   const [params, setParams] = useState(DEFAULTS)
   const [allowBlank, setAllowBlank] = useState(false)
-  const check = useEnvironment()
+  const check = useEnvironment(active)
   const dataset = useDatasetDetail(datasetId)
 
   const submit = useMutation({
@@ -48,7 +49,7 @@ export default function LaunchTab({ datasetId, picked, setTab, setJobId, onError
       <EnvironmentPanel check={check} />
       <form className="training-panel" onSubmit={e => { e.preventDefault(); submit.mutate() }}>
         <p>{dataset.data?.name ?? '尚未选择数据集'} · {picked.length} 张已选</p>
-        {picked.length > 0 && (
+        {active && picked.length > 0 && (
           <div className="training-selected" aria-label="已选训练素材">
             {picked.map(id => <img key={id} loading="lazy"
               src={`${ROOT}/datasets/${datasetId}/samples/${id}`} alt={samplesById.get(id)?.name ?? '训练素材'} />)}

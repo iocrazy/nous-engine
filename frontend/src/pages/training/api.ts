@@ -56,9 +56,9 @@ export function useDatasetDetail(datasetId: string) {
   })
 }
 
-export function useEnvironment() {
+export function useEnvironment(enabled: boolean) {
   return useQuery({
-    queryKey: ['training', 'preflight'],
+    queryKey: ['training', 'preflight'], enabled,
     queryFn: ({ signal }) => apiFetch<Environment>(ROOT + '/preflight', { signal }),
     staleTime: 30_000, refetchOnWindowFocus: false, retry: false,
   })
