@@ -1,13 +1,17 @@
 import hashlib
 import io
+import zipfile
 from datetime import datetime, timezone
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
+import httpx
 import pytest
 from PIL import Image
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from src.api.routes import training_datasets as routes
 from src.models.training import TrainingDataset, TrainingRun, TrainingSample
 from src.services import training_datasets as ds
 
@@ -543,3 +547,118 @@ async def test_create_run_probes_environment_before_taking_locks(db_client, db_s
     response = await db_client.post("/api/v1/training/runs", json={
         "name": "训练", "dataset_id": dataset_id, "sample_ids": ids})
     assert response.status_code == 202 and seen == [True]
+
+
+def test_similar_groups():
+    assert ds.similar_groups({"a": "0" * 16, "b": "0" * 15 + "3", "c": "f" * 16}) == [["a", "b"]]
+    assert ds.similar_groups({"a": "0" * 16, "c": "f" * 16}) == []
+
+
+def test_similar_groups_connects_chains_in_input_order():
+    # a-b、b-c 各 4 位,a-c 8 位(超阈值):靠 b 连成一组;组按首个成员的输入顺序
+    hashes = {"d": "f" * 16, "a": "0" * 16, "b": "0" * 15 + "f", "c": "0" * 14 + "ff", "e": "f" * 15 + "e"}
+    assert ds.similar_groups(hashes) == [["d", "e"], ["a", "b", "c"]]
+
+
+@pytest.mark.asyncio
+async def test_duplicates_groups_similar_images_and_backfills(db_client, db_session, tmp_path, monkeypatch):
+    dataset_id, ids = await seed(db_client, tmp_path, monkeypatch, count=3)
+    near = io.BytesIO()
+    Image.new("RGB", (64, 64), "#0b1020").save(near, format="PNG")  # 与 p1(#0a1020)几乎相同
+    row = await db_session.get(TrainingSample, ids[2])
+    (tmp_path / "storage" / "datasets" / dataset_id / row.file).write_bytes(near.getvalue())
+    row.sha256 = row.dhash = None  # 模拟没有指纹的一期素材
+    await db_session.commit()
+    response = await db_client.get(f"{BASE}/{dataset_id}/duplicates")
+    assert response.status_code == 200
+    groups = response.json()["groups"]
+    assert groups == [ids]  # 纯色图 dHash 全为 0,同属一组,且按 position 排序
+    await db_session.refresh(row)
+    assert row.dhash is not None  # 回填已提交
+
+
+@pytest.mark.asyncio
+async def test_duplicates_skips_missing_file(db_client, db_session, tmp_path, monkeypatch):
+    dataset_id, ids = await seed(db_client, tmp_path, monkeypatch, count=2)
+    row = await db_session.get(TrainingSample, ids[0])
+    row.sha256 = row.dhash = None
+    await db_session.commit()
+    (tmp_path / "storage" / "datasets" / dataset_id / row.file).unlink()
+    response = await db_client.get(f"{BASE}/{dataset_id}/duplicates")
+    assert response.status_code == 200
+    assert response.json() == {"groups": []}
+    assert (await db_client.get(f"{BASE}/nope/duplicates")).status_code == 404
+
+
+async def exported_names(client, dataset_id) -> list[str]:
+    response = await client.get(f"{BASE}/{dataset_id}/export")
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/zip"
+    return sorted(zipfile.ZipFile(io.BytesIO(response.content)).namelist())
+
+
+@pytest.mark.asyncio
+async def test_export_layout(db_client, tmp_path, monkeypatch):
+    dataset_id, ids = await seed(db_client, tmp_path, monkeypatch, count=2, names=["a.png", "b.png"])
+    folder = (await db_client.post(f"{BASE}/{dataset_id}/folders", json={"name": "16_9"})).json()["id"]
+    await batch(db_client, dataset_id, action="move", sample_ids=ids[:1], folder_id=folder)
+    await db_client.patch(f"{BASE}/{dataset_id}/samples/{ids[1]}", json={"caption": ""})
+    response = await db_client.get(f"{BASE}/{dataset_id}/export")
+    assert "attachment" in response.headers["content-disposition"] and ".zip" in response.headers["content-disposition"]
+    archive = zipfile.ZipFile(io.BytesIO(response.content))
+    assert sorted(archive.namelist()) == ["16_9/a.png", "16_9/a.txt", "b.png"]
+    assert archive.read("16_9/a.txt").decode() == "c1"
+    assert list((tmp_path / "storage" / "tmp").glob("*")) == []  # 临时文件已清理
+
+
+@pytest.mark.asyncio
+async def test_export_skips_missing_file(db_client, tmp_path, monkeypatch):
+    dataset_id, ids = await seed(db_client, tmp_path, monkeypatch, count=2, names=["a.png", "b.png"])
+    row = (await current(db_client, dataset_id))[0]
+    (tmp_path / "storage" / "datasets" / dataset_id / row["file"]).unlink()
+    assert await exported_names(db_client, dataset_id) == ["b.png", "b.txt"]
+
+
+def test_write_export_skips_unsafe_paths(tmp_path):
+    (tmp_path / "x.png").write_bytes(b"1")
+    rows = [TrainingSample(id="1", dataset_id="d", name="../evil.png", file="x.png", caption="c", folder_id=None),
+            TrainingSample(id="2", dataset_id="d", name="ok.png", file="x.png", caption="", folder_id=None)]
+    target = tmp_path / "out.zip"
+    assert ds.write_export(target, tmp_path, rows, {}) == 1
+    assert zipfile.ZipFile(target).namelist() == ["ok.png"]
+
+
+async def caption_setup(client, tmp_path, monkeypatch, model):
+    dataset_id, ids = await seed(client, tmp_path, monkeypatch, count=1)
+    await client.patch(f"{BASE}/{dataset_id}/samples/{ids[0]}", json={"caption": ""})
+    monkeypatch.setenv("NOUS_TRAINING_CAPTION_MODEL", "vision-test")
+    monkeypatch.setattr(routes, "call_vllm", model)
+    return dataset_id, ids[0], f"{BASE}/{dataset_id}/samples/{ids[0]}/caption"
+
+
+@pytest.mark.asyncio
+async def test_caption_failure_is_recorded_and_cleared(db_client, tmp_path, monkeypatch):
+    model = AsyncMock(side_effect=httpx.ConnectError("down"))
+    dataset_id, _, path = await caption_setup(db_client, tmp_path, monkeypatch, model)
+    assert (await db_client.post(path, json={"instruction": "描述"})).status_code == 502
+    assert (await current(db_client, dataset_id))[0]["caption_error"] == "视觉标注失败"
+    model.side_effect = None
+    model.return_value = {"text": "   "}
+    assert (await db_client.post(path, json={"instruction": "描述"})).status_code == 502
+    assert (await current(db_client, dataset_id))[0]["caption_error"] == "视觉模型未返回有效描述"
+    model.return_value = {"text": "一只猫"}
+    assert (await db_client.post(path, json={"instruction": "描述"})).json() == {"state": "saved"}
+    sample = (await current(db_client, dataset_id))[0]
+    assert sample["caption_error"] is None and sample["caption"] == "一只猫"
+
+
+@pytest.mark.asyncio
+async def test_caption_after_delete_returns_404(db_client, db_session, tmp_path, monkeypatch):
+    async def vanish(*_args):
+        await db_session.execute(TrainingSample.__table__.delete().where(TrainingSample.id == sample_id))
+        await db_session.commit()
+        raise httpx.ConnectError("down")
+
+    dataset_id, sample_id, path = await caption_setup(db_client, tmp_path, monkeypatch, AsyncMock(side_effect=vanish))
+    assert (await db_client.post(path, json={"instruction": "描述"})).status_code == 404
+    assert await db_session.scalar(select(TrainingSample).where(TrainingSample.id == sample_id)) is None

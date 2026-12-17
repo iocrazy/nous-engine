@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+import zipfile
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 
@@ -181,3 +182,54 @@ async def migrate_legacy_samples() -> int:
     if moved:
         logger.info("migrated %d legacy training samples", moved)
     return moved
+
+
+SIMILAR_DISTANCE = 6
+
+
+def similar_groups(hashes: dict[str, str], threshold: int = SIMILAR_DISTANCE) -> list[list[str]]:
+    """dHash 汉明距离 ≤ threshold 的连通分量,只返回大小 ≥ 2 的组;组内与组间都按输入顺序。"""
+    ids = list(hashes)
+    values = [int(hashes[key], 16) for key in ids]
+    parent = list(range(len(ids)))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i in range(len(ids)):
+        for j in range(i + 1, len(ids)):
+            if (values[i] ^ values[j]).bit_count() <= threshold:
+                root_i, root_j = find(i), find(j)
+                if root_i != root_j:
+                    parent[max(root_i, root_j)] = min(root_i, root_j)  # 根取最小下标 = 组按首个成员排序
+    groups: dict[int, list[str]] = {}
+    for i, key in enumerate(ids):
+        groups.setdefault(find(i), []).append(key)
+    return [group for group in groups.values() if len(group) >= 2]
+
+
+def _archive_path(folder: str | None, name: str) -> str | None:
+    path = f"{folder}/{name}" if folder else name
+    return None if ".." in path or path.startswith("/") else path
+
+
+def write_export(target: Path, root: Path, samples: list[TrainingSample], folders: dict[str, str]) -> int:
+    """素材 + 同名 .txt 描述写成不压缩 ZIP。磁盘缺文件或路径不安全的跳过;返回写入的图片数。"""
+    written = 0
+    with zipfile.ZipFile(target, "w", zipfile.ZIP_STORED) as archive:
+        for row in samples:
+            path = _archive_path(folders.get(row.folder_id) if row.folder_id else None, row.name)
+            source = root / row.file
+            if path is None or not source.is_file():
+                continue
+            archive.write(source, path)
+            written += 1
+            if row.caption:
+                caption_path = _archive_path(
+                    folders.get(row.folder_id) if row.folder_id else None, split_name(row.name)[0] + ".txt")
+                if caption_path is not None:
+                    archive.writestr(caption_path, row.caption.encode("utf-8"))
+    return written

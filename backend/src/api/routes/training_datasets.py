@@ -12,6 +12,7 @@ import httpx
 from anyio import to_thread
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
+from starlette.background import BackgroundTask
 from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select, update
@@ -278,8 +279,10 @@ async def caption_sample(dataset_id: str, sample_id: str, body: CaptionRequest,
         result = await call_vllm(image, body.instruction.strip(), model)
         caption = result["text"].strip()
     except (OSError, ValueError, KeyError, AttributeError, TypeError, httpx.HTTPError) as exc:
+        await _record_caption_failure(session, dataset_id, sample_id, "视觉标注失败")
         raise HTTPException(502, "视觉标注失败") from exc
     if not caption or len(caption) > 8000:
+        await _record_caption_failure(session, dataset_id, sample_id, "视觉模型未返回有效描述")
         raise HTTPException(502, "视觉模型未返回有效描述")
     latest = await _sample(session, dataset_id, sample_id, lock=True)
     if latest.caption != before:
@@ -288,6 +291,47 @@ async def caption_sample(dataset_id: str, sample_id: str, body: CaptionRequest,
     latest.caption_error = None
     await session.commit()
     return {"state": "saved"}
+
+
+async def _record_caption_failure(session: AsyncSession, dataset_id: str, sample_id: str, message: str) -> None:
+    """反推失败后重新锁行写 caption_error;反推期间素材被删 → 404,不重建行。"""
+    latest = await _sample(session, dataset_id, sample_id, lock=True)
+    latest.caption_error = message
+    await session.commit()
+
+
+@router.get("/datasets/{dataset_id}/duplicates")
+async def similar_samples(dataset_id: str, session: AsyncSession = Depends(get_async_session)):
+    await _dataset(session, dataset_id)
+    await ds.ensure_fingerprints(session, dataset_id, studio.settings().data / "datasets" / dataset_id)
+    await session.commit()  # 补出的指纹要落库
+    rows = await ds.load_samples(session, dataset_id)
+    return {"groups": ds.similar_groups({row.id: row.dhash for row in rows if row.dhash})}
+
+
+@router.get("/datasets/{dataset_id}/export")
+async def export_dataset(dataset_id: str, session: AsyncSession = Depends(get_async_session)):
+    dataset = await _dataset(session, dataset_id)
+    rows = await ds.load_samples(session, dataset_id)
+    folders = {f.id: f.name for f in await session.scalars(
+        select(TrainingFolder).where(TrainingFolder.dataset_id == dataset_id))}
+    filename = f"{dataset.name}.zip"
+    session.expunge_all()  # 脱离会话后属性不会随 rollback 过期,线程里可以安全读
+    await session.rollback()  # 打包期间不占着连接
+    data_root = studio.settings().data
+    target = data_root / "tmp" / f"{uuid4().hex}.zip"
+
+    def build():
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return ds.write_export(target, data_root / "datasets" / dataset_id, rows, folders)
+
+    try:
+        await to_thread.run_sync(build)
+    except BaseException:
+        target.unlink(missing_ok=True)
+        raise
+    return FileResponse(target, media_type="application/zip", filename=filename,
+                        background=BackgroundTask(target.unlink, missing_ok=True))
 
 
 class _Batch(BaseModel):
