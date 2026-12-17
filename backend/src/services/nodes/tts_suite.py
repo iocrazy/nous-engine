@@ -14,7 +14,8 @@ from src.services.inference.tts_fish import FishSpeechError, wav_info
 from src.services.nodes.registry import register
 from src.services.voice_library import load_references
 
-#: Fish 服务端一次只生成一条;并发请求在这里排队,不让它们在服务端里互相抢显存。
+#: 并发请求在这里排队,一次只放一条进模型:加载后这张卡只剩 2–6 GiB,不让多条生成叠加显存。
+#: 进程内的锁,前提是后端单进程(同 ComfyUI 桥的 _SEM)。
 _SPEAK_LOCK = asyncio.Lock()
 OUTPUT_TTL_SECONDS = 86400
 

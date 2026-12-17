@@ -331,6 +331,25 @@ The UI route `/api-keys` is the React Router path users see; the backend endpoin
 - **放在 GPU 1(Pro 6000)且绝不设常驻**(用户 2026-12-17 决定):ComfyUI 空闲时自己占 ~47 GiB,
   本模型在载时整卡只剩 2–6 GiB,两边基本不能同时干活。显存是纯 PyTorch 按需分配,没有比例旋钮。
 
+## 语音多合一 (`nous-tts-all-in-one`) 与音色库
+
+- 接入说明 `docs/tts-all-in-one.md`。服务是 `source_type: builtin`:契约(快照 / 入参 / 出参)写在
+  `services/tts_suite.py`,库里那行是副本 —— `PUT /api/v1/tts-all-in-one/service` 创建(幂等),启动时
+  `tts_suite_service.sync_if_present` 把已存在的行刷成当前代码。**改入参只改代码,别去改库**;启动不会替人创建服务。
+- 走 `/v1/services/{name}/predictions`(`prediction_submit._SUBMITTABLE_SOURCE_TYPES` 含 `builtin`),快照只有
+  一个 `tts_suite` 节点(`nodes/tts_suite.py`,主进程内 inline 执行,不经 TTS runner)。产物经
+  `image_output_storage.write_image` 落盘,返回里必须带 `items[].url`(产物回收靠它认引用)。
+- **节点不按需加载模型**(用 `get_adapter`,不是 `get_loaded_adapter`):没加载 → 任务失败,错误以
+  `model_not_ready` 开头。GPU 1 上 Drama 3 与 ComfyUI 二选一,加载时机是人的决定。
+  `tests/test_tts_all_in_one_api.py` 锁住这一点。
+- `tts_suite.MODELS` 是「模型 → 支持的模式」清单,**只登记真机验证过的**。2026-12-17 只有 `fishaudio_drama3`
+  (`read` / `clone` / `dialog`);其余 TTS 模型的 Python 包在生产环境没装(cosyvoice / indextts / qwen_tts /
+  voxcpm),MOSS-TTS 没验证。加模型后跑 `uv run python tests/manual/verify_tts_all_in_one.py`。
+- 音色库 = `library_voices` + `library_voice_clips`(参考音字节存库,列表查询不捞),管理面
+  `/api/v1/voice-library/*`,数据面 `GET /v1/voices` 只给名字。与旧的 `voice_presets`(`/api/v1/voices`,
+  绑定单个引擎的参数预设)无关。音色名不能含逗号(`voices` 入参用逗号分隔各角色)。
+- 请求在节点里用一把进程内锁排队,一次只放一条进模型(加载后 GPU 1 只剩 2–6 GiB,不叠加显存)。前提同 ComfyUI 桥:后端单进程。
+
 ## 镜头边界 (shot boundary)
 
 - `POST /v1/shot-boundaries?model=&frames=`,请求体是 48×27 RGB24 原始帧,返回每帧切点概率;

@@ -70,6 +70,14 @@ def test_bad_requests_are_refused(data, message):
         ts.parse_request(data)
 
 
+def test_an_oversized_inline_reference_is_refused():
+    big = "data:audio/wav;base64," + base64.b64encode(
+        b"x" * (ts.MAX_INLINE_REFERENCE_BYTES + 1)).decode()
+    with pytest.raises(ts.SuiteInputError, match="最大 10 MB"):
+        ts.parse_request({"mode": "clone", "text": "a", "reference_audio": big,
+                          "reference_text": "稿"})
+
+
 def test_sampling_is_passed_through_only_when_given():
     req = ts.parse_request({"text": "a", "temperature": 0.5, "top_p": 1, "seed": 7})
     assert ts.build_fish_payload(req, {}) == {

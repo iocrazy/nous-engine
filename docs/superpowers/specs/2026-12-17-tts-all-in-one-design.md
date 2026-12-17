@@ -49,15 +49,24 @@ JIT 编不过,要像 `infra/moss-asr/setup.sh` 那样把工具链钉到 13.3。
    - `infer(AudioRequest)`:单参考音的通用 TTS 契约(画布 `tts_engine` 节点等现有调用方直接可用);
    - `speak(payload: dict) -> bytes`:原样转给 `/v1/tts` 的富请求(多角色、多段参考、采样参数),给多合一服务用。
 3. **模型配置** `configs/models.d/fishaudio_drama3.yaml`,`type: tts`。
-4. **第二阶段**:音色库(在现有 `voice_presets` 表上扩成「一个音色 = 多段参考音 + 文字稿」)、
-   `nous-tts-all-in-one` 服务(模式 `clone` / `read` / `dialog` / `design`,`model` 选引擎,按能力校验)、
-   文档 `docs/tts-all-in-one.md`。
+4. **第二阶段(已实现,与最初设想的出入写在这里)**:
+   - **音色库用两张新表** `library_voices` / `library_voice_clips`(一个音色 = 名字 + 1–4 段参考音 + 逐字稿,
+     字节存库),没有扩 `voice_presets`:那张表是「绑定单个引擎的参数预设」,语义不同,且生产上只有一行旧数据。
+     管理面 `/api/v1/voice-library/*`,数据面 `GET /v1/voices` 只列名字。
+   - **`nous-tts-all-in-one` 是 `source_type: builtin` 的服务**:快照只有一个 `tts_suite` 节点,入参契约写在
+     `services/tts_suite.py`,复用 `/v1/services/{name}/predictions`、schema、任务面板、通用 Playground。
+     `PUT /api/v1/tts-all-in-one/service` 创建(幂等),启动时把已存在的那行同步到当前代码。
+   - **模式只有 `read` / `clone` / `dialog`,模型只有 Drama 3**。`design`(按描述造音色)是 Qwen3-TTS VoiceDesign
+     的能力,Drama 3 没有;其余七个 TTS 模型 2026-12-17 在生产环境不可用(依赖包没装),没验证过的不进清单。
+   - **服务不按需加载模型**:没加载 → 任务失败并以 `model_not_ready` 开头。GPU 1 上它和 ComfyUI 二选一,
+     加载时机必须是人定的(放弃了画布节点路径既有的按需加载例外)。
+   - 文档 `docs/tts-all-in-one.md`,真机脚本 `tests/manual/verify_tts_all_in_one.py`。
 5. **第三阶段**:Playground(草图那套三栏:模型与音色 / 文本与结果 / 参数)。
 
 ## 非目标
 
 - 改词重录;流式输出;Drama 3 的 int4 版本;把现有五个进程内 TTS 引擎迁到别的运行时。
-- 数据面按需加载:未加载仍是即刻 503 `model_not_ready`(多合一服务若走画布节点路径则沿用该路径既有的按需加载例外,第二阶段定)。
+- 按需加载:未加载的模型不在请求路径上加载(多合一服务同样如此,见组件 4)。
 
 ## 反目标
 

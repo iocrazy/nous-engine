@@ -32,6 +32,7 @@ DEFAULT_MODEL = DRAMA3
 
 MAX_TEXT_CHARS = 8000
 MAX_SPEAKERS = 16
+MAX_INLINE_REFERENCE_BYTES = 10 * 1024 * 1024
 _SPEAKER_TAG = re.compile(r"<\|speaker:(\d+)\|>")
 
 
@@ -119,6 +120,9 @@ def parse_request(data: dict) -> SuiteRequest:
                 audio, _ext, _mime = decode_data_uri("reference_audio", "audio", reference_audio)
             except UploadInputError as e:
                 raise SuiteInputError(str(e)) from e
+            if len(audio) > MAX_INLINE_REFERENCE_BYTES:
+                raise SuiteInputError(
+                    f"reference_audio: 最大 {MAX_INLINE_REFERENCE_BYTES // 1024 // 1024} MB")
             inline = Reference(audio=audio, text=reference_text)
         else:
             raise SuiteInputError("克隆模式要给 voice(音色库里的名字)或 reference_audio")
