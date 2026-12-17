@@ -111,6 +111,7 @@ _real_popen = _subprocess.Popen
 _INFERENCE_SERVER_MARKERS = (
     "vllm.entrypoints", "sglang.launch_server", "sgl-omni", "basalt-control",
     "shot_boundary.server",
+    "tools/api_server.py",
 )
 
 
