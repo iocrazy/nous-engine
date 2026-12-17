@@ -121,8 +121,8 @@ The UI route `/api-keys` is the React Router path users see; the backend endpoin
 - 两张卡(PCI 序,`src/api/main.py` setdefault 了 `CUDA_DEVICE_ORDER=PCI_BUS_ID`):
   `cuda:0` = RTX PRO 5000 Blackwell 71.7GiB(`GPU-f4334111-b8d2-4df3-ea0f-6177698f8ce9`)
   承**全部推理服务**(LLM/ASR/embedding/OCR);`cuda:1` = RTX PRO 6000 Blackwell 95.6GiB
-  (`GPU-d24ed424-5712-55e9-9b95-77d997ac80dc`)**ComfyUI 主用**(2026-09-27 起唯一例外:按需加载的
-  Qwen3-VL-Reranker-8B `gpu: 1`、非常驻、ttl 1h,加载前确认 ComfyUI 没在渲染),systemd 单元用 UUID 钉卡
+  (`GPU-d24ed424-5712-55e9-9b95-77d997ac80dc`)**ComfyUI 主用**(两个按需例外,都是 `gpu: 1`、非常驻、ttl 1h,加载前确认 ComfyUI 没在渲染:2026-09-27 的
+  Qwen3-VL-Reranker-8B,2026-12-17 的 Fish Audio Drama 3 —— 后者占 ~43 GiB,见「Fish Audio Drama 3」节),systemd 单元用 UUID 钉卡
   (索引随插拔漂移,UUID 不会;MOSS ASR 子进程同理用 UUID)。2026-09-20 原先两张 RTX 3090
   (旧索引 0/2,NVLink 互联)已物理拔除,`hardware.yaml` 的跨卡组 `llm-tp` 随之删除,现在
   只有 `llm`/`tts` 两个**单卡组**(`image` 组已随图像引擎删除,见「图像引擎」节),**没有
@@ -309,6 +309,27 @@ The UI route `/api-keys` is the React Router path users see; the backend endpoin
   {"instruction": ...}` 转给 vLLM;`chat_template_kwargs` 只放行这一个键(其余会进 jinja 渲染)。
 - 2B 与 8B 分数尺度不同(8B 整体偏低),调用方别拿一个阈值套两档。
 - 改这两份 yaml 或升 vLLM 后跑 `uv run python tests/manual/verify_rerank.py`(真模型,非 CI)。
+
+## Fish Audio Drama 3 (TTS)
+
+- 模型 `speech/fishaudio-drama-3`(39 GB,35B MoE / 每 token 激活 3B),引擎 id `fishaudio_drama3`,
+  `type: tts`。多角色靠文本里的 `<|speaker:0|>` … `<|speaker:15|>`,情绪/演绎靠方括号标签(`[sighs]`
+  之类,自由文本,放句中比句首稳),**没有单独的指令参数**。输出 44.1 kHz 单声道。
+- **服务端是 Fish 官方的 fish-speech `tools/api_server.py`,不是 SGLang-Omni**(2026-12-17 真机对比):
+  SGLang-Omni main 对 Drama 3 只支持单角色(`only speaker 0 is supported`)且占 46 GiB;官方服务端
+  支持多角色、占 42–43 GiB。两者都**不支持改词重录**(`previous_takes`:SGLang 文档写了但代码没有,
+  官方服务端静默忽略该字段)—— 别照文档给它做入口。等 SGLang-Omni 支持多角色再考虑迁回统一运行时。
+- 运行时 `fish-speech` 是「已准备」型(同 Strata/ComfyUI):`infra/prepare-fish-speech-runtime.sh`
+  把**钉死的提交**装到 `$NOUS_RUNTIME_ROOT/fish-speech/v3.0.0`。换提交要重跑
+  `uv run python tests/manual/verify_fish_drama3.py`(真模型,非 CI)并重量显存。装的时候跳过
+  `pyaudio`(只给客户端播放用,要系统 portaudio 头,生产机没有)。
+- `FishSpeechAdapter`(`inference/tts_fish.py`)两个入口:`infer(AudioRequest)` 是通用单参考音契约
+  (画布 `tts_engine` 节点直接可用);`speak(payload)` 原样转给服务端 `/v1/tts`(多角色、多段参考、
+  采样参数)。`params.gpu_uuid` 必填、无缺省;`gpu` 索引与 `gpu_uuid` 必须是同一张卡
+  (`tests/test_fish_drama3_model_config.py`)。conftest 的 Popen 护栏已认 `tools/api_server.py`,
+  适配器测试一律 mock `subprocess.Popen`。
+- **放在 GPU 1(Pro 6000)且绝不设常驻**(用户 2026-12-17 决定):ComfyUI 空闲时自己占 ~47 GiB,
+  本模型在载时整卡只剩 2–6 GiB,两边基本不能同时干活。显存是纯 PyTorch 按需分配,没有比例旋钮。
 
 ## 镜头边界 (shot boundary)
 
