@@ -45,6 +45,10 @@ vi.mock('./ComfyTemplateGraph', () => ({
 
 vi.mock('../../api/comfyTemplates', () => ({
   getComfyTemplate: vi.fn(),
+  getSyncState: vi.fn(),
+  listSavedWorkflows: vi.fn(),
+  previewSavedWorkflow: vi.fn(),
+  changeWorkflowSync: vi.fn(),
   getComfyHealth: vi.fn(),
   getObjectInfo: vi.fn(),
   putMapping: vi.fn(),
@@ -275,6 +279,34 @@ describe('ComfyTemplateEditor', () => {
     await waitFor(() => expect(within(preview).getByText('步数')).toBeInTheDocument())
   })
 
+  it('预览画布后只绑定选中的字段，自动同步必须显式开启', async () => {
+    vi.mocked(api.getComfyTemplate).mockResolvedValue({ ...baseDetail(), revision: 'r1' })
+    vi.mocked(api.getSyncState).mockResolvedValue({
+      path: '', revision: 'r1', fields: [], automatic: false, history: [], error: null,
+    })
+    vi.mocked(api.listSavedWorkflows).mockResolvedValue(['MOSS/example.json'])
+    vi.mocked(api.previewSavedWorkflow).mockResolvedValue({
+      digest: 'd1', fields: {
+        '448.value': { title: '反推规则', current: 'published', incoming: 'draft' },
+        '392.model_select': { title: '模型', current: 'Koko', incoming: 'Shockem' },
+      },
+    })
+    vi.mocked(api.changeWorkflowSync).mockResolvedValue({ revision: 'r2' })
+    renderEditor({ templateId: '7' })
+    fireEvent.click(await screen.findByRole('button', { name: '工作流同步' }))
+    await screen.findByText('MOSS/example.json')
+    fireEvent.change(screen.getByLabelText('已保存的 ComfyUI 工作流'), { target: { value: 'MOSS/example.json' } })
+    expect(await screen.findByText('仅保存绑定')).toBeDisabled()
+    fireEvent.click(screen.getByLabelText(/反推规则/))
+    const auto = screen.getByLabelText(/保存后自动同步/)
+    expect(auto).not.toBeChecked()
+    fireEvent.click(auto)
+    fireEvent.click(screen.getByText('仅保存绑定'))
+    await waitFor(() => expect(api.changeWorkflowSync).toHaveBeenCalledWith('7', {
+      action: 'bind', path: 'MOSS/example.json', revision: 'r1', fields: ['448.value'], automatic: true, digest: 'd1',
+    }))
+  })
+
   it('下载原画布，已有模板只有 API 格式时下载 API 工作流', async () => {
     const source = { nodes: [{ id: 1 }], links: [[1, 1, 0, 2, 0, 'IMAGE']] }
     vi.mocked(api.getComfyTemplate)
@@ -288,12 +320,13 @@ describe('ComfyTemplateEditor', () => {
     })
     try {
       const first = renderEditor({ templateId: '7' })
-      fireEvent.click(await screen.findByRole('button', { name: '下载工作流' }))
+      fireEvent.click(await screen.findByRole('button', { name: '下载原画布' }))
+      fireEvent.click(screen.getByRole('button', { name: '下载 API JSON' }))
       first.unmount()
       renderEditor({ templateId: '8' })
-      fireEvent.click(await screen.findByRole('button', { name: '下载工作流' }))
-      expect(downloads).toEqual(['svc-7.json', 'svc-7.api.json'])
-      expect(createObjectURL).toHaveBeenCalledTimes(2)
+      fireEvent.click(await screen.findByRole('button', { name: '下载 API JSON' }))
+      expect(downloads).toEqual(['svc-7.json', 'svc-7.api.json', 'svc-7.api.json'])
+      expect(createObjectURL).toHaveBeenCalledTimes(3)
     } finally {
       anchor.mockRestore()
       vi.unstubAllGlobals()

@@ -1,5 +1,6 @@
 import { useState } from 'react'
-import { Download, Upload } from 'lucide-react'
+import ComfyWorkflowSync from './ComfyWorkflowSync'
+import { Download, Upload, RefreshCw } from 'lucide-react'
 import {
   previewComfyTemplateUpdate,
   reuploadComfyTemplate,
@@ -34,9 +35,9 @@ function asCanvas(data: unknown): ComfyCanvasLayout | null {
   return { nodes, groups, source: { ...data } }
 }
 
-function downloadWorkflow(detail: ComfyTemplateDetail) {
-  const source = detail.canvas_layout?.source
-  const content = JSON.stringify(source ?? detail.workflow_json, null, 2)
+function downloadWorkflow(detail: ComfyTemplateDetail, original = false) {
+  const source = original && detail.canvas_layout?.source
+  const content = JSON.stringify(source || detail.workflow_json, null, 2)
   const url = URL.createObjectURL(new Blob([content], { type: 'application/json' }))
   const link = document.createElement('a')
   link.href = url
@@ -113,6 +114,8 @@ export default function ComfyWorkflowUpdate({ detail, fields, busy, onBusy, onRe
 }) {
   const [pending, setPending] = useState<PendingUpdate | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [syncOpen, setSyncOpen] = useState(false)
+  const dirty = JSON.stringify(fields) !== JSON.stringify(detail.exposed_params)
   const before = detail.workflow_json as ComfyWorkflow
 
   const preview = async (files: File[]) => {
@@ -187,13 +190,21 @@ export default function ComfyWorkflowUpdate({ detail, fields, busy, onBusy, onRe
     <div className="comfy-workflow-upload">
       <button type="button" onClick={() => downloadWorkflow(detail)} disabled={busy}>
         <Download size={14} />
-        下载工作流
+        下载 API JSON
+      </button>
+      {detail.canvas_layout?.source && <button type="button" onClick={() => downloadWorkflow(detail, true)} disabled={busy}>
+        <Download size={14} />下载原画布
+      </button>}
+      <button type="button" aria-expanded={syncOpen} disabled={busy || !!pending || dirty}
+        title={dirty ? '请先保存暴露字段' : '从 ComfyUI 已保存的画布同步'}
+        onClick={() => setSyncOpen(!syncOpen)}>
+        <RefreshCw size={14} />工作流同步
       </button>
       <label>
         <Upload size={14} />
         更新工作流
         <input data-testid="comfy-reupload-input" aria-label="选择 ComfyUI 工作流文件" type="file"
-          accept=".json,application/json" multiple disabled={busy || !!pending}
+          accept=".json,application/json" multiple disabled={busy || !!pending || syncOpen}
           onChange={event => {
             const files = Array.from(event.currentTarget.files ?? [])
             event.currentTarget.value = ''
@@ -201,9 +212,10 @@ export default function ComfyWorkflowUpdate({ detail, fields, busy, onBusy, onRe
           }} />
       </label>
       <span>
-        在 ComfyUI 编辑模式打开工作流，修改后导出 API JSON 上传，可同时上传原画布 JSON。
-        {!detail.canvas_layout?.source && ' 当前下载的是 API JSON。若要保留原画布布局和备注，请在 ComfyUI 打开原文件。'}
+        API JSON 可在 ComfyUI 打开。原画布保留上传时的布局与备注。节点或连线变化请用「更新工作流」预览。
       </span>
+      {syncOpen && <ComfyWorkflowSync key={detail.revision} detail={detail} disabled={busy || dirty}
+        onBusy={onBusy} onApplied={next => onApplied(next, false)} />}
       {error && <div role="alert">{error}</div>}
       {pending && (
         <section className="comfy-update-review" aria-label="工作流更新预览">

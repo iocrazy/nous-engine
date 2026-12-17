@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import BigInteger, DateTime, JSON, String
+from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, JSON, String
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -29,3 +29,15 @@ class ComfyTemplate(Base):
         default=lambda: datetime.now(timezone.utc),
         onupdate=lambda: datetime.now(timezone.utc),
     )
+
+
+class ComfySync(Base):
+    __tablename__ = "comfy_sync"
+
+    template_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("comfy_templates.id", ondelete="CASCADE"), primary_key=True
+    )
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    binding: Mapped[dict] = mapped_column(JSONB, default=dict)
+    history: Mapped[list] = mapped_column(JSONB, default=list)
+    error: Mapped[str | None] = mapped_column(String(300))
