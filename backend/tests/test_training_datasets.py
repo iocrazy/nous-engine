@@ -298,3 +298,12 @@ def test_check_label():
     for bad in ("a/b", "a\\b", "..", ".x", "a..b", "", "   ", "x" * 121, "a\nb"):
         with pytest.raises(ValueError):
             ds.check_label(bad)
+
+
+def test_dhash_pinned_value(tmp_path):
+    """上半幅从亮到暗(每行 8 位全 1),下半幅从暗到亮(全 0);值被钉死,改算法必须显式改这里。"""
+    image = Image.new("L", (64, 64))
+    image.putdata([(255 - x * 4) if y < 32 else x * 4 for y in range(64) for x in range(64)])
+    path = tmp_path / "gradient.png"
+    image.save(path)
+    assert ds.dhash(path) == "ffffffff00000000"

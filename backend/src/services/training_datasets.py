@@ -30,7 +30,7 @@ def check_label(value: str) -> str:
 
 def dhash(path: Path) -> str:
     with Image.open(path) as image:
-        pixels = list(ImageOps.exif_transpose(image).convert("L").resize((9, 8), Image.Resampling.LANCZOS).getdata())
+        pixels = list(ImageOps.exif_transpose(image).convert("L").resize((9, 8), Image.Resampling.LANCZOS).tobytes())
     bits = 0
     for row in range(8):
         for col in range(8):
