@@ -516,3 +516,30 @@ async def test_run_with_deleted_sample_is_rejected(db_client, tmp_path, monkeypa
         "name": "训练", "dataset_id": dataset_id, "sample_ids": ids})
     assert response.status_code == 422
 
+
+
+@pytest.mark.asyncio
+async def test_create_run_probes_environment_before_taking_locks(db_client, db_session, tmp_path, monkeypatch):
+    from sqlalchemy import text
+
+    from src.services import training_studio as studio
+    dataset_id, ids = await seed(db_client, tmp_path, monkeypatch, count=1)
+    real = studio.preflight
+    seen = []
+
+    async def probe(*args, **kwargs):
+        # 探测进行中另开连接:数据集行与素材行都必须还能 NOWAIT 加锁,说明 create_run 此刻不持锁
+        async with async_sessionmaker(db_session.bind)() as other:
+            await other.execute(text("SET LOCAL lock_timeout = '1s'"))
+            await other.execute(text("SELECT 1 FROM training_datasets WHERE id = :id FOR UPDATE NOWAIT"),
+                                {"id": dataset_id})
+            await other.execute(text("SELECT 1 FROM training_samples WHERE dataset_id = :id FOR UPDATE NOWAIT"),
+                                {"id": dataset_id})
+            seen.append(True)
+            await other.rollback()
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(studio, "preflight", probe)
+    response = await db_client.post("/api/v1/training/runs", json={
+        "name": "训练", "dataset_id": dataset_id, "sample_ids": ids})
+    assert response.status_code == 202 and seen == [True]

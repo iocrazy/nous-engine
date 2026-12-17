@@ -137,11 +137,17 @@ async def list_runs(session: AsyncSession = Depends(get_async_session)):
     return [_run_view(row) for row in rows]
 
 
-async def _enqueue(session: AsyncSession, dataset_id: str, name: str, spec: dict) -> dict:
-    config = studio.settings()
-    environment = await studio.preflight(config, probe_trainer=True)
+async def _environment() -> dict:
+    """探测训练环境(会起子进程,最长数十秒):必须在持有任何数据库锁之前调用。"""
+    environment = await studio.preflight(studio.settings(), probe_trainer=True)
     if not environment["can_queue"]:
         raise HTTPException(409, "当前模型、训练环境、磁盘或专用 GPU 未就绪")
+    return environment
+
+
+async def _enqueue(session: AsyncSession, dataset_id: str, name: str, spec: dict,
+                   environment: dict | None = None) -> dict:
+    environment = environment or await _environment()
     run = TrainingRun(id=uuid4().hex, dataset_id=dataset_id, name=name, status="queued", spec={
         **spec, "recipe_revision": studio.TRAINER_REVISION, "gpu": environment["gpu"]["uuid"],
         "model_path": environment["model_path"],
@@ -153,17 +159,19 @@ async def _enqueue(session: AsyncSession, dataset_id: str, name: str, spec: dict
 
 @router.post("/runs", status_code=202)
 async def create_run(body: RunInput, session: AsyncSession = Depends(get_async_session)):
-    data = await _dataset(session, body.dataset_id)
-    # 行锁持到下面插入 run 的事务提交:并发的批量删除要么等我们(随后看到引用、保留文件),
-    # 要么先删完(我们随后找不到 id,返回 422)。
-    by_id = {row.id: row for row in await ds.load_samples(session, data.id, lock=True)}
+    await _dataset(session, body.dataset_id)  # 先 404(普通读,不持锁)
+    environment = await _environment()  # 探测在任何锁之前
+    # 锁序:数据集行 → 素材行(与上传、批量接口一致)。数据集行锁把提交训练与批量删除串行化:
+    # 删除在锁内检查引用,所以要么看到这个 run 而保留文件,要么先删完、我们这里找不到 id 而 422。
+    data = await _dataset(session, body.dataset_id, lock=True)
+    by_id = {row.id: row for row in await ds.load_samples(session, data.id)}
     if len(set(body.sample_ids)) != len(body.sample_ids) or any(item not in by_id for item in body.sample_ids):
         raise HTTPException(422, "素材选择有重复或不属于当前数据集")
     samples = [ds.sample_view(by_id[item]) for item in body.sample_ids]
     if not body.allow_blank and any(not item["caption"] for item in samples):
         raise HTTPException(422, "请填写描述或明确允许空描述")
     spec = body.model_dump(exclude={"name", "dataset_id", "sample_ids", "allow_blank"})
-    return await _enqueue(session, data.id, body.name.strip(), {**spec, "samples": samples})
+    return await _enqueue(session, data.id, body.name.strip(), {**spec, "samples": samples}, environment)
 
 
 @router.get("/runs/{run_id}")
