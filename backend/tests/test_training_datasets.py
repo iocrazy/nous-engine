@@ -9,7 +9,6 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from src.models.training import TrainingDataset, TrainingSample
 from src.services import training_datasets as ds
-from src.services import training_studio as studio
 
 from .test_training_studio import setup_trainer
 
