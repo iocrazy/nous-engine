@@ -1,0 +1,65 @@
+import { useEffect } from 'react'
+import { useQuery } from '@tanstack/react-query'
+import { apiFetch } from '../../api/client'
+
+export const ROOT = '/api/v1/training'
+export const TABS = ['数据集', '模型与目录', '发起训练', '训练记录', '效果预览'] as const
+export type Tab = typeof TABS[number]
+export const RUN_STATUS: Record<string, string> = {
+  queued: '排队中', preparing: '准备数据', running: '训练中', completed: '已完成',
+  failed: '失败', interrupted: '已中断', cancelling: '正在取消', cancelled: '已取消',
+}
+export const ACTIVE = ['queued', 'preparing', 'running', 'cancelling']
+
+export type Dataset = { id: string; name: string; count: number }
+export type Folder = { id: string; name: string; count: number }
+export type Sample = {
+  id: string; name: string; caption: string; width: number; height: number;
+  folder_id: string | null; position: number; size: number | null; caption_error: string | null;
+}
+export type DatasetDetail = Dataset & { samples: Sample[]; folders: Folder[] }
+export type Run = {
+  id: string; name: string; status: string; total_steps: number; error: string | null;
+  started_at: string | null; finished_at: string | null; kind: 'training' | 'preview';
+  checkpoint: string | null; prompt: string | null; seed: number | null; published: string | null;
+}
+export type RunDetail = Run & { step: number; log: string; artifacts: string[]; loss: { step: number; loss: number }[] }
+export type Download = {
+  id: string | null; state: string | null; source: string | null; error: string | null;
+  bytes: number; total_bytes: number; available_bytes: number | null; target: string | null;
+}
+export type Environment = {
+  can_queue: boolean; recipe: string; revision: string; model_path: string | null; missing: string[];
+  trainer_path: string | null; trainer_error: string | null; gpu_error: string | null;
+  storage_error: string | null; free_bytes: number | null;
+  gpu: { name: string; free_mib: number; total_mib: number } | null;
+}
+
+export function request<T>(path: string, method: string, body?: unknown) {
+  return apiFetch<T>(ROOT + path, {
+    method, body: body instanceof FormData ? body : body === undefined ? undefined : JSON.stringify(body),
+  })
+}
+
+/** Tabs report their current error to the shell, which renders the one banner above the tab body. */
+export function useReportError(onError: (error: Error | null) => void, error: Error | null | undefined) {
+  useEffect(() => {
+    onError(error ?? null)
+    return () => onError(null)
+  }, [onError, error])
+}
+
+export function useDatasetDetail(datasetId: string) {
+  return useQuery({
+    queryKey: ['training', 'dataset', datasetId], enabled: Boolean(datasetId),
+    queryFn: () => apiFetch<DatasetDetail>(ROOT + '/datasets/' + datasetId),
+  })
+}
+
+export function useEnvironment() {
+  return useQuery({
+    queryKey: ['training', 'preflight'],
+    queryFn: ({ signal }) => apiFetch<Environment>(ROOT + '/preflight', { signal }),
+    staleTime: 30_000, refetchOnWindowFocus: false, retry: false,
+  })
+}
