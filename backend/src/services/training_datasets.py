@@ -13,7 +13,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.models.database import get_session_factory
-from src.models.training import TrainingDataset, TrainingSample
+from src.models.training import TrainingDataset, TrainingRun, TrainingSample
 
 logger = logging.getLogger(__name__)
 NAME_LIMIT = 255
@@ -74,6 +74,34 @@ def unique_name(taken_stems: set[str], name: str) -> str:
         if f"{trimmed}{tail}" not in taken_stems:
             return f"{trimmed}{tail}{suffix}"
         n += 1
+
+
+def rename_names(old_names: list[str], prefix: str, start: int, digits: int) -> list[str]:
+    """第 i 项 → 前缀 + 补零编号 + 原扩展名。"""
+    return [f"{prefix}{start + i:0{digits}d}{split_name(old)[1]}" for i, old in enumerate(old_names)]
+
+
+def colliding_names(names: list[str]) -> list[str]:
+    """stem 相同的名字(同 stem 不同扩展名也算),按出现顺序返回;无碰撞返回 []。"""
+    stems = [split_name(name)[0] for name in names]
+    return [name for name, stem in zip(names, stems) if stems.count(stem) > 1]
+
+
+def edit_caption(caption: str, *, prefix: str = "", suffix: str = "", find: str = "", replace: str = "") -> str:
+    """先查找替换,再加前缀、后缀;已有该前缀/后缀则不重复加。分隔符由调用方写进 prefix/suffix。"""
+    if find:
+        caption = caption.replace(find, replace)
+    if prefix and not caption.startswith(prefix):
+        caption = prefix + caption
+    if suffix and not caption.endswith(suffix):
+        caption += suffix
+    return caption
+
+
+async def referenced_files(session: AsyncSession, dataset_id: str) -> set[str]:
+    """该数据集所有 run(任何状态)快照里引用的磁盘文件。预览 run 没有 samples。"""
+    specs = await session.scalars(select(TrainingRun.spec).where(TrainingRun.dataset_id == dataset_id))
+    return {item["file"] for spec in specs for item in spec.get("samples", [])}
 
 
 async def ensure_fingerprints(session: AsyncSession, dataset_id: str, root: Path) -> None:

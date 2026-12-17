@@ -5,6 +5,7 @@ import hashlib
 import os
 from io import BytesIO
 from pathlib import Path
+from typing import Annotated, Literal
 from uuid import uuid4
 
 import httpx
@@ -287,3 +288,124 @@ async def caption_sample(dataset_id: str, sample_id: str, body: CaptionRequest,
     latest.caption_error = None
     await session.commit()
     return {"state": "saved"}
+
+
+class _Batch(BaseModel):
+    sample_ids: list[str] = Field(min_length=1, max_length=MAX_SAMPLES)
+
+
+class RenameBatch(_Batch):
+    action: Literal["rename"]
+    prefix: str = Field(max_length=100)
+    start: int = Field(default=1, ge=0)
+    digits: int = Field(default=1, ge=1, le=6)
+
+
+class MoveBatch(_Batch):
+    action: Literal["move"]
+    folder_id: str | None = None
+
+
+class DeleteBatch(_Batch):
+    action: Literal["delete"]
+
+
+class ReorderBatch(_Batch):
+    action: Literal["reorder"]
+
+
+class CaptionEditBatch(_Batch):
+    action: Literal["caption_edit"]
+    prefix: str = Field(default="", max_length=500)
+    suffix: str = Field(default="", max_length=500)
+    find: str = Field(default="", max_length=500)
+    replace: str = Field(default="", max_length=500)
+
+
+BatchBody = Annotated[
+    RenameBatch | MoveBatch | DeleteBatch | ReorderBatch | CaptionEditBatch, Field(discriminator="action")]
+
+
+def _rename_conflict(message: str, conflicts: list[str]) -> JSONResponse:
+    # 同上传去重:全局处理器会压平 dict detail,这里直接返回,保留 conflicts。
+    return JSONResponse(status_code=409, content={
+        "detail": {"message": message, "conflicts": conflicts},
+        "error": {"message": message, "type": "invalid_request_error", "code": "rename_conflict"},
+    })
+
+
+async def _rename(session: AsyncSession, rows: list[TrainingSample], selected: list[TrainingSample],
+                  body: RenameBatch):
+    prefix = body.prefix
+    if prefix:
+        try:
+            prefix = ds.check_label(prefix)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+    names = ds.rename_names([row.name for row in selected], prefix, body.start, body.digits)
+    if any(len(name) > ds.NAME_LIMIT for name in names):
+        raise HTTPException(422, "改名后的名称过长")
+    chosen = {row.id for row in selected}
+    others = {row.stem for row in rows if row.id not in chosen}
+    conflicts = sorted({name for name in names if ds.split_name(name)[0] in others}
+                       | set(ds.colliding_names(names)), key=names.index)
+    if conflicts:
+        return _rename_conflict("新名称与已有素材重名", conflicts)
+    # 先腾出选中行的 stem,避免互换名字时撞 (dataset_id, stem) 唯一约束的中间态
+    for row in selected:
+        row.stem = f"~tmp~{row.id}"
+    await session.flush()
+    for row, name in zip(selected, names):
+        row.name, row.stem = name, ds.split_name(name)[0]
+    await session.commit()
+    return {"affected": len(selected)}
+
+
+@router.post("/datasets/{dataset_id}/samples/batch")
+async def batch_samples(dataset_id: str, body: BatchBody, session: AsyncSession = Depends(get_async_session)):
+    # 全局处理器把 pydantic 校验错误翻成 400;这批语义校验按约定返回 422,所以写在路由里
+    if len(set(body.sample_ids)) != len(body.sample_ids):
+        raise HTTPException(422, "素材选择有重复")
+    if isinstance(body, CaptionEditBatch):
+        if not (body.prefix or body.suffix or body.find or body.replace):
+            raise HTTPException(422, "至少填写前缀、后缀、查找、替换中的一项")
+        if body.replace and not body.find:
+            raise HTTPException(422, "填写替换内容时必须同时填写查找内容")
+    await _dataset(session, dataset_id, lock=True)  # 与上传同序加锁:先数据集行,再素材行
+    rows = await ds.load_samples(session, dataset_id, lock=True)
+    by_id = {row.id: row for row in rows}
+    if any(item not in by_id for item in body.sample_ids):
+        raise HTTPException(422, "素材不属于当前数据集")
+    selected = [by_id[item] for item in body.sample_ids]
+
+    if isinstance(body, RenameBatch):
+        return await _rename(session, rows, selected, body)
+    if isinstance(body, MoveBatch):
+        if body.folder_id:
+            await _folder(session, dataset_id, body.folder_id)
+        for row in selected:
+            row.folder_id = body.folder_id or None
+    elif isinstance(body, DeleteBatch):
+        keep = await ds.referenced_files(session, dataset_id)
+        doomed = [row.file for row in selected if row.file not in keep]
+        for row in selected:
+            await session.delete(row)
+        await session.commit()  # 行先提交,文件后删:提交失败不会留下指向缺失文件的行
+        root = studio.settings().data / "datasets" / dataset_id
+        for file in doomed:
+            (root / file).unlink(missing_ok=True)
+        return {"affected": len(selected)}
+    elif isinstance(body, ReorderBatch):
+        if len(body.sample_ids) != len(rows):
+            raise HTTPException(409, "素材列表已变化,请刷新后重试")
+        for position, row in enumerate(selected):
+            row.position = position
+    else:
+        edits = {"prefix": body.prefix, "suffix": body.suffix, "find": body.find, "replace": body.replace}
+        captions = [ds.edit_caption(row.caption, **edits) for row in selected]
+        if any(len(text) > 8000 for text in captions):
+            raise HTTPException(422, "修改后有描述超过 8000 字")
+        for row, text in zip(selected, captions):
+            row.caption, row.caption_error = text, None
+    await session.commit()
+    return {"affected": len(selected)}

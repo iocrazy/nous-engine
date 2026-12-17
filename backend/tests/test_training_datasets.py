@@ -8,7 +8,7 @@ from PIL import Image
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from src.models.training import TrainingDataset, TrainingSample
+from src.models.training import TrainingDataset, TrainingRun, TrainingSample
 from src.services import training_datasets as ds
 
 from .test_training_studio import setup_trainer
@@ -307,3 +307,202 @@ def test_dhash_pinned_value(tmp_path):
     path = tmp_path / "gradient.png"
     image.save(path)
     assert ds.dhash(path) == "ffffffff00000000"
+
+
+def test_rename_names():
+    assert ds.rename_names(["x.jpg", "y.PNG"], "摄影_", 9, 3) == ["摄影_009.jpg", "摄影_010.PNG"]
+
+
+def test_edit_caption_is_idempotent_for_prefix():
+    assert ds.edit_caption("a cat", prefix="ohwx, ") == "ohwx, a cat"
+    assert ds.edit_caption("ohwx, a cat", prefix="ohwx, ") == "ohwx, a cat"
+    assert ds.edit_caption("a cat", find="cat", replace="dog", suffix=".") == "a dog."
+    assert ds.edit_caption("a dog.", suffix=".") == "a dog."
+
+
+async def seed(client, tmp_path, monkeypatch, count=3, names=None):
+    """建数据集并上传 count 张不同颜色的图,返回 (dataset_id, [sample_id])。"""
+    dataset_id = await make_dataset(client, tmp_path, monkeypatch)
+    ids = []
+    for i in range(count):
+        name = names[i] if names else f"p{i + 1}.png"
+        response = await upload(client, dataset_id, png(f"#{i * 40 + 10:02x}1020"), name=name, caption=f"c{i + 1}")
+        assert response.status_code == 201
+        ids.append(response.json()["id"])
+    return dataset_id, ids
+
+
+async def batch(client, dataset_id, **body):
+    return await client.post(f"{BASE}/{dataset_id}/samples/batch", json=body)
+
+
+async def current(client, dataset_id):
+    return (await client.get(f"{BASE}/{dataset_id}")).json()["samples"]
+
+
+@pytest.mark.asyncio
+async def test_rename_batch_numbers_in_selection_order(db_client, tmp_path, monkeypatch):
+    dataset_id, ids = await seed(db_client, tmp_path, monkeypatch)
+    response = await batch(db_client, dataset_id, action="rename", sample_ids=[ids[1], ids[0]],
+                           prefix="shot_", start=1, digits=2)
+    assert response.status_code == 200 and response.json() == {"affected": 2}
+    by_id = {s["id"]: s["name"] for s in await current(db_client, dataset_id)}
+    assert by_id[ids[1]] == "shot_01.png" and by_id[ids[0]] == "shot_02.png" and by_id[ids[2]] == "p3.png"
+
+
+@pytest.mark.asyncio
+async def test_rename_rejects_path_prefix(db_client, tmp_path, monkeypatch):
+    dataset_id, ids = await seed(db_client, tmp_path, monkeypatch, count=1)
+    for bad in ("a/b", "..", ".x", "a\\b"):
+        response = await batch(db_client, dataset_id, action="rename", sample_ids=ids, prefix=bad)
+        assert response.status_code == 422, bad
+    assert (await current(db_client, dataset_id))[0]["name"] == "p1.png"
+
+
+@pytest.mark.asyncio
+async def test_rename_conflict_changes_nothing(db_client, tmp_path, monkeypatch):
+    dataset_id, ids = await seed(db_client, tmp_path, monkeypatch, names=["p1.png", "p2.png", "p3.png"])
+    before = [(s["id"], s["name"]) for s in await current(db_client, dataset_id)]
+    # 选中前两张改成 p3、p4:p3 与未选中的第三张冲突
+    response = await batch(db_client, dataset_id, action="rename", sample_ids=ids[:2], prefix="p", start=3)
+    assert response.status_code == 409
+    detail = response.json()["detail"]
+    assert detail["conflicts"] == ["p3.png"] and detail["message"]
+    assert [(s["id"], s["name"]) for s in await current(db_client, dataset_id)] == before
+
+
+@pytest.mark.asyncio
+async def test_rename_within_selection_can_swap_names(db_client, tmp_path, monkeypatch):
+    dataset_id, ids = await seed(db_client, tmp_path, monkeypatch, count=2, names=["p1.png", "p2.png"])
+    response = await batch(db_client, dataset_id, action="rename", sample_ids=[ids[1], ids[0]], prefix="p")
+    assert response.status_code == 200
+    by_id = {s["id"]: s["name"] for s in await current(db_client, dataset_id)}
+    assert by_id[ids[1]] == "p1.png" and by_id[ids[0]] == "p2.png"
+
+
+@pytest.mark.asyncio
+async def test_rename_generated_names_and_collision_helper(db_client, tmp_path, monkeypatch):
+    dataset_id, ids = await seed(db_client, tmp_path, monkeypatch, count=2, names=["a.jpg", "b.png"])
+    response = await batch(db_client, dataset_id, action="rename", sample_ids=ids, prefix="p", start=1)
+    assert response.status_code == 200  # p1.jpg / p2.png 不冲突
+    # 编号不同就撞不出来;同 stem 不同扩展名的碰撞靠服务函数识别
+    assert ds.colliding_names(["p1.jpg", "p1.png"]) == ["p1.jpg", "p1.png"]
+    assert ds.colliding_names(["p1.jpg", "p2.png"]) == []
+
+
+@pytest.mark.asyncio
+async def test_move_to_folder_and_back(db_client, tmp_path, monkeypatch):
+    dataset_id, ids = await seed(db_client, tmp_path, monkeypatch, count=2)
+    folder = (await db_client.post(f"{BASE}/{dataset_id}/folders", json={"name": "wide"})).json()["id"]
+    assert (await batch(db_client, dataset_id, action="move", sample_ids=ids, folder_id=folder)).json() == {"affected": 2}
+    assert {s["folder_id"] for s in await current(db_client, dataset_id)} == {folder}
+    assert (await batch(db_client, dataset_id, action="move", sample_ids=ids[:1], folder_id=None)).status_code == 200
+    assert [s["folder_id"] for s in await current(db_client, dataset_id)] == [None, folder]
+    other = (await db_client.post(BASE, json={"name": "别的"})).json()["id"]
+    foreign = (await db_client.post(f"{BASE}/{other}/folders", json={"name": "x"})).json()["id"]
+    assert (await batch(db_client, dataset_id, action="move", sample_ids=ids, folder_id=foreign)).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_delete_keeps_file_referenced_by_run(db_client, db_session, tmp_path, monkeypatch):
+    dataset_id, ids = await seed(db_client, tmp_path, monkeypatch, count=2)
+    before = await current(db_client, dataset_id)
+    kept, gone = before[0], before[1]
+    run = await db_client.post("/api/v1/training/runs", json={
+        "name": "训练", "dataset_id": dataset_id, "sample_ids": [kept["id"]]})
+    assert run.status_code == 202
+    run_id = run.json()["id"]
+    assert (await db_client.post(f"/api/v1/training/runs/{run_id}/cancel")).json()["status"] == "cancelled"
+    snapshot = (await db_session.get(TrainingRun, run_id)).spec["samples"]
+    assert [item["id"] for item in snapshot] == [kept["id"]]
+
+    response = await batch(db_client, dataset_id, action="delete", sample_ids=[kept["id"], gone["id"]])
+    assert response.json() == {"affected": 2}
+    assert await current(db_client, dataset_id) == []
+    assert ds_path(tmp_path, dataset_id, kept["file"]).is_file()
+    assert not ds_path(tmp_path, dataset_id, gone["file"]).exists()
+
+    retried = await db_client.post(f"/api/v1/training/runs/{run_id}/retry")
+    assert retried.status_code == 202
+    db_session.expire_all()
+    assert (await db_session.get(TrainingRun, retried.json()["id"])).spec["samples"] == snapshot
+
+
+@pytest.mark.asyncio
+async def test_delete_unreferenced_removes_file(db_client, tmp_path, monkeypatch):
+    dataset_id, ids = await seed(db_client, tmp_path, monkeypatch, count=2)
+    file = (await current(db_client, dataset_id))[0]["file"]
+    assert ds_path(tmp_path, dataset_id, file).is_file()
+    assert (await batch(db_client, dataset_id, action="delete", sample_ids=ids[:1])).json() == {"affected": 1}
+    assert not ds_path(tmp_path, dataset_id, file).exists()
+    assert [s["id"] for s in await current(db_client, dataset_id)] == ids[1:]
+    # 文件已丢失也能删
+    file = (await current(db_client, dataset_id))[0]["file"]
+    ds_path(tmp_path, dataset_id, file).unlink()
+    assert (await batch(db_client, dataset_id, action="delete", sample_ids=ids[1:])).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_referenced_files_counts_every_run_and_skips_previews(db_client, db_session, tmp_path, monkeypatch):
+    dataset_id = await make_dataset(db_client, tmp_path, monkeypatch)
+    db_session.add_all([
+        TrainingRun(id=uuid4().hex, dataset_id=dataset_id, name="a", status="completed",
+                    spec={"samples": [{"id": "1", "file": "1.png", "name": "n", "caption": ""}]}),
+        TrainingRun(id=uuid4().hex, dataset_id=dataset_id, name="b", status="running",
+                    spec={"samples": [{"id": "2", "file": "2.png", "name": "n", "caption": ""}]}),
+        TrainingRun(id=uuid4().hex, dataset_id=dataset_id, name="c", status="queued", spec={"kind": "preview"}),
+    ])
+    await db_session.commit()
+    assert await ds.referenced_files(db_session, dataset_id) == {"1.png", "2.png"}
+
+
+@pytest.mark.asyncio
+async def test_reorder_requires_full_permutation(db_client, tmp_path, monkeypatch):
+    dataset_id, ids = await seed(db_client, tmp_path, monkeypatch)
+    response = await batch(db_client, dataset_id, action="reorder", sample_ids=[ids[2], ids[0], ids[1]])
+    assert response.status_code == 200 and response.json() == {"affected": 3}
+    assert [s["id"] for s in await current(db_client, dataset_id)] == [ids[2], ids[0], ids[1]]
+    stale = await batch(db_client, dataset_id, action="reorder", sample_ids=[ids[1], ids[0]])
+    assert stale.status_code == 409
+    assert stale.json()["error"]["message"] == "素材列表已变化,请刷新后重试"
+    assert [s["id"] for s in await current(db_client, dataset_id)] == [ids[2], ids[0], ids[1]]
+
+
+@pytest.mark.asyncio
+async def test_caption_edit_applies_and_clears_error(db_client, db_session, tmp_path, monkeypatch):
+    dataset_id, ids = await seed(db_client, tmp_path, monkeypatch, count=2)
+    row = await db_session.get(TrainingSample, ids[0])
+    row.caption_error = "boom"
+    await db_session.commit()
+    response = await batch(db_client, dataset_id, action="caption_edit", sample_ids=ids[:1],
+                           prefix="ohwx, ", find="c1", replace="cat")
+    assert response.json() == {"affected": 1}
+    samples = await current(db_client, dataset_id)
+    assert [s["caption"] for s in samples] == ["ohwx, cat", "c2"]
+    assert [s["caption_error"] for s in samples] == [None, None]
+    for bad in ({}, {"replace": "x"}):
+        assert (await batch(db_client, dataset_id, action="caption_edit", sample_ids=ids, **bad)).status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_caption_edit_too_long_rejects_whole_batch(db_client, tmp_path, monkeypatch):
+    dataset_id, ids = await seed(db_client, tmp_path, monkeypatch, count=2)
+    for sample_id in ids[1:]:
+        long = await db_client.patch(f"{BASE}/{dataset_id}/samples/{sample_id}", json={"caption": "x" * 7900})
+        assert long.status_code == 200
+    response = await batch(db_client, dataset_id, action="caption_edit", sample_ids=ids, suffix="y" * 200)
+    assert response.status_code == 422
+    assert [s["caption"] for s in await current(db_client, dataset_id)] == ["c1", "x" * 7900]
+
+
+@pytest.mark.asyncio
+async def test_batch_rejects_foreign_sample_id(db_client, tmp_path, monkeypatch):
+    dataset_id, ids = await seed(db_client, tmp_path, monkeypatch, count=1)
+    other = (await db_client.post(BASE, json={"name": "别的"})).json()["id"]
+    foreign = (await upload(db_client, other)).json()["id"]
+    for sample_ids in ([foreign], [ids[0], foreign], [ids[0], ids[0]], ["nope"]):
+        response = await batch(db_client, dataset_id, action="delete", sample_ids=sample_ids)
+        assert response.status_code == 422, sample_ids
+    assert len(await current(db_client, dataset_id)) == 1
+    assert len(await current(db_client, other)) == 1
+    assert (await batch(db_client, "0" * 32, action="delete", sample_ids=ids)).status_code == 404
