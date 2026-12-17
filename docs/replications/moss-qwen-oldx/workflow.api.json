@@ -1650,12 +1650,12 @@
   "403": {
     "inputs": {
       "width": [
-        "405",
+        "760",
         0
       ],
       "height": [
-        "405",
-        1
+        "761",
+        0
       ],
       "batch_size": 1
     },
@@ -1703,8 +1703,14 @@
   },
   "405": {
     "inputs": {
-      "aspect_ratio": "16:9 (Widescreen)",
-      "megapixels": 2,
+      "aspect_ratio": [
+        "778",
+        0
+      ],
+      "megapixels": [
+        "775",
+        0
+      ],
       "multiple": 16
     },
     "class_type": "ResolutionSelector",
@@ -3176,6 +3182,72 @@
       ]
     }
   },
+  "758": {
+    "class_type": "GoohaiRatioAndResolution",
+    "_meta": {
+      "title": "MOSS 自定义画幅"
+    },
+    "inputs": {
+      "比例": "自定义宽高",
+      "模式": "总像素",
+      "固定边像素": 1024,
+      "百万像素": 2,
+      "长边最小": 512,
+      "长边最大": 2048,
+      "自定宽度": 1024,
+      "自定高度": 1024,
+      "倍数取整": 32
+    }
+  },
+  "759": {
+    "class_type": "PrimitiveBoolean",
+    "_meta": {
+      "title": "MOSS 使用自定义画幅"
+    },
+    "inputs": {
+      "value": false
+    }
+  },
+  "760": {
+    "class_type": "ComfySwitchNode",
+    "_meta": {
+      "title": "MOSS 输出width"
+    },
+    "inputs": {
+      "switch": [
+        "783",
+        0
+      ],
+      "on_true": [
+        "758",
+        1
+      ],
+      "on_false": [
+        "784",
+        0
+      ]
+    }
+  },
+  "761": {
+    "class_type": "ComfySwitchNode",
+    "_meta": {
+      "title": "MOSS 输出height"
+    },
+    "inputs": {
+      "switch": [
+        "783",
+        0
+      ],
+      "on_true": [
+        "758",
+        2
+      ],
+      "on_false": [
+        "785",
+        0
+      ]
+    }
+  },
   "773": {
     "class_type": "Power Lora Loader (rgthree)",
     "inputs": {
@@ -3186,6 +3258,193 @@
     },
     "_meta": {
       "title": "Qwen 生图 LoRA"
+    }
+  },
+  "774": {
+    "class_type": "PrimitiveString",
+    "_meta": {
+      "title": "MOSS 画幅"
+    },
+    "inputs": {
+      "value": "原始比例"
+    }
+  },
+  "775": {
+    "class_type": "PrimitiveFloat",
+    "_meta": {
+      "title": "MOSS 生成像素（MP）"
+    },
+    "inputs": {
+      "value": 2
+    }
+  },
+  "776": {
+    "class_type": "StringCompare",
+    "_meta": {
+      "title": "跟随原图"
+    },
+    "inputs": {
+      "string_a": [
+        "774",
+        0
+      ],
+      "string_b": "原始比例",
+      "mode": "Equal",
+      "case_sensitive": true
+    }
+  },
+  "777": {
+    "class_type": "RegexReplace",
+    "_meta": {
+      "title": "固定画幅与文生图默认值"
+    },
+    "inputs": {
+      "string": [
+        "774",
+        0
+      ],
+      "regex_pattern": "^(原始比例|自定义宽高)$",
+      "replace": "16:9 (Widescreen)"
+    }
+  },
+  "778": {
+    "class_type": "CR String To Combo",
+    "_meta": {
+      "title": "MOSS 固定画幅"
+    },
+    "inputs": {
+      "text": [
+        "777",
+        0
+      ]
+    }
+  },
+  "779": {
+    "class_type": "GoohaiRatioAndResolution",
+    "_meta": {
+      "title": "从主图和 MP 计算宽高"
+    },
+    "inputs": {
+      "比例": "原始比例",
+      "模式": "总像素",
+      "固定边像素": 1024,
+      "百万像素": [
+        "775",
+        0
+      ],
+      "长边最小": 512,
+      "长边最大": 2048,
+      "自定宽度": 1024,
+      "自定高度": 1024,
+      "倍数取整": 16,
+      "图像": [
+        "54",
+        0
+      ]
+    }
+  },
+  "780": {
+    "class_type": "PrimitiveBoolean",
+    "_meta": {
+      "title": "固定画幅"
+    },
+    "inputs": {
+      "value": false
+    }
+  },
+  "781": {
+    "class_type": "ComfySwitchNode",
+    "_meta": {
+      "title": "仅图片反推跟随原图"
+    },
+    "inputs": {
+      "switch": [
+        "702",
+        0
+      ],
+      "on_true": [
+        "776",
+        0
+      ],
+      "on_false": [
+        "780",
+        0
+      ]
+    }
+  },
+  "782": {
+    "class_type": "StringCompare",
+    "_meta": {
+      "title": "手动宽高"
+    },
+    "inputs": {
+      "string_a": [
+        "774",
+        0
+      ],
+      "string_b": "自定义宽高",
+      "mode": "Equal",
+      "case_sensitive": true
+    }
+  },
+  "783": {
+    "class_type": "ComfySwitchNode",
+    "_meta": {
+      "title": "手动尺寸开关"
+    },
+    "inputs": {
+      "switch": [
+        "759",
+        0
+      ],
+      "on_true": [
+        "759",
+        0
+      ],
+      "on_false": [
+        "782",
+        0
+      ]
+    }
+  },
+  "784": {
+    "class_type": "ComfySwitchNode",
+    "_meta": {
+      "title": "MOSS 宽度"
+    },
+    "inputs": {
+      "switch": [
+        "781",
+        0
+      ],
+      "on_true": [
+        "779",
+        1
+      ],
+      "on_false": [
+        "405",
+        0
+      ]
+    }
+  },
+  "785": {
+    "class_type": "ComfySwitchNode",
+    "_meta": {
+      "title": "MOSS 高度"
+    },
+    "inputs": {
+      "switch": [
+        "781",
+        0
+      ],
+      "on_true": [
+        "779",
+        2
+      ],
+      "on_false": [
+        "405",
+        1
+      ]
     }
   }
 }

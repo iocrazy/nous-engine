@@ -205,3 +205,63 @@ def test_lora_list_is_bound_to_the_power_loader_in_its_branch(key, node, mode):
     assert validate_service_input(SCHEMA, {**payload, "lora_01": "old.safetensors"})
     assert validate_service_input(SCHEMA, {**payload, key: [{"on": "true", "strength": 20}]})
     assert validate_service_input(SCHEMA, {**payload, key: [{**rows[0], "lora": "other/any.safetensors"}]})
+
+
+@pytest.mark.parametrize(("mode", "ratio", "size_node"), [
+    ("reference", "原始比例", "779"),
+    ("text", "原始比例", "405"),
+    ("reference", "16:9 (Widescreen)", "405"),
+    ("reference", "自定义宽高", "758"),
+    ("text", "自定义宽高", "758"),
+])
+def test_moss_resolution_routing(mode, ratio, size_node):
+    graph = deepcopy(WORKFLOW)
+    params = {p.key: p for p in PARAMS}
+    graph["700"]["inputs"]["value"] = mode
+    graph["704"]["inputs"]["value"] = "moss-image"
+    field = params["moss_aspect_ratio"]
+    assert field.default == graph[field.comfy_node_id]["inputs"][field.comfy_input] == "原始比例"
+    assert ratio in SCHEMA["properties"][field.key]["enum"]
+    graph[field.comfy_node_id]["inputs"][field.comfy_input] = ratio
+    active = active_nodes(graph)
+    assert active & {"758", "779", "405"} == {size_node}
+    assert graph["779"]["inputs"]["图像"] == [params["image"].comfy_node_id, 0]
+    assert graph["779"]["inputs"]["倍数取整"] == 16
+    assert graph["779"]["inputs"]["百万像素"] == graph["405"]["inputs"]["megapixels"] == [
+        params["moss_megapixels"].comfy_node_id, 0,
+    ]
+    assert graph["777"]["inputs"]["replace"] == "16:9 (Widescreen)"
+    assert ("54" in active) == (mode == "reference")
+
+
+@pytest.mark.parametrize("has_custom", [True, False])
+def test_moss_ratio_migration_preserves_unrelated_nodes_and_loras(monkeypatch, has_custom):
+    monkeypatch.syspath_prepend(str(PACKAGE))
+    from migrate_loras import migrate_loras
+    from migrate_moss_ratio import migrate_moss_ratio
+
+    graph = deepcopy(WORKFLOW)
+    for node in range(774, 786):
+        del graph[str(node)]
+    graph["405"]["inputs"].update(aspect_ratio="16:9 (Widescreen)", megapixels=2)
+    for i in range(2):
+        graph[str(760 + i)]["inputs"].update(switch=["759", 0], on_false=["405", i])
+    fields = deepcopy(MAPPING["exposed_params"])
+    by_key = {f["key"]: f for f in fields}
+    ratio = by_key["moss_aspect_ratio"]
+    ratio.update(comfy_node_id="405", comfy_input="aspect_ratio", options=ratio["options"][1:-1])
+    by_key["moss_megapixels"].update(comfy_node_id="405", comfy_input="megapixels")
+    if not has_custom:
+        for node in range(758, 762):
+            del graph[str(node)]
+        graph["403"]["inputs"].update(width=["405", 0], height=["405", 1])
+        fields = [f for f in fields if f["comfy_node_id"] not in {"758", "759"}]
+    graph["392"]["inputs"]["model_select"] = "local-model"
+    converted, params = migrate_moss_ratio(graph, fields)
+    assert converted == {**WORKFLOW, "392": graph["392"]}
+    assert params == MAPPING["exposed_params"]
+    migrated, mapped, _ = migrate_loras(converted, params)
+    assert migrated["774"] == converted["774"]
+    assert {p["key"] for p in mapped} == set(by_key)
+    with pytest.raises(ValueError):
+        migrate_moss_ratio(converted, params)

@@ -6,6 +6,7 @@ from copy import deepcopy
 from pathlib import Path
 
 from migrate_loras import BRANCHES, POWER, migrate_loras
+from migrate_moss_ratio import migrate_moss_ratio
 from migrate_model_input import MODEL_OPTIONS, MOSS, TURBO, model_conditions
 
 
@@ -239,6 +240,7 @@ def build(export, canvas):
     active, params, layout = migrate_loras(active, list(fields.values()), layout)
     for param in params:
         model_conditions(param)
+    active, params = migrate_moss_ratio(active, params)
     return dict(sorted(active.items(), key=lambda item: int(item[0]))), {"exposed_params": params}, layout
 
 
