@@ -432,11 +432,12 @@ class ModelManager:
         entry = self._models.get(model_id)
         return entry is not None and entry.adapter.is_loaded
 
-    def get_adapter(self, model_id: str) -> InferenceAdapter | None:
+    def get_adapter(self, model_id: str, *, touch: bool = True) -> InferenceAdapter | None:
         entry = self._models.get(model_id)
         if entry is None:
             return None
-        entry.touch()
+        if touch:
+            entry.touch()
         return entry.adapter
 
     async def get_loaded_adapter(self, model_id: str) -> InferenceAdapter:

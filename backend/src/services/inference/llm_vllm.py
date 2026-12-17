@@ -34,7 +34,7 @@ from src.services.inference._placement import (
     estimate_model_size_gb,
     resolve_launch_placement,
 )
-from src.services.inference.runtime_install import VLLM_RUNTIME
+from src.services.inference.runtime_install import VLLM_RUNTIME, runtime_path
 from src.utils.constants import ALLOWED_LLM_HOSTS
 
 logger = logging.getLogger(__name__)
@@ -305,6 +305,13 @@ class VLLMAdapter(InferenceAdapter):
     infer(req)     → HTTP POST /v1/chat/completions, return InferenceResult
     infer_stream() → SSE stream → yields StreamEvent("delta"|"done")
     """
+
+    tool_calling = True
+    attention_backend = "TORCH_SDPA"
+
+    def _runtime(self) -> tuple[Path, str | None]:
+        runtime = VLLM_RUNTIME.selected_directory()
+        return runtime / VLLM_RUNTIME.executable, runtime.name if runtime.name != "current" else None
 
     runtime_id = "vllm"
     runtime_name = "vLLM"
@@ -579,9 +586,9 @@ class VLLMAdapter(InferenceAdapter):
             model_path = str(self.model_path)  # Try as absolute path
 
         # Build vLLM command
-        runtime = VLLM_RUNTIME.selected_directory()
+        executable, version = self._runtime()
         cmd = [
-            str(runtime / VLLM_RUNTIME.executable), "-m", "vllm.entrypoints.openai.api_server",
+            str(executable), "-m", "vllm.entrypoints.openai.api_server",
             "--model", model_path,
             "--port", str(port),
             "--max-model-len", str(max_model_len),
@@ -638,7 +645,7 @@ class VLLMAdapter(InferenceAdapter):
         # an audio/ASR server does not accept them and would fail to launch,
         # so gate them out.
         _is_pooling = self._vllm_runner == "pooling"
-        if not auto.get("is_audio") and not _is_pooling:
+        if self.tool_calling and not auto.get("is_audio") and not _is_pooling:
             cmd += ["--enable-auto-tool-choice", "--tool-call-parser", "qwen3_xml"]
             logger.info("Enabling tool calling — --enable-auto-tool-choice --tool-call-parser qwen3_xml")
 
@@ -656,8 +663,8 @@ class VLLMAdapter(InferenceAdapter):
         env = dict(os.environ)
         for key in ("PYTHONHOME", "PYTHONPATH"):
             env.pop(key, None)
-        env["VIRTUAL_ENV"] = str(runtime / ".venv")
-        env["PATH"] = f"{runtime / '.venv/bin'}{os.pathsep}{os.environ.get('PATH', os.defpath)}"
+        env["VIRTUAL_ENV"] = str(executable.parent.parent)
+        env["PATH"] = f"{executable.parent}{os.pathsep}{os.environ.get('PATH', os.defpath)}"
         _cache_root = str(Path(settings.LOCAL_MODELS_PATH) / ".cache")
         env["TORCH_HOME"] = str(Path(_cache_root) / "torch")
         env["XDG_CACHE_HOME"] = _cache_root
@@ -666,7 +673,7 @@ class VLLMAdapter(InferenceAdapter):
         # (cuda-toolkit-13-0)才能现编;没 nvcc 时 vLLM EngineCore 初始化直接失败。回退到
         # TORCH_SDPA attention + 关 flashinfer sampler(spike 2f452cf 真机验证 vllm 0.22 可起)。
         # setdefault:装了 nvcc / 想用 flashinfer 的,在 .env 覆盖这俩即可。
-        env.setdefault("VLLM_ATTENTION_BACKEND", "TORCH_SDPA")
+        env.setdefault("VLLM_ATTENTION_BACKEND", self.attention_backend)
         env.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
 
         # 落卡:**永远显式钉 CUDA_VISIBLE_DEVICES**(单卡也钉)。见 _placement 的三条不变式。
@@ -689,7 +696,7 @@ class VLLMAdapter(InferenceAdapter):
             )
         except FileNotFoundError as exc:
             raise RuntimeError("vLLM 独立运行时未安装，请在引擎库的运行时管理中安装") from exc
-        self.runtime_version = runtime.name if runtime.name != "current" else None
+        self.runtime_version = version
         self._managed = True
         # 启动后台抽干线程(daemon),持续读 stdout 进 deque 防 PIPE 填满死锁。
         # 进程退出 → stdout EOF → 线程自然结束。
@@ -1012,3 +1019,25 @@ class VLLMAdapter(InferenceAdapter):
                 )
                 return
         yield StreamEvent(type="done", payload={"usage": last_usage or {}})
+
+
+class WeMMVideoAdapter(VLLMAdapter):
+    """Tencent's patched video processor and Mixed Precision kernels require vLLM 0.31."""
+
+    runtime_id = "wemm-video"
+    runtime_name = "WeMM Video · vLLM"
+    tool_calling = False
+    attention_backend = "FLASH_ATTN"
+
+    def _runtime(self) -> tuple[Path, str]:
+        venv = runtime_path(self.runtime_id) / "v031"
+        executable = venv / "bin/python"
+        if not executable.is_file() or not any(venv.glob("lib/python*/site-packages/vllm/model_executor/models/wemm_omni.py")):
+            raise RuntimeError("请安装 WeMM-Video 专用的 vLLM 0.31.0 环境和官方补丁")
+        return executable, "v0.31.0"
+
+    def _auto_configure(self, device: str | None) -> dict:
+        config = super()._auto_configure(device)
+        # An audio encoder here provides a video soundtrack, not an ASR endpoint.
+        config.update(is_audio=False, is_multimodal=True)
+        return config
