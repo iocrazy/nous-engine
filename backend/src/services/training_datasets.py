@@ -242,7 +242,8 @@ def prune_stale_exports(directory: Path, max_age: float = EXPORT_TMP_MAX_AGE) ->
 
 def _archive_path(folder: str | None, name: str) -> str | None:
     path = f"{folder}/{name}" if folder else name
-    return None if path.startswith("/") or ".." in path.split("/") else path
+    # 反斜杠一律拒绝:解压端可能把它当分隔符,`..\x` 就成了目录穿越
+    return None if path.startswith("/") or "\\" in path or ".." in path.split("/") else path
 
 
 def write_export(target: Path, root: Path, samples: list[TrainingSample], folders: dict[str, str]) -> int:
@@ -257,7 +258,8 @@ def write_export(target: Path, root: Path, samples: list[TrainingSample], folder
             folder = folders.get(row.folder_id) if row.folder_id else None
             name = row.name
             if split_name(name)[1].lower() not in IMAGE_SUFFIXES:
-                name += Path(row.file).suffix
+                suffix = Path(row.file).suffix
+                name = name[: NAME_LIMIT - len(suffix)] + suffix  # 先裁 stem,补上的扩展名不被 255 截掉
             stems = taken.setdefault(folder, set())
             name = unique_name(stems, name)
             path = _archive_path(folder, name)

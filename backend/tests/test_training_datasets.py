@@ -799,3 +799,24 @@ async def test_create_run_keeps_sample_ids_order(db_client, db_session, tmp_path
     assert run.status_code == 202
     spec = (await db_session.get(TrainingRun, run.json()["id"])).spec
     assert [item["id"] for item in spec["samples"]] == order
+
+
+def test_write_export_rejects_backslash_paths(tmp_path):
+    (tmp_path / "x.png").write_bytes(b"1")
+    rows = [TrainingSample(id="1", dataset_id="d", name="..\\..\\x.png", file="x.png", caption="c", folder_id=None),
+            TrainingSample(id="2", dataset_id="d", name="a..b.png", file="x.png", caption="", folder_id=None)]
+    target = tmp_path / "out.zip"
+    assert ds.write_export(target, tmp_path, rows, {}) == 1
+    assert zipfile.ZipFile(target).namelist() == ["a..b.png"]
+
+
+def test_write_export_long_extensionless_name_keeps_suffix(tmp_path):
+    (tmp_path / "x.png").write_bytes(b"1")
+    rows = [TrainingSample(id="1", dataset_id="d", name="n" * 255, file="x.png", caption="c", folder_id=None)]
+    target = tmp_path / "out.zip"
+    assert ds.write_export(target, tmp_path, rows, {}) == 1
+    names = zipfile.ZipFile(target).namelist()
+    image = next(name for name in names if not name.endswith(".txt"))
+    caption = next(name for name in names if name.endswith(".txt"))
+    assert image.endswith(".png") and len(image) <= 255
+    assert ds.split_name(caption)[0] == ds.split_name(image)[0]
