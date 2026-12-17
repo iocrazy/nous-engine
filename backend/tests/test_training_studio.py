@@ -12,7 +12,7 @@ import pytest
 from PIL import Image
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from src.api.routes import training
+from src.api.routes import training, training_datasets
 from src.services import training_models as models
 from src.services import training_studio as studio
 from src.services.training_preview import validate_lora_targets
@@ -163,7 +163,7 @@ async def test_caption_keeps_existing_labels_unless_explicitly_overwritten(db_cl
     dataset_id, sample_id = await create_sample(db_client)
     model = AsyncMock(return_value={"text": "新描述"})
     monkeypatch.setenv("NOUS_TRAINING_CAPTION_MODEL", "vision-test")
-    monkeypatch.setattr(training, "call_vllm", model)
+    monkeypatch.setattr(training_datasets, "call_vllm", model)
     path = f"/api/v1/training/datasets/{dataset_id}/samples/{sample_id}/caption"
     assert (await db_client.post(path, json={"instruction": "描述画面"})).json() == {"state": "skipped"}
     model.assert_not_awaited()

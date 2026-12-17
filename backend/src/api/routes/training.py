@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-import base64
 import hashlib
 import os
 import shutil
-from io import BytesIO
 from tempfile import NamedTemporaryFile
 from pathlib import Path
 from typing import Literal
@@ -12,38 +10,23 @@ from uuid import uuid4
 
 import httpx
 from anyio import to_thread
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
-from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.deps_admin import require_admin
-from src.api.routes.understand import call_vllm
+from src.api.routes.training_datasets import Named, _dataset
 from src.models.database import get_async_session
-from src.models.training import TrainingDataset, TrainingDownload, TrainingRun
+from src.models.training import TrainingDownload, TrainingRun
+from src.services import training_datasets as ds
 from src.services import training_models as models
 from src.services import training_studio as studio
 from src.services.comfy.client import ComfyError
 from src.services.comfy.lora_options import lora_files
 
 router = APIRouter(prefix="/api/v1/training", dependencies=[Depends(require_admin)])
-MAX_IMAGE_BYTES = 24 * 1024 ** 2
-FORMATS = {"JPEG": ("jpg", "image/jpeg"), "PNG": ("png", "image/png"), "WEBP": ("webp", "image/webp")}
-
-
-class Named(BaseModel):
-    name: str = Field(min_length=1, max_length=120, pattern=r"\S")
-
-
-class Caption(BaseModel):
-    caption: str = Field(max_length=8000)
-
-
-class CaptionRequest(BaseModel):
-    instruction: str = Field(min_length=1, max_length=1200, pattern=r"\S")
-    overwrite: bool = False
 
 
 class RunInput(Named):
@@ -68,20 +51,6 @@ class PreviewInput(BaseModel):
 
 class PublishInput(BaseModel):
     filename: str = Field(min_length=1, max_length=100, pattern=r"^[\w-]+$")
-
-
-async def _dataset(session: AsyncSession, dataset_id: str, *, lock: bool = False) -> TrainingDataset:
-    value = await session.get(TrainingDataset, dataset_id, with_for_update=lock)
-    if value is None:
-        raise HTTPException(404, "数据集不存在")
-    return value
-
-
-def _sample(dataset: TrainingDataset, sample_id: str) -> dict:
-    for item in dataset.samples:
-        if item["id"] == sample_id:
-            return item
-    raise HTTPException(404, "素材不存在")
 
 
 async def _run(session: AsyncSession, run_id: str, *, lock: bool = False) -> TrainingRun:
@@ -162,141 +131,6 @@ async def stop_model_download(job_id: str, session: AsyncSession = Depends(get_a
     return await to_thread.run_sync(_download_view, job, studio.settings().models)
 
 
-@router.get("/datasets")
-async def list_datasets(session: AsyncSession = Depends(get_async_session)):
-    rows = await session.scalars(select(TrainingDataset).order_by(TrainingDataset.created_at.desc()))
-    return [{"id": row.id, "name": row.name, "count": len(row.samples)} for row in rows]
-
-
-@router.post("/datasets", status_code=201)
-async def create_dataset(body: Named, session: AsyncSession = Depends(get_async_session)):
-    data = TrainingDataset(id=uuid4().hex, name=body.name.strip(), samples=[])
-    session.add(data)
-    await session.commit()
-    return {"id": data.id, "name": data.name, "count": 0}
-
-
-@router.get("/datasets/{dataset_id}")
-async def get_dataset(dataset_id: str, session: AsyncSession = Depends(get_async_session)):
-    data = await _dataset(session, dataset_id)
-    return {"id": data.id, "name": data.name, "samples": data.samples}
-
-
-def _inspect_image(content: bytes) -> tuple[str, str, int, int]:
-    try:
-        with Image.open(BytesIO(content), formats=list(FORMATS)) as image:
-            suffix, media_type = FORMATS[image.format]
-            width, height = image.size
-            if width * height > 48_000_000 or min(width, height) < 32 or getattr(image, "is_animated", False):
-                raise ValueError
-            image.verify()
-            return suffix, media_type, width, height
-    except (UnidentifiedImageError, Image.DecompressionBombError, ValueError, OSError, SyntaxError) as exc:
-        raise HTTPException(422, "仅支持 32 像素以上且不超过 4800 万像素的静态 JPEG、PNG、WebP") from exc
-
-
-@router.post("/datasets/{dataset_id}/samples", status_code=201)
-async def upload_sample(
-    dataset_id: str, file: UploadFile = File(),
-    caption: str = Form(default="", max_length=8000),
-    origin: str = Form(default="upload", pattern=r"^(upload|gallery)$"),
-    session: AsyncSession = Depends(get_async_session),
-):
-    content = await file.read(MAX_IMAGE_BYTES + 1)
-    if len(content) > MAX_IMAGE_BYTES:
-        raise HTTPException(413, "单张素材最大 24 MiB")
-    suffix, media_type, width, height = await to_thread.run_sync(_inspect_image, content)
-    data = await _dataset(session, dataset_id, lock=True)
-    if len(data.samples) >= 2000:
-        raise HTTPException(409, "单个数据集最多存放 2000 张图")
-    sample_id = uuid4().hex
-    entry = {
-        "id": sample_id, "file": f"{sample_id}.{suffix}", "name": Path(file.filename or "image").name[:255],
-        "caption": caption.strip(), "origin": origin, "type": media_type, "width": width, "height": height,
-    }
-    data_root = studio.settings().data
-    target = data_root / "datasets" / dataset_id / entry["file"]
-
-    def save_image():
-        data_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(content)
-
-    try:
-        await to_thread.run_sync(save_image)
-        data.samples = [*data.samples, entry]
-        await session.commit()
-    except Exception:
-        target.unlink(missing_ok=True)
-        raise
-    return entry
-
-
-@router.get("/datasets/{dataset_id}/samples/{sample_id}")
-async def sample_image(dataset_id: str, sample_id: str, session: AsyncSession = Depends(get_async_session)):
-    entry = _sample(await _dataset(session, dataset_id), sample_id)
-    path = studio.settings().data / "datasets" / dataset_id / entry["file"]
-    if not path.is_file():
-        raise HTTPException(404, "素材文件不存在")
-    return FileResponse(path, media_type=entry["type"], headers={"Cache-Control": "private, max-age=3600"})
-
-
-@router.patch("/datasets/{dataset_id}/samples/{sample_id}")
-async def edit_caption(
-    dataset_id: str, sample_id: str, body: Caption, session: AsyncSession = Depends(get_async_session),
-):
-    data = await _dataset(session, dataset_id, lock=True)
-    entry = _sample(data, sample_id)
-    edited = {**entry, "caption": body.caption.strip()}
-    data.samples = [edited if item["id"] == sample_id else item for item in data.samples]
-    await session.commit()
-    return edited
-
-
-@router.get("/caption-model")
-async def read_caption_model():
-    return {"model": os.getenv("NOUS_TRAINING_CAPTION_MODEL")}
-
-
-def _caption_data_uri(path: Path) -> str:
-    with Image.open(path) as image:
-        image = ImageOps.exif_transpose(image).convert("RGB")
-        image.thumbnail((1024, 1024))
-        output = BytesIO()
-        image.save(output, format="JPEG", quality=85)
-    return "data:image/jpeg;base64," + base64.b64encode(output.getvalue()).decode("ascii")
-
-
-@router.post("/datasets/{dataset_id}/samples/{sample_id}/caption")
-async def caption_sample(dataset_id: str, sample_id: str, body: CaptionRequest,
-                         session: AsyncSession = Depends(get_async_session)):
-    model = os.getenv("NOUS_TRAINING_CAPTION_MODEL")
-    if not model:
-        raise HTTPException(409, "尚未配置训练工坊的视觉标注模型")
-    data = await _dataset(session, dataset_id)
-    sample = _sample(data, sample_id)
-    if sample["caption"] and not body.overwrite:
-        return {"state": "skipped"}
-    await session.rollback()
-    path = studio.settings().data / "datasets" / dataset_id / sample["file"]
-    try:
-        image = await to_thread.run_sync(_caption_data_uri, path)
-        result = await call_vllm(image, body.instruction.strip(), model)
-        caption = result["text"].strip()
-    except (OSError, ValueError, KeyError, AttributeError, TypeError, httpx.HTTPError) as exc:
-        raise HTTPException(502, "视觉标注失败") from exc
-    if not caption or len(caption) > 8000:
-        raise HTTPException(502, "视觉模型未返回有效描述")
-    latest = await _dataset(session, dataset_id, lock=True)
-    entry = _sample(latest, sample_id)
-    if entry["caption"] != sample["caption"]:
-        raise HTTPException(409, "素材描述已被编辑")
-    edited = {**entry, "caption": caption, "caption_model": model, "caption_instruction": body.instruction}
-    latest.samples = [edited if item["id"] == sample_id else item for item in latest.samples]
-    await session.commit()
-    return {"state": "saved"}
-
-
 @router.get("/runs")
 async def list_runs(session: AsyncSession = Depends(get_async_session)):
     rows = await session.scalars(select(TrainingRun).order_by(TrainingRun.created_at.desc()).limit(100))
@@ -320,10 +154,10 @@ async def _enqueue(session: AsyncSession, dataset_id: str, name: str, spec: dict
 @router.post("/runs", status_code=202)
 async def create_run(body: RunInput, session: AsyncSession = Depends(get_async_session)):
     data = await _dataset(session, body.dataset_id)
-    by_id = {item["id"]: item for item in data.samples}
+    by_id = {row.id: row for row in await ds.load_samples(session, data.id)}
     if len(set(body.sample_ids)) != len(body.sample_ids) or any(item not in by_id for item in body.sample_ids):
         raise HTTPException(422, "素材选择有重复或不属于当前数据集")
-    samples = [by_id[item] for item in body.sample_ids]
+    samples = [ds.sample_view(by_id[item]) for item in body.sample_ids]
     if not body.allow_blank and any(not item["caption"] for item in samples):
         raise HTTPException(422, "请填写描述或明确允许空描述")
     spec = body.model_dump(exclude={"name", "dataset_id", "sample_ids", "allow_blank"})

@@ -20,6 +20,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from src.api.routes import training as training_routes
+from src.api.routes import training_datasets as training_datasets_routes
 from src.api.routes import understand, generate, tts, engines, audio, voices, openai_compat, ollama_compat, api_gateway as api_gateway_routes, settings, workflows, agents, skills, monitor, node_packages, execution_tasks, apps, logs, context_cache as context_cache_routes, files as files_routes, services as services_routes, workflow_publish as workflow_publish_routes, usage as usage_routes, dashboard as dashboard_routes, api_keys as api_keys_routes, anthropic_compat, observability, image_files as image_files_routes, models as models_routes, predictions as predictions_routes, comfy_templates as comfy_templates_routes, skill_runs as skill_runs_routes, rerank as rerank_routes, shot_boundaries as shot_boundaries_routes
 from src.api.ws_tts import handle_tts_websocket
 from src.services.gpu_monitor import memory_guard_loop
@@ -473,6 +474,13 @@ async def lifespan(app: FastAPI):
         os.environ["NO_PROXY"] = f"{no_proxy},localhost,127.0.0.1" if no_proxy else "localhost,127.0.0.1"
 
     await _connect_and_init_db()
+    try:
+        from src.services.training_datasets import migrate_legacy_samples
+        await migrate_legacy_samples()
+    except Exception:
+        # 素材不可见比起不来更糟:继续抛出,让 deploy 的健康检查拦下。
+        logger.exception("training samples migration failed")
+        raise
     _install_log_handlers()
 
     # GPU 拓扑预热(审查 #17):`nvidia-smi topo -m` / 卡信息各要几十毫秒的同步
@@ -1010,6 +1018,7 @@ def create_app() -> FastAPI:
     app.include_router(rerank_routes.router)
     app.include_router(shot_boundaries_routes.router)
     app.include_router(workflows.router)
+    app.include_router(training_datasets_routes.router)
     app.include_router(training_routes.router)
     app.include_router(agents.router)
     app.include_router(skills.router)
