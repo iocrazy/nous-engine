@@ -106,6 +106,8 @@ extend-exclude = ["src/services/inference/seedvr2_vendor", "src/services/inferen
 "src/api/main.py" = ["E402"]
 "src/api/routes/workflows.py" = ["E402"]
 "src/workers/tts_engines/voxcpm2.py" = ["E402"]
+# TransNetV2 网络定义是上游原文(MIT),子模块不改以便对照上游。
+"src/services/shot_boundary/transnetv2.py" = ["F901"]
 # Tests commonly append fixtures/imports as suites grow (TDD flow), so allow
 # module-level imports after other statements. `conftest.py` additionally needs
 # to set env vars (CUDA_VISIBLE_DEVICES, NOUS_DISABLE_BG_TASKS) before any src
