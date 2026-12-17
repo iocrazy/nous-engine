@@ -370,10 +370,12 @@ SGLANG_RUNTIME = SGLangInstaller()
 SGLANG_OMNI_RUNTIME = SGLangOmniInstaller()
 COMFYUI_RUNTIME = PreparedRuntimeInstaller("comfyui", "ComfyUI", "main.py")
 STRATA_RUNTIME = PreparedRuntimeInstaller("strata", "Strata", "engine/strata")
+# Fish 官方推理服务端(Drama 3 用);由 infra/prepare-fish-speech-runtime.sh 准备。
+FISH_SPEECH_RUNTIME = PreparedRuntimeInstaller("fish-speech", "Fish Speech", "tools/api_server.py")
 INSTALLERS = {
     installer.id: installer
     for installer in (
         BasaltInstaller(), VLLM_RUNTIME, SGLANG_RUNTIME, SGLANG_OMNI_RUNTIME,
-        STRATA_RUNTIME, COMFYUI_RUNTIME,
+        STRATA_RUNTIME, COMFYUI_RUNTIME, FISH_SPEECH_RUNTIME,
     )
 }
