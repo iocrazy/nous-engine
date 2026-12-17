@@ -270,3 +270,41 @@ export function useComfyStyles(pack: string | undefined) {
     retry: false,
   })
 }
+
+export interface ComfySyncState {
+  path: string
+  revision: string
+  fields: string[]
+  automatic: boolean
+  error: string | null
+  history: { at: string; fields: string[] }[]
+}
+
+interface SyncPreview {
+  digest: string
+  fields: Record<string, { title: string; current: unknown; incoming: unknown; blocked?: string }>
+}
+
+const syncUrl = (id: string) => `/api/v1/comfy-templates/${id}/sync`
+
+export function getSyncState(id: string) {
+  return apiFetch<ComfySyncState>(syncUrl(id))
+}
+
+export function listSavedWorkflows(id: string) {
+  return apiFetch<string[]>(syncUrl(id) + '/files')
+}
+
+export function previewSavedWorkflow(id: string, revision: string, path: string) {
+  return apiFetch<SyncPreview>(syncUrl(id), {
+    method: 'POST', body: JSON.stringify({ action: 'preview', revision, path }),
+  })
+}
+
+export type SyncAction = 'apply' | 'bind' | 'disconnect' | 'undo'
+
+export function changeWorkflowSync(id: string, body: {
+  action: SyncAction; revision: string; path: string; fields: string[]; automatic: boolean; digest?: string
+}) {
+  return apiFetch<{ revision: string }>(syncUrl(id), { method: 'POST', body: JSON.stringify(body) })
+}

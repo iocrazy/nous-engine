@@ -311,7 +311,7 @@ export default function ComfyTemplateEditor({ templateId, serviceId, currentMode
     setSaveError(null)
     try {
       const result = await putMapping(idStr, exposedParams, detail?.revision)
-      setDetail(value => value ? { ...value, revision: result.revision } : value)
+      setDetail(value => value ? { ...value, revision: result.revision, exposed_params: exposedParams } : value)
       setSaved(true)
       invalidateService()
     } catch (e) {

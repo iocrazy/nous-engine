@@ -203,6 +203,7 @@ def _start_background_tasks(app, model_mgr):
     bg_tasks: list = []
 
     if not _bg_tasks_disabled:
+        bg_tasks.append(asyncio.create_task(comfy_templates_routes.sync_saved_workflows()))
         from src.services.training_models import download_worker
         from src.services.training_studio import settings as training_settings, training_worker
 

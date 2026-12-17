@@ -12,6 +12,7 @@ Task 6 提供,这里只是把数据形状定下来。`exposed_inputs` 的映射�
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import subprocess
 import time
@@ -31,9 +32,10 @@ from sqlalchemy.orm import undefer
 from src.api.admin_session import is_login_required
 from src.api.deps_admin import require_admin
 from src.api.response_cache import invalidate
-from src.models.comfy_template import ComfyTemplate
-from src.models.database import get_async_session
+from src.models.comfy_template import ComfySync, ComfyTemplate
+from src.models.database import get_async_session, get_session_factory
 from src.models.service_instance import ServiceInstance
+from src.services.comfy import workflow_sync
 from src.services.comfy.client import ComfyError
 from src.services.comfy.client import get_comfy_client as get_client
 from src.services.comfy.lora_options import LORA_LIST, LORA_LIST_TYPE, POWER_LORA_LOADER, lora_files
@@ -994,3 +996,166 @@ async def comfy_styles(pack: str = Query(..., description="风格包名,取自 /
     except (ComfyError, httpx.HTTPError, ValueError) as e:
         raise HTTPException(502, detail=f"ComfyUI sidecar 不可达:{str(e)[:120]}")
     return {"pack": pack, "options": [_style_to_option(i) for i in items if i.get("name")]}
+
+
+async def _unavailable_models(session: AsyncSession, values: dict) -> set[str]:
+    names = {v for k, v in values.items() if k.endswith(".model_select")}
+    if not names:
+        return set()
+    active = await session.scalars(select(ServiceInstance.name).where(
+        ServiceInstance.name.in_(names), ServiceInstance.status == "active", ServiceInstance.category == "llm"
+    ))
+    return names.difference(active)
+
+
+class SyncRequest(BaseModel):
+    revision: datetime
+    action: Literal["preview", "bind", "apply", "disconnect", "undo"]
+    path: str = Field(default="", max_length=512)
+    fields: list[StrictStr] = Field(default_factory=list, max_length=32)
+    digest: str = ""
+    automatic: StrictBool = False
+
+
+@router.get("/{template_id}/sync", dependencies=[Depends(require_admin)])
+async def sync_state(template_id: int, session: AsyncSession = Depends(get_async_session)):
+    tpl, _ = await _get_template_and_service(session, template_id)
+    state = await session.get(ComfySync, template_id)
+    binding = state.binding if state else {}
+    stale = bool(binding and binding["revision"] != tpl.updated_at.timestamp())
+    return {
+        "revision": tpl.updated_at.isoformat(),
+        "path": binding.get("path", ""),
+        "fields": list(binding.get("baseline", {})),
+        "automatic": bool(state and state.enabled and not stale),
+        "error": "模板已修改，请重新预览并绑定" if stale else (state.error if state else None),
+        "history": [] if not state or stale else [
+            {"at": entry["at"], "fields": list(entry["previous"])} for entry in state.history
+        ],
+    }
+
+
+@router.get("/{template_id}/sync/files", dependencies=[Depends(require_admin)])
+async def sync_files(template_id: int, session: AsyncSession = Depends(get_async_session)):
+    await _get_template_and_service(session, template_id)
+    try:
+        return await workflow_sync.read_saved()
+    except ValueError as exc:
+        raise HTTPException(502, str(exc)) from exc
+
+
+@router.post("/{template_id}/sync", dependencies=[Depends(require_admin)])
+async def change_sync(template_id: int, body: SyncRequest, session: AsyncSession = Depends(get_async_session)):
+    canvas = None
+    if body.action in ("preview", "bind", "apply"):
+        try:
+            canvas = await workflow_sync.read_saved(body.path)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+    tpl, svc = await _get_template_and_service(session, template_id, lock=True)
+    _check_revision(tpl, body.revision)
+    state = await session.get(ComfySync, template_id)
+    if state is None:
+        state = ComfySync(template_id=template_id, binding={}, history=[])
+    if state.binding.get("revision") != tpl.updated_at.timestamp():
+        state.history = []
+    if canvas is not None:
+        try:
+            proposal = workflow_sync.inspect_canvas(canvas, tpl.workflow_json, svc.exposed_inputs or [])
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise HTTPException(422, "原画布节点格式无效") from exc
+        incoming = {key: field["incoming"] for key, field in proposal["fields"].items()}
+        unavailable = await _unavailable_models(session, incoming)
+        if body.action == "preview":
+            for field in proposal["fields"].values():
+                if field["input"] == "model_select" and field["incoming"] in unavailable:
+                    field["blocked"] = "该语言模型服务已暂停、下线或不存在"
+            return proposal
+        if body.digest != proposal["digest"]:
+            raise HTTPException(409, "原画布已重新保存，请再次预览")
+        if not body.fields or not set(body.fields) <= proposal["fields"].keys():
+            raise HTTPException(422, "请勾选可同步的输入")
+        values = {key: incoming[key] for key in body.fields}
+        if any(key.endswith(".model_select") and value in unavailable for key, value in values.items()):
+            raise HTTPException(422, "只能同步已启用的语言模型服务")
+        if body.action == "apply":
+            workflow_sync.apply_values(tpl, state, values)
+        state.binding = {"path": body.path, "baseline": values, "structure": proposal["structure"]}
+        state.enabled = body.automatic
+    elif body.action == "undo":
+        if not state.history:
+            raise HTTPException(409, "当前版本没有可撤销的同步")
+        if await _unavailable_models(session, state.history[0]["previous"]):
+            raise HTTPException(409, "历史版本的模型服务不可用，请先恢复该服务")
+        workflow_sync.apply_values(tpl, state, state.history[0]["previous"], undo=True)
+        state.history = state.history[1:]
+        state.enabled = False
+    else:
+        state.binding = {}
+        state.enabled = False
+    tpl.updated_at = datetime.now(timezone.utc)
+    state.binding = {**state.binding, "revision": tpl.updated_at.timestamp()}
+    state.error = None
+    session.add(state)
+    await session.commit()
+    invalidate("services")
+    return {"revision": tpl.updated_at.isoformat()}
+
+
+async def sync_one(session: AsyncSession, template_id: int, binding: dict) -> None:
+    try:
+        canvas = await workflow_sync.read_saved(binding["path"])
+    except ValueError as exc:
+        state = await session.get(ComfySync, template_id, with_for_update=True)
+        if state and state.enabled and state.binding == binding:
+            state.error = str(exc)[:300]
+            await session.commit()
+        return
+    tpl, svc = await _get_template_and_service(session, template_id, lock=True)
+    state = await session.get(ComfySync, template_id)
+    if not state or not state.enabled or state.binding != binding:
+        return
+    try:
+        if tpl.updated_at.timestamp() != binding["revision"]:
+            raise ValueError
+        proposal = workflow_sync.inspect_canvas(canvas, tpl.workflow_json, svc.exposed_inputs or [])
+        if binding["structure"] != proposal["structure"]:
+            raise ValueError
+        values = {key: proposal["fields"][key]["incoming"] for key in binding["baseline"]}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        state.error = "画布结构、模板或可同步字段已变化，自动同步已暂停，请重新预览"
+        state.enabled = False
+        await session.commit()
+        return
+    changed = {key: value for key, value in values.items() if value != binding["baseline"][key]}
+    if await _unavailable_models(session, changed):
+        state.error = "画布中的语言模型服务不可用，自动同步已暂停"
+        state.enabled = False
+        await session.commit()
+        return
+    workflow_sync.apply_values(tpl, state, changed)
+    if changed:
+        state.binding = {**binding, "baseline": values, "revision": tpl.updated_at.timestamp()}
+    await session.commit()
+    if changed:
+        invalidate("services")
+
+
+async def sync_saved_workflows():
+    logger = logging.getLogger(__name__)
+    while True:
+        await asyncio.sleep(10)
+        try:
+            factory = get_session_factory()
+            async with factory() as session:
+                rows = (await session.execute(
+                    select(ComfySync.template_id, ComfySync.binding).where(ComfySync.enabled.is_(True))
+                )).all()
+            for template_id, binding in rows:
+                try:
+                    async with factory() as session:
+                        await sync_one(session, template_id, binding)
+                except Exception:
+                    logger.exception("ComfyUI sync failed for template %s", template_id)
+        except Exception:
+            logger.exception("Cannot list ComfyUI workflow bindings")

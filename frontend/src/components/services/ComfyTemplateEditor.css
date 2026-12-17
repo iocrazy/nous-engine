@@ -89,3 +89,19 @@
 .comfy-draft-flags, .comfy-mode-visibility { display: flex; flex-wrap: wrap; gap: 5px 9px; font-size: 11px; }
 .comfy-draft-flags label, .comfy-mode-visibility label { display: inline-flex; align-items: center; gap: 3px; }
 .comfy-mode-visibility { min-width: 0; border: 1px solid var(--border); border-radius: 5px; padding: 5px; }
+
+.comfy-sync { flex: 1 0 100%; display: grid; gap: 10px; padding: 14px; border: 1px solid var(--border); border-radius: 8px; }
+.comfy-sync fieldset { display: grid; min-width: 0; margin: 0; padding: 0; border: 0; gap: 10px; }
+.comfy-sync-row, .comfy-sync label { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.comfy-sync select { flex: 1; min-width: 0; }
+.comfy-sync :is(select,button) { padding: 7px 10px; background: var(--bg); color: inherit; border: 1px solid var(--border); border-radius: 6px; font: inherit; }
+.comfy-sync :is(button,summary,label) { cursor: pointer; }
+.comfy-sync :disabled { opacity: .55; cursor: default; }
+.comfy-sync :is(small,code,span) { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.comfy-sync summary, .comfy-sync [role='status'] { color: var(--accent); }
+.comfy-sync [role='alert'] { color: var(--error, #ef4444); }
+.comfy-sync-fields { overflow: auto; max-height: 340px; }
+.comfy-sync-fields > div { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; padding: 9px 0; border-bottom: 1px solid var(--border); }
+.comfy-sync-fields details[open] { width: 100%; }
+.comfy-sync-fields details > div { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr)); gap: 10px; padding: 10px 0; }
+.comfy-sync pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 200px; overflow: auto; }
