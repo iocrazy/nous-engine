@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import os
 from io import BytesIO
 from pathlib import Path
@@ -9,10 +10,10 @@ from uuid import uuid4
 import httpx
 from anyio import to_thread
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.deps_admin import require_admin
@@ -30,6 +31,10 @@ FORMATS = {"JPEG": ("jpg", "image/jpeg"), "PNG": ("png", "image/png"), "WEBP": (
 
 class Named(BaseModel):
     name: str = Field(min_length=1, max_length=120, pattern=r"\S")
+
+
+class FolderName(BaseModel):
+    name: str = Field(max_length=120)
 
 
 class Caption(BaseModel):
@@ -90,6 +95,65 @@ async def get_dataset(dataset_id: str, session: AsyncSession = Depends(get_async
     }
 
 
+def _folder_name(value: str) -> str:
+    try:
+        return ds.check_label(value)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+async def _folder(session: AsyncSession, dataset_id: str, folder_id: str) -> TrainingFolder:
+    value = await session.scalar(select(TrainingFolder).where(
+        TrainingFolder.dataset_id == dataset_id, TrainingFolder.id == folder_id))
+    if value is None:
+        raise HTTPException(404, "文件夹不存在")
+    return value
+
+
+async def _name_taken(session: AsyncSession, dataset_id: str, name: str, *, except_id: str | None = None) -> bool:
+    query = select(TrainingFolder.id).where(TrainingFolder.dataset_id == dataset_id, TrainingFolder.name == name)
+    if except_id:
+        query = query.where(TrainingFolder.id != except_id)
+    return await session.scalar(query) is not None
+
+
+@router.post("/datasets/{dataset_id}/folders", status_code=201)
+async def create_folder(dataset_id: str, body: FolderName, session: AsyncSession = Depends(get_async_session)):
+    name = _folder_name(body.name)
+    await _dataset(session, dataset_id, lock=True)  # 串行化 position 与重名检查
+    if await _name_taken(session, dataset_id, name):
+        raise HTTPException(409, "文件夹名已存在")
+    top = await session.scalar(select(func.max(TrainingFolder.position)).where(TrainingFolder.dataset_id == dataset_id))
+    folder = TrainingFolder(id=uuid4().hex, dataset_id=dataset_id, name=name, position=0 if top is None else top + 1)
+    session.add(folder)
+    await session.commit()
+    return {"id": folder.id, "name": folder.name, "count": 0}
+
+
+@router.patch("/datasets/{dataset_id}/folders/{folder_id}")
+async def rename_folder(dataset_id: str, folder_id: str, body: FolderName,
+                        session: AsyncSession = Depends(get_async_session)):
+    name = _folder_name(body.name)
+    await _dataset(session, dataset_id, lock=True)
+    folder = await _folder(session, dataset_id, folder_id)
+    if await _name_taken(session, dataset_id, name, except_id=folder_id):
+        raise HTTPException(409, "文件夹名已存在")
+    folder.name = name
+    await session.commit()
+    count = await session.scalar(select(func.count()).where(TrainingSample.folder_id == folder_id))
+    return {"id": folder.id, "name": folder.name, "count": count}
+
+
+@router.delete("/datasets/{dataset_id}/folders/{folder_id}", status_code=204)
+async def delete_folder(dataset_id: str, folder_id: str, session: AsyncSession = Depends(get_async_session)):
+    await _dataset(session, dataset_id, lock=True)
+    folder = await _folder(session, dataset_id, folder_id)
+    # 素材保留,folder_id 置空(显式写,不依赖库里的外键动作)
+    await session.execute(update(TrainingSample).where(TrainingSample.folder_id == folder_id).values(folder_id=None))
+    await session.delete(folder)
+    await session.commit()
+
+
 def _inspect_image(content: bytes) -> tuple[str, str, int, int]:
     try:
         with Image.open(BytesIO(content), formats=list(FORMATS)) as image:
@@ -108,6 +172,7 @@ async def upload_sample(
     dataset_id: str, file: UploadFile = File(),
     caption: str = Form(default="", max_length=8000),
     origin: str = Form(default="upload", pattern=r"^(upload|gallery)$"),
+    folder_id: str | None = Form(default=None),
     session: AsyncSession = Depends(get_async_session),
 ):
     content = await file.read(MAX_IMAGE_BYTES + 1)
@@ -115,6 +180,22 @@ async def upload_sample(
         raise HTTPException(413, "单张素材最大 24 MiB")
     suffix, media_type, width, height = await to_thread.run_sync(_inspect_image, content)
     await _dataset(session, dataset_id, lock=True)  # 数据集行锁串行化同一数据集的上传(上限与 position)
+    if folder_id:
+        await _folder(session, dataset_id, folder_id)
+    data_root = studio.settings().data
+    digest = await to_thread.run_sync(lambda: hashlib.sha256(content).hexdigest())
+    await ds.ensure_fingerprints(session, dataset_id, data_root / "datasets" / dataset_id)  # 一期遗留素材没有指纹
+    same = (await session.execute(select(TrainingSample.id, TrainingSample.name).where(
+        TrainingSample.dataset_id == dataset_id, TrainingSample.sha256 == digest).limit(1))).first()
+    if same is not None:
+        await session.commit()  # 保住刚补的指纹,同时释放数据集行锁
+        # 全局 HTTPException 处理器会把 detail 压成一句话;这里要保留结构化的 duplicate_of,
+        # 同时带上标准 error 信封,让只认 error.message 的调用方也读得到。
+        message = f"与已有素材「{same.name}」内容相同"
+        return JSONResponse(status_code=409, content={
+            "detail": {"message": message, "duplicate_of": same.id},
+            "error": {"message": message, "type": "invalid_request_error", "code": "duplicate_content"},
+        })
     existing = list(await session.execute(
         select(TrainingSample.stem, TrainingSample.position).where(TrainingSample.dataset_id == dataset_id)))
     if len(existing) >= MAX_SAMPLES:
@@ -125,17 +206,19 @@ async def upload_sample(
         id=sample_id, dataset_id=dataset_id, position=max((r.position for r in existing), default=-1) + 1,
         name=name, stem=ds.split_name(name)[0], file=f"{sample_id}.{suffix}", caption=caption.strip(),
         origin=origin, type=media_type, width=width, height=height, size=len(content),
+        sha256=digest, folder_id=folder_id or None,
     )
-    data_root = studio.settings().data
     target = data_root / "datasets" / dataset_id / row.file
 
     def save_image():
         data_root.mkdir(mode=0o700, parents=True, exist_ok=True)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(content)
+        return ds.fingerprint(target)
 
     try:
-        await to_thread.run_sync(save_image)
+        prints = await to_thread.run_sync(save_image)
+        row.dhash = prints[2] if prints else None
         session.add(row)
         await session.commit()
     except Exception:

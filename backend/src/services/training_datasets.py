@@ -1,10 +1,14 @@
 """训练工坊数据集的纯逻辑:素材视图、唯一显示名、旧 JSON 迁移。"""
 from __future__ import annotations
 
+import hashlib
 import logging
+import re
 from datetime import datetime
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
+from anyio import to_thread
+from PIL import Image, ImageOps
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,6 +17,34 @@ from src.models.training import TrainingDataset, TrainingSample
 
 logger = logging.getLogger(__name__)
 NAME_LIMIT = 255
+SAFE_LABEL = re.compile(r"^(?!\.)[^/\\\x00-\x1f]{1,120}$")
+
+
+def check_label(value: str) -> str:
+    """文件夹名 / 改名前缀:strip 后不得含路径成分,否则导出 ZIP 会写出目录之外。"""
+    value = value.strip()
+    if not SAFE_LABEL.match(value) or ".." in value:
+        raise ValueError("名称不能为空,不能含 / \\ .. 或控制字符,也不能以 . 开头")
+    return value
+
+
+def dhash(path: Path) -> str:
+    with Image.open(path) as image:
+        pixels = list(ImageOps.exif_transpose(image).convert("L").resize((9, 8), Image.Resampling.LANCZOS).getdata())
+    bits = 0
+    for row in range(8):
+        for col in range(8):
+            bits = (bits << 1) | (pixels[row * 9 + col] > pixels[row * 9 + col + 1])
+    return f"{bits:016x}"
+
+
+def fingerprint(path: Path) -> tuple[int, str, str] | None:
+    """(size, sha256, dhash);文件缺失或无法解码 → None。"""
+    try:
+        content = path.read_bytes()
+        return len(content), hashlib.sha256(content).hexdigest(), dhash(path)
+    except (OSError, ValueError, SyntaxError, Image.UnidentifiedImageError, Image.DecompressionBombError):
+        return None
 
 
 def split_name(name: str) -> tuple[str, str]:
@@ -42,6 +74,24 @@ def unique_name(taken_stems: set[str], name: str) -> str:
         if f"{trimmed}{tail}" not in taken_stems:
             return f"{trimmed}{tail}{suffix}"
         n += 1
+
+
+async def ensure_fingerprints(session: AsyncSession, dataset_id: str, root: Path) -> None:
+    """给 sha256 为空的行补 size/sha256/dhash(线程里算,缺文件的跳过)。只 flush 不 commit:
+    调用方可能正持有数据集行锁,提交由调用方决定。"""
+    rows = list(await session.scalars(select(TrainingSample).where(
+        TrainingSample.dataset_id == dataset_id, TrainingSample.sha256.is_(None))))
+    if not rows:
+        return
+    files = [(row, root / row.file) for row in rows]
+
+    def compute():
+        return [fingerprint(path) for _, path in files]
+
+    for (row, _), result in zip(files, await to_thread.run_sync(compute)):
+        if result is not None:
+            row.size, row.sha256, row.dhash = result
+    await session.flush()
 
 
 async def load_samples(session: AsyncSession, dataset_id: str, *, lock: bool = False) -> list[TrainingSample]:
