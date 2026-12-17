@@ -662,3 +662,14 @@ async def test_caption_after_delete_returns_404(db_client, db_session, tmp_path,
     dataset_id, sample_id, path = await caption_setup(db_client, tmp_path, monkeypatch, AsyncMock(side_effect=vanish))
     assert (await db_client.post(path, json={"instruction": "描述"})).status_code == 404
     assert await db_session.scalar(select(TrainingSample).where(TrainingSample.id == sample_id)) is None
+
+
+@pytest.mark.asyncio
+async def test_duplicates_skips_hashed_sample_whose_file_is_gone(db_client, tmp_path, monkeypatch):
+    dataset_id, ids = await seed(db_client, tmp_path, monkeypatch, count=3)
+    assert (await db_client.get(f"{BASE}/{dataset_id}/duplicates")).json() == {"groups": [ids]}
+    lost = (await current(db_client, dataset_id))[2]
+    (tmp_path / "storage" / "datasets" / dataset_id / lost["file"]).unlink()  # 指纹还在库里
+    response = await db_client.get(f"{BASE}/{dataset_id}/duplicates")
+    assert response.status_code == 200
+    assert response.json() == {"groups": [ids[:2]]}

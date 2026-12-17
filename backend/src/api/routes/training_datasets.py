@@ -305,8 +305,10 @@ async def similar_samples(dataset_id: str, session: AsyncSession = Depends(get_a
     await _dataset(session, dataset_id)
     await ds.ensure_fingerprints(session, dataset_id, studio.settings().data / "datasets" / dataset_id)
     await session.commit()  # 补出的指纹要落库
-    rows = await ds.load_samples(session, dataset_id)
-    return {"groups": ds.similar_groups({row.id: row.dhash for row in rows if row.dhash})}
+    rows = [row for row in await ds.load_samples(session, dataset_id) if row.dhash]
+    root = studio.settings().data / "datasets" / dataset_id
+    present = await to_thread.run_sync(lambda: [(root / row.file).is_file() for row in rows])  # 指纹在、文件已丢的跳过
+    return {"groups": ds.similar_groups({row.id: row.dhash for row, ok in zip(rows, present) if ok})}
 
 
 @router.get("/datasets/{dataset_id}/export")

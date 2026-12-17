@@ -223,13 +223,18 @@ def write_export(target: Path, root: Path, samples: list[TrainingSample], folder
         for row in samples:
             path = _archive_path(folders.get(row.folder_id) if row.folder_id else None, row.name)
             source = root / row.file
-            if path is None or not source.is_file():
+            if path is None:
+                logger.warning("export skipped sample %s: unsafe archive path for name %r", row.id, row.name)
+                continue
+            if not source.is_file():
                 continue
             archive.write(source, path)
             written += 1
             if row.caption:
                 caption_path = _archive_path(
                     folders.get(row.folder_id) if row.folder_id else None, split_name(row.name)[0] + ".txt")
-                if caption_path is not None:
+                if caption_path is None:
+                    logger.warning("export skipped caption of sample %s: unsafe archive path", row.id)
+                else:
                     archive.writestr(caption_path, row.caption.encode("utf-8"))
     return written
