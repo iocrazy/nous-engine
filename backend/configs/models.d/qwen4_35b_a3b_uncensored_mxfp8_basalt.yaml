@@ -4,15 +4,15 @@ adapter: src.services.inference.llm_basalt.ManagedBasaltAdapter
 source: KokoAdvice/Qwen4-35B-A3B-Uncensored-MXFP8-Basalt
 paths:
   main: llm/KokoAdvice-Qwen4-35B-A3B-Uncensored-MXFP8-Basalt
-gpu: 1
+gpu: 0
 resident: false
 ttl_seconds: 3600
-vram_mb: 65536
+vram_mb: 40960
 params:
   basalt_url: http://127.0.0.1:18082
-  basalt_instance: qwen4-35b-a3b-mxfp8
+  basalt_instance: qwen4-35b-a3b-mxfp8-gpu0
   basalt_model: qwen4_35b_a3b_uncensored_mxfp8_basalt
-  basalt_gpu: 1
+  basalt_gpu: 0
   max_model_len: 131072
-  vram_reserve_mib: 24576
+  vram_reserve_mib: 6144
   vision: true

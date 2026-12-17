@@ -4,11 +4,11 @@
     {
       "alias": "qwen4_35b_a3b_uncensored_mxfp8_basalt",
       "model": "/media/heygo/storage/models/nous/llm/KokoAdvice-Qwen4-35B-A3B-Uncensored-MXFP8-Basalt/Qwen4-35B-A3B-Uncensored-MXFP8.basalt",
-      "gpu": 1,
+      "gpu": 0,
       "max-context": 131072,
       "kv": "int8",
       "vision": "dynamic",
-      "vram-reserve-mib": 24576
+      "vram-reserve-mib": 6144
     }
   ],
   "server": {
