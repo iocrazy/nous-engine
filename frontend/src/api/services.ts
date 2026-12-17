@@ -52,7 +52,8 @@ export interface ServiceRow {
   name: string
   type: string
   status: ServiceStatus
-  source_type: 'workflow' | 'preset' | 'model' | 'comfy_template'
+  // 'builtin' = 契约写在后端代码里的服务(目前只有 nous-tts-all-in-one)
+  source_type: 'workflow' | 'preset' | 'model' | 'comfy_template' | 'builtin'
   source_id: string | null
   source_name: string | null
   category: ServiceCategory | null

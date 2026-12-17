@@ -598,7 +598,7 @@ export function PlaygroundTab({ svc, initialInputs, onImageModeChange, onImageMo
     // comfy_template:respond-async 提交,后续状态/输出全交给 AsyncRunState 轮询
     // (onDone/onCancel 收尾,见下方渲染)——不落这条同步 try/catch/finally,running
     // 要一直保持到 AsyncRunState 收尾,不能在这里提前 setRunning(false)。
-    if (svc.source_type === 'comfy_template') {
+    if (svc.source_type === 'comfy_template' || svc.source_type === 'builtin') {
       try {
         const prediction = await createPredictionAsync(svc.name, values)
         setAsyncPredictionId(prediction.id)
