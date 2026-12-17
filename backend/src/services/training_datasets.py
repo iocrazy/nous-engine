@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+import time
 import zipfile
 from datetime import datetime
 from pathlib import Path, PurePosixPath
@@ -60,20 +61,22 @@ def sample_view(row: TrainingSample) -> dict:
         "id": row.id, "file": row.file, "name": row.name, "caption": row.caption, "origin": row.origin,
         "type": row.type, "width": row.width, "height": row.height, "folder_id": row.folder_id,
         "position": row.position, "size": row.size, "caption_error": row.caption_error,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
     }
 
 
 def unique_name(taken_stems: set[str], name: str) -> str:
     """显示名在数据集内按 stem 唯一;冲突时在扩展名前加 -2、-3……(总长不超过 255)。"""
+    name = name[:NAME_LIMIT]
     stem, suffix = split_name(name)
     if stem not in taken_stems:
         return name
     n = 2
     while True:
         tail = f"-{n}"
-        trimmed = stem[: NAME_LIMIT - len(suffix) - len(tail)]
+        trimmed = stem[: max(0, NAME_LIMIT - len(suffix) - len(tail))]
         if f"{trimmed}{tail}" not in taken_stems:
-            return f"{trimmed}{tail}{suffix}"
+            return f"{trimmed}{tail}{suffix}"[:NAME_LIMIT]
         n += 1
 
 
@@ -155,30 +158,37 @@ def expand_samples(dataset_id: str, created_at: datetime, samples: list[dict], *
 
 
 async def migrate_legacy_samples() -> int:
-    """把 legacy_samples 非空的数据集搬进 training_samples。幂等,一个数据集一个事务。"""
+    """把 legacy_samples 非空的数据集搬进 training_samples。幂等,一个数据集一个事务。
+
+    单个数据集失败只记日志、回滚该事务(旧 JSON 原样保留,下次启动重试),不影响其余数据集。"""
     moved = 0
     async with get_session_factory()() as session:
         pending = list(await session.scalars(select(TrainingDataset.id)))
     for dataset_id in pending:
         async with get_session_factory()() as session:
-            data = await session.get(TrainingDataset, dataset_id, with_for_update=True)
-            if data is None or not data.legacy_samples:
+            try:
+                data = await session.get(TrainingDataset, dataset_id, with_for_update=True)
+                if data is None or not data.legacy_samples:
+                    await session.rollback()
+                    continue
+                existing = list(await session.execute(
+                    select(TrainingSample.id, TrainingSample.stem).where(TrainingSample.dataset_id == dataset_id)))
+                known_ids = {row.id for row in existing}
+                taken = {row.stem for row in existing}
+                start = (await session.scalar(
+                    select(func.max(TrainingSample.position)).where(TrainingSample.dataset_id == dataset_id)
+                ))
+                fresh = [item for item in data.legacy_samples if item["id"] not in known_ids]
+                rows = expand_samples(dataset_id, data.created_at, fresh, taken=taken,
+                                      start=0 if start is None else start + 1)
+                for row in rows:
+                    session.add(TrainingSample(**row))
+                data.legacy_samples = []
+                await session.commit()
+                moved += len(rows)
+            except Exception:
+                logger.exception("legacy training samples migration failed for dataset %s", dataset_id)
                 await session.rollback()
-                continue
-            existing = list(await session.execute(
-                select(TrainingSample.id, TrainingSample.stem).where(TrainingSample.dataset_id == dataset_id)))
-            known_ids = {row.id for row in existing}
-            taken = {row.stem for row in existing}
-            start = (await session.scalar(
-                select(func.max(TrainingSample.position)).where(TrainingSample.dataset_id == dataset_id)
-            ))
-            fresh = [item for item in data.legacy_samples if item["id"] not in known_ids]
-            for row in expand_samples(dataset_id, data.created_at, fresh, taken=taken,
-                                      start=0 if start is None else start + 1):
-                session.add(TrainingSample(**row))
-                moved += 1
-            data.legacy_samples = []
-            await session.commit()
     if moved:
         logger.info("migrated %d legacy training samples", moved)
     return moved
@@ -211,28 +221,58 @@ def similar_groups(hashes: dict[str, str], threshold: int = SIMILAR_DISTANCE) ->
     return [group for group in groups.values() if len(group) >= 2]
 
 
+IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
+EXPORT_TMP_MAX_AGE = 3600
+
+
+def prune_stale_exports(directory: Path, max_age: float = EXPORT_TMP_MAX_AGE) -> None:
+    """删掉导出临时目录里超过 max_age 秒的 *.zip(进程中途退出留下的);尽力而为,出错忽略。"""
+    now = time.time()
+    try:
+        candidates = list(directory.glob("*.zip"))
+    except OSError:
+        return
+    for path in candidates:
+        try:
+            if now - path.stat().st_mtime > max_age:
+                path.unlink()
+        except OSError:
+            pass
+
+
 def _archive_path(folder: str | None, name: str) -> str | None:
     path = f"{folder}/{name}" if folder else name
-    return None if ".." in path or path.startswith("/") else path
+    return None if path.startswith("/") or ".." in path.split("/") else path
 
 
 def write_export(target: Path, root: Path, samples: list[TrainingSample], folders: dict[str, str]) -> int:
-    """素材 + 同名 .txt 描述写成不压缩 ZIP。磁盘缺文件或路径不安全的跳过;返回写入的图片数。"""
+    """素材 + 同名 .txt 描述写成不压缩 ZIP。磁盘缺文件或路径不安全的跳过;返回写入的图片数。
+
+    显示名不以图片扩展名结尾时补上存储文件的扩展名(.txt 按补后的 stem 配对);
+    同一目录内 stem 撞车的按 unique_name 加后缀,保证包内不重名。"""
     written = 0
+    taken: dict[str | None, set[str]] = {}
     with zipfile.ZipFile(target, "w", zipfile.ZIP_STORED) as archive:
         for row in samples:
-            path = _archive_path(folders.get(row.folder_id) if row.folder_id else None, row.name)
+            folder = folders.get(row.folder_id) if row.folder_id else None
+            name = row.name
+            if split_name(name)[1].lower() not in IMAGE_SUFFIXES:
+                name += Path(row.file).suffix
+            stems = taken.setdefault(folder, set())
+            name = unique_name(stems, name)
+            path = _archive_path(folder, name)
             source = root / row.file
             if path is None:
                 logger.warning("export skipped sample %s: unsafe archive path for name %r", row.id, row.name)
                 continue
             if not source.is_file():
                 continue
+            stem = split_name(name)[0]
+            stems.add(stem)
             archive.write(source, path)
             written += 1
             if row.caption:
-                caption_path = _archive_path(
-                    folders.get(row.folder_id) if row.folder_id else None, split_name(row.name)[0] + ".txt")
+                caption_path = _archive_path(folder, stem + ".txt")
                 if caption_path is None:
                     logger.warning("export skipped caption of sample %s: unsafe archive path", row.id)
                 else:

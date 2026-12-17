@@ -243,7 +243,7 @@ async def edit_caption(
     dataset_id: str, sample_id: str, body: Caption, session: AsyncSession = Depends(get_async_session),
 ):
     row = await _sample(session, dataset_id, sample_id, lock=True)
-    row.caption = body.caption.strip()
+    row.caption, row.caption_error = body.caption.strip(), None
     await session.commit()
     return ds.sample_view(row)
 
@@ -278,7 +278,8 @@ async def caption_sample(dataset_id: str, sample_id: str, body: CaptionRequest,
         image = await to_thread.run_sync(_caption_data_uri, path)
         result = await call_vllm(image, body.instruction.strip(), model)
         caption = result["text"].strip()
-    except (OSError, ValueError, KeyError, AttributeError, TypeError, httpx.HTTPError) as exc:
+    except (OSError, ValueError, KeyError, AttributeError, TypeError, httpx.HTTPError, HTTPException) as exc:
+        # call_vllm 对上游非 200 抛 HTTPException(502),与其它失败一样记进 caption_error
         await _record_caption_failure(session, dataset_id, sample_id, "视觉标注失败")
         raise HTTPException(502, "视觉标注失败") from exc
     if not caption or len(caption) > 8000:
@@ -302,13 +303,14 @@ async def _record_caption_failure(session: AsyncSession, dataset_id: str, sample
 
 @router.get("/datasets/{dataset_id}/duplicates")
 async def similar_samples(dataset_id: str, session: AsyncSession = Depends(get_async_session)):
-    await _dataset(session, dataset_id)
+    await _dataset(session, dataset_id, lock=True)  # 与其它写路径同序:先数据集行锁,再补指纹
     await ds.ensure_fingerprints(session, dataset_id, studio.settings().data / "datasets" / dataset_id)
     await session.commit()  # 补出的指纹要落库
     rows = [row for row in await ds.load_samples(session, dataset_id) if row.dhash]
     root = studio.settings().data / "datasets" / dataset_id
     present = await to_thread.run_sync(lambda: [(root / row.file).is_file() for row in rows])  # 指纹在、文件已丢的跳过
-    return {"groups": ds.similar_groups({row.id: row.dhash for row, ok in zip(rows, present) if ok})}
+    hashes = {row.id: row.dhash for row, ok in zip(rows, present) if ok}
+    return {"groups": await to_thread.run_sync(ds.similar_groups, hashes)}
 
 
 @router.get("/datasets/{dataset_id}/export")
@@ -325,6 +327,7 @@ async def export_dataset(dataset_id: str, session: AsyncSession = Depends(get_as
 
     def build():
         target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        ds.prune_stale_exports(target.parent)
         return ds.write_export(target, data_root / "datasets" / dataset_id, rows, folders)
 
     try:

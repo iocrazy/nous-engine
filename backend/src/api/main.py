@@ -83,6 +83,18 @@ _MICRO_MIGRATIONS: tuple[str, ...] = (
 )
 
 
+async def _run_micro_migrations(conn, statements) -> None:
+    """逐条跑微迁移,每条包在 SAVEPOINT 里:单条失败只回滚它自己,不会把外层事务
+    (连同前面的 create_all)一起打成 aborted。"""
+    from sqlalchemy import text  # noqa: PLC0415
+    for _ddl in statements:
+        try:
+            async with conn.begin_nested():
+                await conn.execute(text(_ddl))
+        except Exception as _e:  # noqa: BLE001 — 微迁移 best-effort
+            logger.warning("micro-migration skipped (%s): %s", _ddl, _e)
+
+
 async def _connect_and_init_db() -> None:
     """建表 + 跑微迁移,带连接重试。lifespan 启动第一步(god-lifespan 拆分,行为不变)。
 
@@ -127,12 +139,7 @@ async def _connect_and_init_db() -> None:
             import src.models.model_runtime_override  # noqa: F401, PLC0415
             async with engine.begin() as conn:
                 await conn.run_sync(Base.metadata.create_all)
-                from sqlalchemy import text  # noqa: PLC0415
-                for _ddl in _MICRO_MIGRATIONS:
-                    try:
-                        await conn.execute(text(_ddl))
-                    except Exception as _e:  # noqa: BLE001 — 微迁移 best-effort
-                        logger.warning("micro-migration skipped (%s): %s", _ddl, _e)
+                await _run_micro_migrations(conn, _MICRO_MIGRATIONS)
             logger.info("Database tables ensured%s", f" (after {attempt} retries)" if attempt else "")
             return
         except Exception as e:
@@ -478,9 +485,9 @@ async def lifespan(app: FastAPI):
         from src.services.training_datasets import migrate_legacy_samples
         await migrate_legacy_samples()
     except Exception:
-        # 素材不可见比起不来更糟:继续抛出,让 deploy 的健康检查拦下。
+        # 单个数据集失败在函数内部记日志并回滚(旧 JSON 原样保留,下次启动重试);
+        # 这里只兜函数整体的意外失败:记日志,不阻断启动。
         logger.exception("training samples migration failed")
-        raise
     _install_log_handlers()
 
     # GPU 拓扑预热(审查 #17):`nvidia-smi topo -m` / 卡信息各要几十毫秒的同步

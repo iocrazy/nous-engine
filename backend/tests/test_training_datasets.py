@@ -673,3 +673,129 @@ async def test_duplicates_skips_hashed_sample_whose_file_is_gone(db_client, tmp_
     response = await db_client.get(f"{BASE}/{dataset_id}/duplicates")
     assert response.status_code == 200
     assert response.json() == {"groups": [ids[:2]]}
+
+
+def test_unique_name_with_extension_longer_than_limit():
+    long_ext = "a." + "y" * 300
+    result = ds.unique_name({"a"}, long_ext)
+    assert len(result) <= ds.NAME_LIMIT and ds.split_name(result)[0] not in {"a"}
+    taken = {"a", ds.split_name(result)[0]}
+    again = ds.unique_name(taken, long_ext)
+    assert len(again) <= ds.NAME_LIMIT and ds.split_name(again)[0] not in taken
+
+
+@pytest.mark.asyncio
+async def test_migrate_one_bad_dataset_does_not_stop_others(db_client, db_session, monkeypatch):
+    monkeypatch.setattr(ds, "get_session_factory", lambda: async_sessionmaker(
+        db_session.bind, expire_on_commit=False,
+    ))
+    good, bad, sample = uuid4().hex, uuid4().hex, uuid4().hex
+    broken = legacy(uuid4().hex)
+    del broken["name"]
+    db_session.add_all([
+        TrainingDataset(id=bad, name="坏", legacy_samples=[broken]),
+        TrainingDataset(id=good, name="好", legacy_samples=[legacy(sample)]),
+    ])
+    await db_session.commit()
+    assert await ds.migrate_legacy_samples() == 1
+    async with async_sessionmaker(db_session.bind)() as check:
+        assert (await check.get(TrainingDataset, good)).legacy_samples == []
+        assert (await check.get(TrainingDataset, bad)).legacy_samples == [broken]
+        ids = list(await check.scalars(select(TrainingSample.id).where(TrainingSample.dataset_id.in_([good, bad]))))
+        assert ids == [sample]
+
+
+@pytest.mark.asyncio
+async def test_micro_migrations_failure_keeps_earlier_work(db_session):
+    from sqlalchemy import text
+
+    from src.api.main import _run_micro_migrations
+    async with db_session.bind.connect() as conn:
+        async with conn.begin():
+            await conn.execute(text("CREATE TEMP TABLE mm_probe (id int)"))
+            await _run_micro_migrations(conn, (
+                "ALTER TABLE no_such_table_xyz ADD COLUMN x int",
+                "ALTER TABLE mm_probe ADD COLUMN y int",
+            ))
+            columns = (await conn.execute(text(
+                "SELECT column_name FROM information_schema.columns WHERE table_name = 'mm_probe' ORDER BY 1"
+            ))).scalars().all()
+        assert columns == ["id", "y"]
+
+
+@pytest.mark.asyncio
+async def test_caption_upstream_http_error_is_recorded(db_client, tmp_path, monkeypatch):
+    from fastapi import HTTPException
+
+    model = AsyncMock(side_effect=HTTPException(502, "upstream said no"))
+    dataset_id, _, path = await caption_setup(db_client, tmp_path, monkeypatch, model)
+    response = await db_client.post(path, json={"instruction": "描述"})
+    assert response.status_code == 502
+    assert response.json()["error"]["message"] == "视觉标注失败"
+    assert (await current(db_client, dataset_id))[0]["caption_error"] == "视觉标注失败"
+
+
+@pytest.mark.asyncio
+async def test_caption_patch_clears_error(db_client, db_session, tmp_path, monkeypatch):
+    dataset_id, ids = await seed(db_client, tmp_path, monkeypatch, count=1)
+    row = await db_session.get(TrainingSample, ids[0])
+    row.caption_error = "boom"
+    await db_session.commit()
+    response = await db_client.patch(f"{BASE}/{dataset_id}/samples/{ids[0]}", json={"caption": "新描述"})
+    assert response.status_code == 200 and response.json()["caption_error"] is None
+    assert (await current(db_client, dataset_id))[0]["caption_error"] is None
+
+
+@pytest.mark.asyncio
+async def test_sample_view_has_created_at(db_client, tmp_path, monkeypatch):
+    dataset_id, _ = await seed(db_client, tmp_path, monkeypatch, count=1)
+    value = (await current(db_client, dataset_id))[0]["created_at"]
+    assert datetime.fromisoformat(value).tzinfo is not None
+
+
+def test_write_export_appends_stored_suffix_and_allows_double_dots(tmp_path):
+    (tmp_path / "x.png").write_bytes(b"1")
+    rows = [TrainingSample(id="1", dataset_id="d", name="gallery-image", file="x.png", caption="c", folder_id=None),
+            TrainingSample(id="2", dataset_id="d", name="a..b.png", file="x.png", caption="", folder_id=None)]
+    target = tmp_path / "out.zip"
+    assert ds.write_export(target, tmp_path, rows, {}) == 2
+    archive = zipfile.ZipFile(target)
+    assert sorted(archive.namelist()) == ["a..b.png", "gallery-image.png", "gallery-image.txt"]
+    assert archive.read("gallery-image.txt").decode() == "c"
+
+
+def test_write_export_keeps_archive_names_unique(tmp_path):
+    (tmp_path / "x.png").write_bytes(b"1")
+    rows = [TrainingSample(id="1", dataset_id="d", name="photo.v2", file="x.png", caption="a", folder_id=None),
+            TrainingSample(id="2", dataset_id="d", name="photo.v2.png", file="x.png", caption="b", folder_id=None)]
+    target = tmp_path / "out.zip"
+    assert ds.write_export(target, tmp_path, rows, {}) == 2
+    names = zipfile.ZipFile(target).namelist()
+    assert len(names) == len(set(names)) == 4
+    assert sorted(names) == ["photo.v2-2.png", "photo.v2-2.txt", "photo.v2.png", "photo.v2.txt"]
+
+
+def test_prune_stale_exports(tmp_path):
+    import os
+    import time
+
+    old, fresh, other = tmp_path / "old.zip", tmp_path / "fresh.zip", tmp_path / "old.txt"
+    for path in (old, fresh, other):
+        path.write_bytes(b"x")
+    stale = time.time() - 2 * 3600
+    os.utime(old, (stale, stale))
+    os.utime(other, (stale, stale))
+    ds.prune_stale_exports(tmp_path)
+    assert not old.exists() and fresh.exists() and other.exists()
+    ds.prune_stale_exports(tmp_path / "missing")  # 目录不存在也不抛
+
+
+@pytest.mark.asyncio
+async def test_create_run_keeps_sample_ids_order(db_client, db_session, tmp_path, monkeypatch):
+    dataset_id, ids = await seed(db_client, tmp_path, monkeypatch, count=3)
+    order = [ids[2], ids[0], ids[1]]
+    run = await db_client.post("/api/v1/training/runs", json={
+        "name": "训练", "dataset_id": dataset_id, "sample_ids": order})
+    assert run.status_code == 202
+    spec = (await db_session.get(TrainingRun, run.json()["id"])).spec
+    assert [item["id"] for item in spec["samples"]] == order

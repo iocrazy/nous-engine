@@ -81,6 +81,11 @@ The UI route `/api-keys` is the React Router path users see; the backend endpoin
   LogsOverlay) regardless of stdout. There is no longer a separate SQLite
   `log_db` — one DB (spec `docs/superpowers/specs/2026-06-10-log-db-merge-into-postgres-design.md`).
   Production stays on journald for raw stdout.
+- 启动时 `main.py::_connect_and_init_db` 的 `_MICRO_MIGRATIONS` **每条各包一个 SAVEPOINT**
+  (`_run_micro_migrations`):单条 DDL 失败只 warn 并回滚它自己,不会把外层事务连同 `create_all` 打成 aborted。
+- 启动时还会跑 `training_datasets.migrate_legacy_samples`(训练素材从数据集行的旧 JSON 列搬进
+  `training_samples`):**逐数据集一个事务**,单个失败只记日志、回滚、旧 JSON 保留、下次启动重试,
+  不阻断启动;搬完 JSON 被清空,回退旧代码会看不到素材。
 
 ## Testing
 
