@@ -1,22 +1,31 @@
 import io
 import json
+import os
+import re
+import shutil
+import sys
+import time
 import zipfile
 from itertools import count
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-from sqlalchemy import text
+from PIL import Image
+from sqlalchemy import text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from src.api.routes import training_datasets as routes
 from src.models.training import TrainingRun, TrainingSample
 from src.services import training_datasets as ds
 from src.services import training_groups as g
+from src.services import training_preview
 from src.services import training_studio as studio
 
 from .test_training_datasets import BASE, png
-from .test_training_studio import run_worker, setup_trainer
+from .test_training_studio import create_sample, run_worker, setup_trainer
 
 _position = count()
 
@@ -630,3 +639,316 @@ async def test_edit_run_executes_with_edit_metadata(db_client, db_session, tmp_p
     assert job["status"] == "completed", job
     metadata = json.loads((config.data / "runs" / run_id / "metadata.json").read_text())
     assert metadata == [{"image": out["file"], "edit_image": [in1["file"], in2["file"]], "prompt": "指令"}]
+
+
+# ---- Task 4: 编辑预览 ----
+
+FAKE_PREVIEW = """
+import json, pathlib, sys
+config = json.loads(pathlib.Path(sys.argv[1]).read_text())
+assert all(pathlib.Path(p).is_file() for p in config["edit_images"])
+output = pathlib.Path(config["output"])
+for name in ("base", "lora"):
+    (output / f"{name}.png").write_bytes(name.encode())
+"""
+
+
+def use_fake_preview(tmp_path, monkeypatch):
+    fake = tmp_path / "fake_preview.py"
+    fake.write_text(FAKE_PREVIEW)
+    monkeypatch.setattr(studio, "PREVIEW_SCRIPT", fake)
+
+
+async def mark_completed(db_session, config, run_id):
+    """把一个排队中的训练 run 直接标成已完成并放一个 checkpoint(只测接口校验时省掉跑 worker)。"""
+    await db_session.execute(update(TrainingRun).where(TrainingRun.id == run_id).values(status="completed"))
+    await db_session.commit()
+    directory = config.data / "runs" / run_id
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "epoch-0.safetensors").write_bytes(b"checkpoint fixture")
+
+
+async def completed_edit_run(client, db_session, tmp_path, monkeypatch):
+    config, dataset_id, out, in1, in2 = await two_slot_group(client, tmp_path, monkeypatch)
+    response = await client.post(RUNS, json={"name": "编辑训练", "dataset_id": dataset_id, "group_keys": ["1"]})
+    run_id = response.json()["id"]
+    await mark_completed(db_session, config, run_id)
+    return config, run_id, in1, in2
+
+
+def preview_body(**extra):
+    return {"checkpoint": "epoch-0.safetensors", "prompt": "把背景换成海边", "seed": 7, **extra}
+
+
+async def upload_inputs(client, run_id, *contents):
+    return await client.post(f"{RUNS}/{run_id}/preview-inputs", files=[
+        ("files", (f"in{i}.png", content, "image/png")) for i, content in enumerate(contents)])
+
+
+async def run_preview(client, db_session, config, monkeypatch, response):
+    assert response.status_code == 202, response.text
+    monkeypatch.setattr(studio, "get_session_factory", lambda: async_sessionmaker(
+        db_session.bind, expire_on_commit=False))
+    preview_id = response.json()["id"]
+    return preview_id, await run_worker(client, config, preview_id)
+
+
+@pytest.mark.asyncio
+async def test_edit_preview_requires_exactly_one_input_source(db_client, db_session, tmp_path, monkeypatch):
+    config, run_id, *_ = await completed_edit_run(db_client, db_session, tmp_path, monkeypatch)
+    token = (await upload_inputs(db_client, run_id, fresh_png())).json()["token"]
+    for body in (preview_body(), preview_body(group="1", inputs_token=token)):
+        response = await db_client.post(f"{RUNS}/{run_id}/preview", json=body)
+        assert response.status_code == 422, body
+        assert response.json()["error"]["message"] == "编辑任务的预览需要选择样本组或上传输入图(二选一)"
+    assert [run["kind"] for run in (await db_client.get(RUNS)).json()] == ["training"]
+
+
+@pytest.mark.asyncio
+async def test_edit_preview_from_snapshot_group(db_client, db_session, tmp_path, monkeypatch):
+    config, dataset_id, out, in1, in2 = await two_slot_group(db_client, tmp_path, monkeypatch)
+    monkeypatch.setattr(studio, "get_session_factory", lambda: async_sessionmaker(
+        db_session.bind, expire_on_commit=False))
+    response = await db_client.post(RUNS, json={"name": "x", "dataset_id": dataset_id, "group_keys": ["1"],
+                                                "epochs": 1})
+    run_id = response.json()["id"]
+    assert (await run_worker(db_client, config, run_id))["status"] == "completed"
+    view = (await db_client.get(f"{RUNS}/{run_id}")).json()
+    assert view["mode"] == "edit" and view["groups"] == ["1"]
+    # 快照之后数据集变了(组 1 的输入被删、再上传一张新的输入 1):预览仍用快照里的那两张
+    await batch(db_client, dataset_id, action="delete", sample_ids=[in1["id"]])
+    await add(db_client, dataset_id, "1_a2.png", 1)
+    use_fake_preview(tmp_path, monkeypatch)
+    preview_id, job = await run_preview(db_client, db_session, config, monkeypatch, await db_client.post(
+        f"{RUNS}/{run_id}/preview", json=preview_body(group="1")))
+    assert job["status"] == "completed", job
+    assert job["mode"] == "image" and job["groups"] == []
+    out = config.data / "runs" / preview_id
+    in1_file, in2_file = in1["file"], in2["file"]
+    config_json = json.loads((out / "preview.json").read_text())
+    assert [Path(p).name for p in config_json["edit_images"]] == [in1_file, in2_file]
+    assert config_json["edit_images"] == [str(config.data / "datasets" / dataset_id / name)
+                                          for name in (in1_file, in2_file)]
+    spec = (await db_session.get(TrainingRun, preview_id)).spec
+    assert spec["edit_images"] == [f"datasets/{dataset_id}/{in1_file}", f"datasets/{dataset_id}/{in2_file}"]
+    assert "group" not in spec and "inputs_token" not in spec
+
+
+@pytest.mark.asyncio
+async def test_edit_preview_unknown_group_is_422(db_client, db_session, tmp_path, monkeypatch):
+    _, run_id, *_ = await completed_edit_run(db_client, db_session, tmp_path, monkeypatch)
+    response = await db_client.post(f"{RUNS}/{run_id}/preview", json=preview_body(group="2"))
+    assert response.status_code == 422
+    assert response.json()["error"]["message"] == "样本组不在该训练任务的快照里"
+
+
+@pytest.mark.asyncio
+async def test_preview_inputs_upload_and_use(db_client, db_session, tmp_path, monkeypatch):
+    config, run_id, *_ = await completed_edit_run(db_client, db_session, tmp_path, monkeypatch)
+    jpeg = io.BytesIO()
+    Image.new("RGB", (48, 48), "#123456").save(jpeg, format="JPEG")
+    first, second = fresh_png(), jpeg.getvalue()
+    response = await upload_inputs(db_client, run_id, first, second)
+    assert response.status_code == 201, response.text
+    token = response.json()["token"]
+    assert re.fullmatch(r"[0-9a-f]{32}", token)
+    directory = config.data / "preview-inputs" / token
+    assert sorted(p.name for p in directory.iterdir()) == ["1.png", "2.jpg"]  # 扩展名按内容判,不按上传名
+    assert (directory / "1.png").read_bytes() == first and (directory / "2.jpg").read_bytes() == second
+
+    missing = await db_client.post(f"{RUNS}/{run_id}/preview", json=preview_body(inputs_token="0" * 32))
+    assert missing.status_code == 404
+    bad = await db_client.post(f"{RUNS}/{run_id}/preview", json=preview_body(inputs_token="../" + "0" * 29))
+    assert bad.status_code == 400
+
+    use_fake_preview(tmp_path, monkeypatch)
+    preview_id, job = await run_preview(db_client, db_session, config, monkeypatch, await db_client.post(
+        f"{RUNS}/{run_id}/preview", json=preview_body(inputs_token=token)))
+    assert job["status"] == "completed", job
+    spec = (await db_session.get(TrainingRun, preview_id)).spec
+    assert spec["edit_images"] == [f"preview-inputs/{token}/1.png", f"preview-inputs/{token}/2.jpg"]
+    config_json = json.loads((config.data / "runs" / preview_id / "preview.json").read_text())
+    assert config_json["edit_images"] == [str(directory / "1.png"), str(directory / "2.jpg")]
+
+
+@pytest.mark.asyncio
+async def test_preview_inputs_pruned_before_run_fails_visibly(db_client, db_session, tmp_path, monkeypatch):
+    config, run_id, *_ = await completed_edit_run(db_client, db_session, tmp_path, monkeypatch)
+    token = (await upload_inputs(db_client, run_id, fresh_png())).json()["token"]
+    response = await db_client.post(f"{RUNS}/{run_id}/preview", json=preview_body(inputs_token=token))
+    shutil.rmtree(config.data / "preview-inputs" / token)  # 排队期间被 24 小时清理删掉
+    use_fake_preview(tmp_path, monkeypatch)
+    _, job = await run_preview(db_client, db_session, config, monkeypatch, response)
+    assert job["status"] == "failed" and job["error"] == "预览输入图不存在"
+
+
+@pytest.mark.asyncio
+async def test_preview_inputs_validation_leaves_nothing(db_client, db_session, tmp_path, monkeypatch):
+    config, run_id, *_ = await completed_edit_run(db_client, db_session, tmp_path, monkeypatch)
+    root = config.data / "preview-inputs"
+    assert (await db_client.post(f"{RUNS}/{run_id}/preview-inputs")).status_code == 422
+    assert (await upload_inputs(db_client, run_id, *[fresh_png() for _ in range(5)])).status_code == 422
+    # 中间一张不是图:整批拒绝,磁盘上不留半个 token 目录
+    response = await db_client.post(f"{RUNS}/{run_id}/preview-inputs", files=[
+        ("files", ("a.png", fresh_png(), "image/png")),
+        ("files", ("b.svg", b"<svg/>", "image/svg+xml")),
+        ("files", ("c.png", fresh_png(), "image/png"))])
+    assert response.status_code == 422
+    assert not root.exists() or list(root.iterdir()) == []
+    unknown = await upload_inputs(db_client, "f" * 32, fresh_png())
+    assert unknown.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_preview_inputs_on_image_run_is_409(db_client, db_session, tmp_path, monkeypatch):
+    config = setup_trainer(tmp_path, monkeypatch)
+    dataset_id, sample_id = await create_sample(db_client)
+    response = await db_client.post(RUNS, json={"name": "x", "dataset_id": dataset_id, "sample_ids": [sample_id]})
+    await mark_completed(db_session, config, response.json()["id"])
+    uploaded = await upload_inputs(db_client, response.json()["id"], fresh_png())
+    assert uploaded.status_code == 409
+    assert not (config.data / "preview-inputs").exists()
+
+
+@pytest.mark.asyncio
+async def test_preview_inputs_prunes_old_tokens(db_client, db_session, tmp_path, monkeypatch):
+    config, run_id, *_ = await completed_edit_run(db_client, db_session, tmp_path, monkeypatch)
+    root = config.data / "preview-inputs"
+    old, fresh = root / ("a" * 32), root / ("b" * 32)
+    for directory in (old, fresh):
+        directory.mkdir(parents=True)
+        (directory / "1.png").write_bytes(fresh_png())
+    stale = time.time() - 25 * 3600
+    os.utime(old, (stale, stale))
+    token = (await upload_inputs(db_client, run_id, fresh_png())).json()["token"]
+    assert sorted(p.name for p in root.iterdir()) == sorted([fresh.name, token])
+
+
+@pytest.mark.asyncio
+async def test_image_preview_rejects_group(db_client, db_session, tmp_path, monkeypatch):
+    config = setup_trainer(tmp_path, monkeypatch)
+    dataset_id, sample_id = await create_sample(db_client)
+    response = await db_client.post(RUNS, json={"name": "x", "dataset_id": dataset_id, "sample_ids": [sample_id]})
+    run_id = response.json()["id"]
+    await mark_completed(db_session, config, run_id)
+    view = (await db_client.get(f"{RUNS}/{run_id}")).json()
+    assert view["mode"] == "image" and view["groups"] == []
+    for extra in ({"group": "1"}, {"inputs_token": "a" * 32}):
+        rejected = await db_client.post(f"{RUNS}/{run_id}/preview", json=preview_body(**extra))
+        assert rejected.status_code == 422, extra
+        assert rejected.json()["error"]["message"] == "普通任务的预览不接受输入图"
+    # 普通预览照旧;preview.json 只多一个空的 edit_images,spec 不变
+    use_fake_preview(tmp_path, monkeypatch)
+    preview_id, job = await run_preview(db_client, db_session, config, monkeypatch, await db_client.post(
+        f"{RUNS}/{run_id}/preview", json=preview_body()))
+    assert job["status"] == "completed", job
+    spec = (await db_session.get(TrainingRun, preview_id)).spec
+    assert set(spec) == {"checkpoint", "prompt", "seed", "size", "steps", "kind", "source_run",
+                         "recipe_revision", "gpu", "model_path"}
+    config_json = json.loads((config.data / "runs" / preview_id / "preview.json").read_text())
+    assert config_json["edit_images"] == []
+    assert list(config_json) == ["prompt", "seed", "size", "steps", "checkpoint", "output", "processor",
+                                 "weights", "edit_images"]
+
+
+def preview_config(tmp_path):
+    config = studio.TrainingConfig(tmp_path / "data", tmp_path / "trainer", tmp_path / "models", "GPU-x")
+    checkpoint = config.data / "runs" / "src" / "epoch-0.safetensors"
+    checkpoint.parent.mkdir(parents=True)
+    checkpoint.write_bytes(b"x")
+    output = config.data / "runs" / "preview"
+    output.mkdir()
+    spec = {"source_run": "src", "checkpoint": "epoch-0.safetensors", "prompt": "p", "seed": 1,
+            "size": 512, "steps": 5}
+    return config, output, spec
+
+
+def test_preview_command_rejects_path_outside_data(tmp_path):
+    config, output, spec = preview_config(tmp_path)
+    (tmp_path / "x.png").write_bytes(fresh_png())
+    with pytest.raises(ValueError, match="预览输入图不存在"):
+        studio.preview_command(config, tmp_path / "model", output, {**spec, "edit_images": ["../x.png"]})
+    assert not (output / "preview.json").exists()
+    for bad in [str(tmp_path / "x.png"), "datasets/missing.png", "datasets"]:
+        (config.data / "datasets").mkdir(exist_ok=True)
+        with pytest.raises(ValueError, match="预览输入图不存在"):
+            studio.preview_command(config, tmp_path / "model", output, {**spec, "edit_images": [bad]})
+
+
+def test_preview_command_rejects_symlink_leaving_data(tmp_path):
+    config, output, spec = preview_config(tmp_path)
+    outside = tmp_path / "secret.png"
+    outside.write_bytes(fresh_png())
+    link = config.data / "preview-inputs" / ("c" * 32) / "1.png"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(outside)
+    with pytest.raises(ValueError, match="预览输入图不存在"):
+        studio.preview_command(config, tmp_path / "model", output, {**spec, "edit_images": [f"preview-inputs/{'c' * 32}/1.png"]})
+    inside = config.data / "datasets" / "d" / "a.png"
+    inside.parent.mkdir(parents=True)
+    inside.write_bytes(fresh_png())
+    command = studio.preview_command(config, tmp_path / "model", output, {**spec, "edit_images": ["datasets/d/a.png"]})
+    assert json.loads(Path(command[-1]).read_text())["edit_images"] == [str(inside.resolve())]
+
+
+def test_preview_script_passes_edit_images_to_both_calls(tmp_path, monkeypatch):
+    """training_preview.main() 只能在训练器 venv 里真跑;这里把 torch / diffsynth / safetensors 换成假模块,
+    只看两次 pipe(...) 收到的参数。"""
+    calls = []
+
+    class Result:
+        def __init__(self, name):
+            self.name = name
+
+        def save(self, path):
+            Path(path).write_bytes(b"png")
+
+    class Pipe:
+        device, torch_dtype, dit = "cuda", "bf16", object()
+
+        @classmethod
+        def from_pretrained(cls, **_kwargs):
+            return cls()
+
+        def lora_loader(self, **_kwargs):
+            return SimpleNamespace(convert_state_dict=lambda state: state)
+
+        def load_lora(self, *_args, **_kwargs):
+            calls.append("load_lora")
+
+        def __call__(self, prompt, **kwargs):
+            calls.append((prompt, kwargs))
+            return Result(prompt)
+
+    pipeline = ModuleType("diffsynth.pipelines.qwen_image_21")
+    pipeline.ModelConfig = lambda path: path
+    pipeline.QwenImage21Pipeline = Pipe
+    safetensors_torch = ModuleType("safetensors.torch")
+    safetensors_torch.load_file = lambda *_args, **_kwargs: {}
+    for name, module in {"torch": SimpleNamespace(bfloat16="bf16"), "diffsynth": ModuleType("diffsynth"),
+                         "diffsynth.pipelines": ModuleType("diffsynth.pipelines"),
+                         "diffsynth.pipelines.qwen_image_21": pipeline,
+                         "safetensors": ModuleType("safetensors"), "safetensors.torch": safetensors_torch}.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setattr(training_preview, "validate_lora_targets", lambda *_args: 1)
+    images = []
+    for index in range(2):
+        path = tmp_path / f"{index}.png"
+        path.write_bytes(fresh_png())
+        images.append(str(path))
+    base = {"output": str(tmp_path), "weights": [], "processor": "p", "checkpoint": "c",
+            "prompt": "改", "seed": 1, "size": 512, "steps": 5}
+    for edit_images in ([], images):
+        calls.clear()
+        config_file = tmp_path / "preview.json"
+        config_file.write_text(json.dumps({**base, "edit_images": edit_images}))
+        monkeypatch.setattr(sys, "argv", ["training_preview.py", str(config_file)])
+        training_preview.main()
+        first, marker, second = calls
+        assert marker == "load_lora" and first == second
+        expected = {"seed": 1, "width": 512, "height": 512, "num_inference_steps": 5}
+        if not edit_images:
+            assert first == ("改", expected)
+        else:
+            assert set(first[1]) == {*expected, "edit_image"}
+            assert [image.filename for image in first[1]["edit_image"]] == images

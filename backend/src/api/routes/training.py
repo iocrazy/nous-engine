@@ -10,14 +10,14 @@ from uuid import uuid4
 
 import httpx
 from anyio import to_thread
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.deps_admin import require_admin
-from src.api.routes.training_datasets import Named, _dataset
+from src.api.routes.training_datasets import MAX_IMAGE_BYTES, Named, _dataset, _inspect_image
 from src.models.database import get_async_session
 from src.models.training import TrainingDownload, TrainingRun
 from src.services import training_datasets as ds
@@ -48,6 +48,8 @@ class PreviewInput(BaseModel):
     seed: int = Field(default=42, ge=0, le=2**32 - 1)
     size: Literal[512, 768, 1024] = 768
     steps: int = Field(default=25, ge=5, le=50)
+    group: str | None = Field(default=None, min_length=1, max_length=255)  # 编辑任务:快照里的组
+    inputs_token: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")  # 编辑任务:上传的输入图
 
 
 class PublishInput(BaseModel):
@@ -71,6 +73,9 @@ def _run_view(run: TrainingRun) -> dict:
         "source_run": run.spec.get("source_run"),
         "checkpoint": run.spec.get("checkpoint"), "prompt": run.spec.get("prompt"), "seed": run.spec.get("seed"),
         "published": run.spec.get("published"),
+        "mode": run.spec.get("mode", "image"),
+        "groups": [sample["group"] for sample in run.spec["samples"]]
+        if run.spec.get("mode") == "edit" and run.spec.get("kind") != "preview" else [],
     }
 
 
@@ -261,12 +266,49 @@ async def start_preview(run_id: str, body: PreviewInput, session: AsyncSession =
     run = await _run(session, run_id)
     if run.status != "completed" or run.spec.get("kind") == "preview":
         raise HTTPException(409, "请选择已完成训练的产物")
-    path = studio.settings().data / "runs" / run_id / body.checkpoint
+    edit = run.spec.get("mode") == "edit"
+    if edit and (body.group is None) == (body.inputs_token is None):
+        raise HTTPException(422, "编辑任务的预览需要选择样本组或上传输入图(二选一)")
+    if not edit and (body.group is not None or body.inputs_token is not None):
+        raise HTTPException(422, "普通任务的预览不接受输入图")
+    data = studio.settings().data
+    path = data / "runs" / run_id / body.checkpoint
     if not path.is_file() or path.is_symlink():
         raise HTTPException(404, "Checkpoint 不存在")
-    return await _enqueue(session, run.dataset_id, f"{run.name[:105]} · 效果预览", {
-        **body.model_dump(), "kind": "preview", "source_run": run_id,
-    })
+    spec = {**body.model_dump(exclude={"group", "inputs_token"}), "kind": "preview", "source_run": run_id}
+    if body.group is not None:
+        # 只认源任务的快照,不看数据集现状:之后改数据集不会改变预览用的输入图
+        sample = next((item for item in run.spec["samples"] if item["group"] == body.group), None)
+        if sample is None:
+            raise HTTPException(422, "样本组不在该训练任务的快照里")
+        spec["edit_images"] = [f"datasets/{run.dataset_id}/{name}" for name in sample["edit_files"]]
+    elif body.inputs_token is not None:
+        images = await to_thread.run_sync(studio.preview_input_paths, data, body.inputs_token)
+        if images is None:
+            raise HTTPException(404, "预览输入图不存在或已过期，请重新上传")
+        spec["edit_images"] = images
+    return await _enqueue(session, run.dataset_id, f"{run.name[:105]} · 效果预览", spec)
+
+
+@router.post("/runs/{run_id}/preview-inputs", status_code=201)
+async def upload_preview_inputs(run_id: str, files: list[UploadFile] | None = File(default=None),
+                                session: AsyncSession = Depends(get_async_session)):
+    files = files or []  # 一张都没给也是 422(必填的 File() 会被全局处理器压成 400)
+    run = await _run(session, run_id)
+    if run.spec.get("mode") != "edit" or run.spec.get("kind") == "preview":
+        raise HTTPException(409, "只有编辑训练任务的预览需要输入图")
+    if not 1 <= len(files) <= 4:
+        raise HTTPException(422, "预览输入图需要 1–4 张")
+    images = []
+    for upload in files:  # 全部校验通过之后才写盘
+        content = await upload.read(MAX_IMAGE_BYTES + 1)
+        if len(content) > MAX_IMAGE_BYTES:
+            raise HTTPException(413, "单张素材最大 24 MiB")
+        suffix = (await to_thread.run_sync(_inspect_image, content))[0]
+        images.append((suffix, content))
+    data = studio.settings().data
+    await to_thread.run_sync(studio.prune_preview_inputs, data)
+    return {"token": await to_thread.run_sync(studio.save_preview_inputs, data, images)}
 
 
 @router.get("/runs/{run_id}/preview/{variant}")
