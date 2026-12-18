@@ -1,5 +1,5 @@
 import type { Dispatch, SetStateAction } from 'react'
-import type { AdvancedState, LaunchParams } from '../launch'
+import { OPTIMIZERS, type AdvancedState, type LaunchParams, type Optimizer } from '../launch'
 
 type Props = {
   params: LaunchParams
@@ -30,6 +30,14 @@ export default function AdvancedParams({ params, setParams, advanced, setAdvance
           step={1} onChange={e => patch({ warm_up_steps: e.target.valueAsNumber })} /></label>
         <label>权重衰减<input type="number" required value={advanced.weight_decay} min={0} max={0.1}
           step="any" onChange={e => patch({ weight_decay: e.target.valueAsNumber })} /></label>
+        <label>优化器<select value={advanced.optimizer}
+          onChange={e => patch({ optimizer: e.target.value as Optimizer })}>
+          {OPTIMIZERS.map(item => <option key={item.value} value={item.value}>{item.label}</option>)}
+        </select></label>
+        <label>数据加载线程数<input type="number" required value={advanced.dataset_num_workers} min={0} max={8}
+          step={1} onChange={e => patch({ dataset_num_workers: e.target.valueAsNumber })} /></label>
+        <label>只保留最近 N 个 checkpoint<input type="number" value={advanced.keep_checkpoints ?? ''} min={1} max={100}
+          step={1} placeholder="全部保留" onChange={e => patch({ keep_checkpoints: blankable(e.target) })} /></label>
       </div>
       <fieldset className="training-resolution">
         <legend>分辨率策略</legend>
@@ -58,8 +66,6 @@ export default function AdvancedParams({ params, setParams, advanced, setAdvance
       </fieldset>
       <label className="training-check"><input type="checkbox" checked={advanced.gradient_checkpointing_offload}
         onChange={e => patch({ gradient_checkpointing_offload: e.target.checked })} />梯度检查点卸载到内存</label>
-      <label className="training-check"><input type="checkbox" checked={advanced.model_cpu_offload}
-        onChange={e => patch({ model_cpu_offload: e.target.checked })} />模型 CPU 卸载（省显存，明显变慢）</label>
     </details>
   )
 }

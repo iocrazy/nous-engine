@@ -103,3 +103,17 @@
 .training-samples-grid td button { padding: 0; border: 0; background: none; cursor: pointer; }
 .training-samples-empty { display: grid; place-items: center; width: 120px; height: 120px; border: 1px dashed var(--border); border-radius: 4px; color: var(--text-muted, inherit); }
 .training-notice { color: var(--text-muted, inherit); }
+.training-runs { display: grid; grid-template-columns: minmax(0, 1fr) minmax(13rem, 18rem); gap: .8rem; align-items: start; }
+.training-hardware dl { font-size: .85rem; }
+.training-hardware-bar { display: grid; grid-template-columns: auto 1fr; gap: .25rem .5rem; font-size: .85rem; }
+.training-hardware-bar span:first-child { color: var(--muted); }
+.training-hardware-bar meter { grid-column: 1 / -1; width: 100%; }
+.training-loss .training-toolbar { margin-bottom: .35rem; }
+.training-loss input[type="range"] { width: 10rem; }
+.training-run-config { display: grid; gap: .5rem; }
+.training-run-config summary { cursor: pointer; }
+.training-config { font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); user-select: text; }
+.training-tester-lora { display: grid; gap: .5rem; border: 1px solid var(--border); border-radius: 6px; padding: .5rem .75rem; }
+@media (max-width: 900px) {
+  .training-runs { grid-template-columns: minmax(0, 1fr); }
+}

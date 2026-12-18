@@ -29,6 +29,7 @@ TRAINER_REVISION = "4f67cdf053341ee19a1995b99f3edce76ec11d1c"
 TRAINER_SCRIPT = "examples/qwen_image_21/model_training/train.py"
 PREVIEW_SCRIPT = Path(__file__).with_name("training_preview.py")
 SAMPLE_SHEET_SCRIPT = Path(__file__).with_name("training_sample_sheet.py")
+ENTRY_SCRIPT = Path(__file__).with_name("training_entry.py")
 ACTIVE = ("preparing", "running", "cancelling")
 ARTIFACT = re.compile(r"(?:step|epoch)-[0-9]+\.safetensors")
 # 样图文件名是前后端契约:底模 base-p{i}.png,LoRA {checkpoint 去掉扩展名}-p{i}.png
@@ -40,6 +41,15 @@ PREVIEW_INPUTS = "preview-inputs"
 PREVIEW_INPUT_TOKEN = re.compile(r"[0-9a-f]{32}")
 PREVIEW_INPUT_FILE = re.compile(r"([1-4])\.(?:png|jpg|webp)")
 PREVIEW_INPUT_TTL = 24 * 3600
+RUN_ID = re.compile(r"[0-9a-f]{32}")
+# 非默认优化器 → 训练器 --customized_optimizer 的类路径(构造参数 lr、weight_decay);adamw 是训练器默认,不加 flag
+OPTIMIZERS = {"adam": "torch.optim.Adam", "sgd": "torch.optim.SGD"}
+LORA_LIBRARY = "qwen2.1"
+# LoRA 库里可被测试器引用的文件名(相对 NOUS_TRAINING_LORA_ROOT):只认 qwen2.1/ 下一层。文件名只要是单个路径分量
+# (不含 / 与 \、不含控制字符、不以 . 开头)即可 —— 括号等标点也行;名字只写进 JSON 配置,不进命令行。另排除:
+# 孤立代理(非 UTF-8 文件名经 surrogateescape 解码而来,JSON 编码会 500)、行/段分隔符与 NEL、双向覆盖/隔离控制符
+_LORA_BANNED = r"/\\\x00-\x1f\x7f\x85\u2028\u2029\u202a-\u202e\u2066-\u2069\ud800-\udfff"
+LORA_FILE = re.compile(rf"qwen2\.1/[^.{_LORA_BANNED}][^{_LORA_BANNED}]*\.safetensors")
 
 
 @dataclass(frozen=True)
@@ -151,6 +161,84 @@ async def preflight(config: TrainingConfig, *, probe_trainer: bool = False) -> d
     }
 
 
+MEMINFO = Path("/proc/meminfo")
+HARDWARE_GPU_FIELDS = (
+    ("name", "name", str), ("temperature_c", "temperature.gpu", int), ("utilization_percent", "utilization.gpu", int),
+    ("power_w", "power.draw", float), ("power_limit_w", "power.limit", float), ("fan_percent", "fan.speed", int),
+    ("memory_used_mib", "memory.used", int), ("memory_total_mib", "memory.total", int),
+)
+
+
+# nvidia-smi 卡在 D 态时(2026-09-02 驱动事故)子进程永远不退:读数走异步子进程不占工作线程,
+# 且同一时刻最多一个在跑 —— 前一个未结束时新的调用直接得到 gpu: None,不叠加进程。
+HARDWARE_WAIT = 10  # 调用方最多等这么久(秒);超时后读数仍在后台,占着「在跑」的名额
+_gpu_reading: asyncio.Task | None = None
+
+
+def _parse_gpu_row(output: str) -> dict | None:
+    try:
+        row = next(csv.reader([output.strip()], skipinitialspace=True))
+        if len(row) != len(HARDWARE_GPU_FIELDS):
+            raise ValueError("nvidia-smi 输出列数不符")
+        return {
+            key: None if value.strip() in ("[N/A]", "N/A", "[Not Supported]") else cast(value.strip())
+            for (key, _, cast), value in zip(HARDWARE_GPU_FIELDS, row)
+        }
+    except (ValueError, StopIteration):
+        return None
+
+
+async def _read_gpu(gpu: str) -> dict | None:
+    try:
+        output = await _read_command(
+            "nvidia-smi", "--id", gpu, "--query-gpu=" + ",".join(field for _, field, _ in HARDWARE_GPU_FIELDS),
+            "--format=csv,noheader,nounits",
+        )
+    except (OSError, ValueError, TimeoutError):
+        return None
+    return _parse_gpu_row(output)
+
+
+async def _hardware_gpu(gpu: str) -> dict | None:
+    global _gpu_reading
+    if not GPU_UUID.fullmatch(gpu):
+        return None
+    loop = asyncio.get_running_loop()
+    if _gpu_reading is not None and not _gpu_reading.done() and _gpu_reading.get_loop() is loop:
+        return None  # 上一次读数还没结束
+    task = _gpu_reading = loop.create_task(_read_gpu(gpu))
+    try:
+        return await asyncio.wait_for(asyncio.shield(task), timeout=HARDWARE_WAIT)
+    except TimeoutError:
+        return None
+
+
+def _hardware_memory() -> dict | None:
+    try:
+        values = {}
+        for line in MEMINFO.read_text().splitlines():
+            key, _, rest = line.partition(":")
+            if key in ("MemTotal", "MemAvailable"):
+                values[key] = int(rest.split()[0])  # kB
+        total, available = values["MemTotal"], values["MemAvailable"]
+    except (OSError, ValueError, IndexError, KeyError):
+        return None
+    return {"used_mib": (total - available) // 1024, "total_mib": total // 1024}
+
+
+async def hardware(config: TrainingConfig) -> dict:
+    """训练卡、CPU、内存的即时读数;读不到的部分为 None,不抛异常。"""
+    try:
+        load = os.getloadavg()[0]
+    except OSError:
+        load = 0.0
+    return {
+        "gpu": await _hardware_gpu(config.gpu),
+        "cpu": {"load_1m": float(load), "cores": os.cpu_count() or 1},
+        "memory": _hardware_memory(),
+    }
+
+
 def weight_paths(model: Path) -> list:
     paths = [[str(model / item) for item in group] for group in WEIGHTS]
     return [paths[0], paths[1], paths[2][0]]
@@ -206,20 +294,94 @@ def _edit_image_paths(config: TrainingConfig, spec: dict) -> list[str]:
     return paths
 
 
-def preview_command(config: TrainingConfig, model: Path, output: Path, spec: dict) -> list[str]:
+def lora_root() -> Path | None:
+    """ComfyUI 的 LoRA 根目录(NOUS_TRAINING_LORA_ROOT,已解析);未配置或不是目录 → None。"""
+    value = os.getenv("NOUS_TRAINING_LORA_ROOT")
+    if not value:
+        return None
+    root = Path(value).expanduser().resolve()
+    return root if root.is_dir() else None
+
+
+def lora_library_file(name: str) -> Path | None:
+    """LoRA 库里的一个文件:名字合规、是常规文件(不是符号链接)、解析后仍在 qwen2.1/ 内;否则 None。"""
+    root = lora_root()
+    if root is None or not LORA_FILE.fullmatch(name):
+        return None
+    path = root / name
+    try:
+        if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root / LORA_LIBRARY):
+            return None
+    except OSError:  # 名字过长(ENAMETOOLONG)等:当作不存在
+        return None
+    return path
+
+
+def lora_library() -> dict:
+    """GET /loras 的内容:qwen2.1/ 下可被测试器引用的常规 .safetensors 文件,按名称排序。"""
+    root = lora_root()
+    if root is None:
+        return {"root_configured": False, "items": []}
+    items = []
+    try:
+        entries = sorted((root / LORA_LIBRARY).iterdir(), key=lambda path: path.name)
+    except OSError:
+        entries = []
+    for path in entries:
+        name = f"{LORA_LIBRARY}/{path.name}"
+        try:
+            if lora_library_file(name) is None:
+                continue
+            stat = path.stat()
+        except OSError:  # 列目录之后被删:跳过
+            continue
+        items.append({"file": name, "size": stat.st_size,
+                      "modified_at": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat()})
+    return {"root_configured": True, "items": items}
+
+
+def _write_preview_config(config: TrainingConfig, model: Path, output: Path, spec: dict,
+                          loras: list[dict]) -> list[str]:
     assert config.trainer is not None
-    checkpoint = config.data / "runs" / spec["source_run"] / spec["checkpoint"]
-    if not checkpoint.is_file() or checkpoint.is_symlink():
-        raise ValueError("选定的 checkpoint 不存在")
     edit_images = _edit_image_paths(config, spec)
     config_file = output / "preview.json"
     config_file.write_text(json.dumps({
         **{key: spec[key] for key in ("prompt", "seed", "size", "steps")},
-        "checkpoint": str(checkpoint), "output": str(output),
+        "loras": loras, "output": str(output),
         "processor": str(model / "processor"), "weights": weight_paths(model),
         "edit_images": edit_images,
     }, ensure_ascii=False), encoding="utf-8")
     return [str(config.trainer / ".venv/bin/python"), str(PREVIEW_SCRIPT), str(config_file)]
+
+
+def preview_command(config: TrainingConfig, model: Path, output: Path, spec: dict) -> list[str]:
+    checkpoint = config.data / "runs" / spec["source_run"] / spec["checkpoint"]
+    if not checkpoint.is_file() or checkpoint.is_symlink():
+        raise ValueError("选定的 checkpoint 不存在")
+    # 旧预览 spec 没有 strength:等价于强度 1
+    return _write_preview_config(config, model, output, spec,
+                                 [{"path": str(checkpoint), "strength": spec.get("strength", 1.0)}])
+
+
+def _test_lora_path(config: TrainingConfig, item: dict) -> Path:
+    """执行时重新解析测试器的一个 LoRA:排队期间文件可能被删或换成符号链接。"""
+    if "file" in item:
+        name, path = item["file"], lora_library_file(item["file"])
+    else:
+        name, path = item["checkpoint"], None
+        if RUN_ID.fullmatch(item["run"]) and ARTIFACT.fullmatch(name):
+            candidate = config.data / "runs" / item["run"] / name
+            if candidate.is_file() and not candidate.is_symlink():
+                path = candidate
+    if path is None:
+        raise ValueError(f"选定的 LoRA 文件不存在:{name}")
+    return path
+
+
+def test_command(config: TrainingConfig, model: Path, output: Path, spec: dict) -> list[str]:
+    loras = [{"path": str(_test_lora_path(config, item)), "strength": item["strength"]} for item in spec["loras"]]
+    return _write_preview_config(config, model, output, spec, loras)
+
 
 
 def sample_images(spec: dict) -> list[str]:
@@ -245,12 +407,21 @@ def samples_command(config: TrainingConfig, model: Path, output: Path, spec: dic
     return [str(config.trainer / ".venv/bin/python"), str(SAMPLE_SHEET_SCRIPT), str(config_file)]
 
 
+def with_trigger(caption: str, trigger: str | None) -> str:
+    """训练描述加触发词前缀:已含该词(大小写敏感的子串)不变,空描述就是触发词本身。"""
+    if not trigger or trigger in caption:
+        return caption
+    return f"{trigger}, {caption}" if caption else trigger
+
+
 def metadata_rows(spec: dict) -> list[dict]:
-    """训练用 metadata.json 的行。没有 mode 键的快照是普通图片 run,行格式与一期逐字节一致。"""
+    """训练用 metadata.json 的行。没有 mode 键的快照是普通图片 run,行格式与一期逐字节一致。
+    触发词只改这里的 prompt,快照里的描述不变。"""
+    trigger = spec.get("trigger")
     if spec.get("mode") == "edit":
-        return [{"image": sample["file"], "edit_image": sample["edit_files"], "prompt": sample["caption"]}
-                for sample in spec["samples"]]
-    return [{"image": sample["file"], "prompt": sample["caption"]} for sample in spec["samples"]]
+        return [{"image": sample["file"], "edit_image": sample["edit_files"],
+                 "prompt": with_trigger(sample["caption"], trigger)} for sample in spec["samples"]]
+    return [{"image": sample["file"], "prompt": with_trigger(sample["caption"], trigger)} for sample in spec["samples"]]
 
 
 def total_steps(spec: dict) -> int:
@@ -258,11 +429,87 @@ def total_steps(spec: dict) -> int:
     return len(spec["samples"]) * spec["repeat"] * spec["epochs"]
 
 
+def live_samples_enabled(spec: dict) -> bool:
+    """训练中样图:训练进程在每次保存 checkpoint 后出图。旧 spec 与 when=after 都是训练完成后另排样图任务。"""
+    return (spec.get("auto_samples") or {}).get("when") == "during"
+
+
+LIVE_SAMPLES_MAX_CHECKPOINTS = 30  # 训练中样图最多出这么多列 checkpoint(不含底模)
+
+
+def live_checkpoint_count(spec: dict) -> int:
+    """训练器将保存的 checkpoint 个数,按算术求,不列名字(步数可能极大)。"""
+    every = spec.get("save_steps") or 0
+    if not every:
+        return spec["epochs"]
+    total = total_steps(spec)
+    return total // every + (1 if total % every else 0)
+
+
+def live_sample_has_base(spec: dict) -> bool:
+    """续训的模型在训练开始时已载入原 checkpoint:那时出的图不是底模,不出 base 列。"""
+    return not spec.get("resume")
+
+
+def live_sample_stems(spec: dict) -> list[str]:
+    """训练中样图的各列:底模(续训没有)+ 训练器将保存的每个 checkpoint(名字按训练器规则由步数推出)。
+    设了 save_steps 只写 step-N,末尾不整除时补一个 step-<总步数>;否则每轮一个 epoch-<i>(从 0 起)。
+    调用方先用 live_checkpoint_count 确认个数在上限内:这里会逐个列出。"""
+    every = spec.get("save_steps") or 0
+    if every:
+        total = total_steps(spec)
+        steps = list(range(every, total + 1, every))
+        if total % every:
+            steps.append(total)
+        names = [f"step-{step}" for step in steps]
+    else:
+        names = [f"epoch-{index}" for index in range(spec["epochs"])]
+    return [*(["base"] if live_sample_has_base(spec) else []), *names]
+
+
+def live_sample_images(spec: dict) -> list[str]:
+    """该训练应有的全部训练中样图文件名;命名同样图任务:<列>-p<提示词序号>.png。"""
+    prompts = spec["auto_samples"]["prompts"]
+    return [f"{stem}-p{index}.png" for stem in live_sample_stems(spec) for index in range(len(prompts))]
+
+
+def _live_edit_images(dataset: Path, spec: dict) -> list[str]:
+    """编辑训练的样图输入:训练快照里所选组的输入图(数据集目录内的绝对路径)。"""
+    group = spec["auto_samples"].get("group")
+    if group is None:
+        return []
+    sample = next((item for item in spec["samples"] if item["group"] == group), None)
+    if sample is None:
+        raise ValueError("样本组不在该训练任务的快照里")
+    root = dataset.resolve()
+    paths = []
+    for name in sample["edit_files"]:
+        path = (root / name).resolve()
+        if not path.is_relative_to(root) or not path.is_file():
+            raise ValueError("样图输入图不存在")
+        paths.append(str(path))
+    return paths
+
+
 def training_command(config: TrainingConfig, model: Path, dataset: Path, directory: Path, spec: dict) -> list[str]:
     assert config.trainer is not None
+    python, script = str(config.trainer / ".venv/bin/python"), str(config.trainer / TRAINER_SCRIPT)
+    arguments = _trainer_arguments(config, model, dataset, directory, spec)
+    if not live_samples_enabled(spec):
+        return [python, script, *arguments]
+    auto = spec["auto_samples"]
+    live = directory / "live_samples.json"
+    live.write_text(json.dumps({
+        **{key: auto[key] for key in ("prompts", "seed", "size", "steps")},
+        "edit_images": _live_edit_images(dataset, spec), "output": str(directory),
+        "base": live_sample_has_base(spec),
+    }, ensure_ascii=False), encoding="utf-8")
+    return [python, str(ENTRY_SCRIPT), str(live), script, *arguments]
+
+
+def _trainer_arguments(config: TrainingConfig, model: Path, dataset: Path, directory: Path, spec: dict) -> list[str]:
     edit = spec.get("mode") == "edit"
     return [
-        str(config.trainer / ".venv/bin/python"), str(config.trainer / TRAINER_SCRIPT),
         "--dataset_base_path", str(dataset), "--dataset_metadata_path", str(directory / "metadata.json"),
         "--data_file_keys", "image,edit_image" if edit else "image", "--model_paths", json.dumps(weight_paths(model)),
         "--processor_path", str(model / "processor"), "--output_path", str(directory),
@@ -282,6 +529,9 @@ def training_command(config: TrainingConfig, model: Path, dataset: Path, directo
         *(["--weight_decay", str(spec["weight_decay"])] if spec.get("weight_decay", 0.01) != 0.01 else []),
         *(["--use_gradient_checkpointing_offload"] if spec.get("gradient_checkpointing_offload") else []),
         *(["--enable_model_cpu_offload"] if spec.get("model_cpu_offload") else []),
+        *(["--customized_optimizer", OPTIMIZERS[spec["optimizer"]]]
+          if spec.get("optimizer", "adamw") != "adamw" else []),
+        *(["--dataset_num_workers", str(spec["dataset_num_workers"])] if spec.get("dataset_num_workers") else []),
         *(["--lora_checkpoint", str(config.data / "runs" / spec["resume"]["run"] / spec["resume"]["checkpoint"])]
           if spec.get("resume") else []),
     ]
@@ -290,6 +540,27 @@ def training_command(config: TrainingConfig, model: Path, dataset: Path, directo
 def artifact_order(name: str) -> tuple[bool, int]:
     """step-* 在前、epoch-* 在后,各自按数字升序;字典序会把 step-1000 排到 step-500 前面。"""
     return name.startswith("epoch"), int(re.search(r"[0-9]+", name)[0])
+
+
+def prune_checkpoints(directory: Path, keep: int) -> list[str]:
+    """只留按 artifact_order 排序的最后 keep 个 checkpoint(必含最终权重),删掉其余并返回被删的文件名。
+    只碰匹配 ARTIFACT 的常规文件(不跟随符号链接);删不掉的只记日志。"""
+    try:
+        found = sorted((path.name for path in directory.iterdir()
+                        if ARTIFACT.fullmatch(path.name) and path.is_file() and not path.is_symlink()),
+                       key=artifact_order)
+    except OSError:
+        logger.exception("Failed to list checkpoints in %s", directory)
+        return []
+    removed = []
+    for name in found[:max(0, len(found) - keep)]:
+        try:
+            (directory / name).unlink()
+        except OSError:
+            logger.exception("Failed to delete checkpoint %s", directory / name)
+            continue
+        removed.append(name)
+    return removed
 
 
 def pick_checkpoints(artifacts: list[str], limit: int = 8) -> list[str]:
@@ -408,12 +679,13 @@ async def _execute(config: TrainingConfig, run: TrainingRun, lease: int) -> None
         if check["gpu_busy"]:
             await _update(run.id, {"status": "queued", "started_at": None}, ("preparing",))
             return
-        dataset = config.data / "datasets" / run.dataset_id
         output = config.data / "runs" / run.id
         output.mkdir(parents=True, exist_ok=False)
         model = Path(check["model_path"])
         if kind == "preview":
             command = preview_command(config, model, output, run.spec)
+        elif kind == "test":
+            command = test_command(config, model, output, run.spec)
         elif kind == "samples":
             command = samples_command(config, model, output, run.spec)
         else:
@@ -424,6 +696,7 @@ async def _execute(config: TrainingConfig, run: TrainingRun, lease: int) -> None
                 source = config.data / "runs" / resume["run"] / resume["checkpoint"]
                 if not source.is_file() or source.is_symlink():
                     raise ValueError("续训所用的 checkpoint 已不存在")
+            dataset = config.data / "datasets" / run.dataset_id  # 只有训练任务属于数据集
             command = training_command(config, model, dataset, output, run.spec)
         if not await _update(run.id, {"status": "running"}, ("preparing",)):
             return
@@ -442,7 +715,7 @@ async def _execute(config: TrainingConfig, run: TrainingRun, lease: int) -> None
                 return
         if process.returncode != 0:
             raise ValueError(f"训练器退出，状态码 {process.returncode}。请查看日志。")
-        if kind == "preview":
+        if kind in ("preview", "test"):
             if not all((output / name).is_file() for name in ("base.png", "lora.png")):
                 raise ValueError("训练器未生成完整的对比样图")
         elif kind == "samples":
@@ -450,8 +723,17 @@ async def _execute(config: TrainingConfig, run: TrainingRun, lease: int) -> None
                 raise ValueError("训练器未生成完整的样图")
         elif not run_metrics(output)["artifacts"]:
             raise ValueError("训练器未产出 checkpoint。请查看日志。")
+        if kind == "training" and run.spec.get("keep_checkpoints"):
+            # 在准备自动样图之前裁剪:样图任务只引用留下来的 checkpoint;裁剪出错不影响训练结果
+            try:
+                removed = prune_checkpoints(output, run.spec["keep_checkpoints"])
+                if removed:
+                    logger.info("Training run %s pruned checkpoints: %s", run.id, ", ".join(removed))
+            except Exception:
+                logger.exception("Failed to prune checkpoints of training run %s", run.id)
         status = "completed"
-        if kind == "training" and run.spec.get("auto_samples"):
+        if kind == "training" and run.spec.get("auto_samples") and not live_samples_enabled(run.spec):
+            # 训练中样图模式已在训练进程里出过图,不再排样图任务。
             # 样图任务在写 completed 之前备好,与 completed 同一事务落库:不会出现「已完成但样图还没排」的间隙
             samples, error = await _prepare_samples(config, run)
     except asyncio.CancelledError:

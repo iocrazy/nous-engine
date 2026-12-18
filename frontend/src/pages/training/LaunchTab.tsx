@@ -121,13 +121,16 @@ export default function LaunchTab({ active, envActive, datasetId, picked, setTab
                 setParams(previous => ({ ...previous, [field.key]: e.target.valueAsNumber }))} /></label>
           ))}
         </div>
+        <label>触发词<input value={advanced.trigger} maxLength={100} placeholder="可不填"
+          onChange={e => setAdvanced(previous => ({ ...previous, trigger: e.target.value }))} />
+          <small>训练时加在每条描述前</small></label>
         <p>{stepsSummary({ count: picked.length, repeat: params.repeat, epochs: params.epochs,
           saveSteps: params.save_steps, accumulation: advanced.gradient_accumulation_steps })}</p>
         <AdvancedParams params={params} setParams={setParams} advanced={advanced} setAdvanced={setAdvanced}
           resolutionProblem={resolutionProblem(advanced, params.max_pixels)} />
         {freeGib !== null && (
           <p>训练卡空闲 {freeGib.toFixed(1)} GiB / 配方下限 {MIN_FREE_GIB} GiB
-            {freeGib < MIN_FREE_GIB && <><br />可开启模型 CPU 卸载，或等待设备空闲；任务会排队等待</>}</p>
+            {freeGib < MIN_FREE_GIB && <><br />可等待设备空闲；任务会排队等待</>}</p>
         )}
         <div className="training-params">
           <label>从已有 LoRA 继续<select value={source?.id ?? ''} onChange={e => { setResumeRunId(e.target.value); setResumeFile('') }}>

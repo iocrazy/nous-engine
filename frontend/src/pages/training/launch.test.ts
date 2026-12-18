@@ -1,15 +1,15 @@
 import { describe, expect, it } from 'vitest'
 import type { GroupRow } from './dataset/groups'
 import {
-  ADVANCED_DEFAULTS, SAMPLE_DEFAULTS, launchBlocked, launchDisabledReason, numbersProblem, paramsProblem, rejectedGroups,
-  resolutionProblem, runBody, sampleProblem,
+  ADVANCED_DEFAULTS, SAMPLE_DEFAULTS, launchBlocked, launchDisabledReason, numbersProblem, optionsProblem, paramsProblem,
+  rejectedGroups, resolutionProblem, runBody, sampleProblem,
 } from './launch'
 import { NousApiError } from '../../api/errors'
 
 const PARAMS = { epochs: 3, repeat: 1, rank: 32, learning_rate: 0.0001, max_pixels: 1048576, save_steps: 0 }
 const NEW_DEFAULTS = {
   gradient_accumulation_steps: 1, warm_up_steps: 5, weight_decay: 0.01,
-  gradient_checkpointing_offload: false, model_cpu_offload: false,
+  gradient_checkpointing_offload: false, optimizer: 'adamw', dataset_num_workers: 0,
 }
 const row = (key: string, problems: string[] = []): GroupRow => ({ key, cells: [[], []], problems })
 
@@ -23,7 +23,8 @@ describe('runBody', () => {
   it('sends the default value of every new field, and no resolution, resume or samples', () => {
     const body = runBody(false, PARAMS, 'job', 'd1', ['a'], false)
     expect(body).toMatchObject(NEW_DEFAULTS)
-    for (const key of ['height', 'width', 'min_pixels', 'resume_run', 'resume_checkpoint', 'auto_samples']) {
+    for (const key of ['height', 'width', 'min_pixels', 'resume_run', 'resume_checkpoint', 'auto_samples',
+      'model_cpu_offload', 'trigger', 'keep_checkpoints']) {
       expect(key in body).toBe(false)
     }
   })
@@ -56,6 +57,14 @@ describe('runBody', () => {
     expect('group' in (plain.auto_samples ?? {})).toBe(false)
     const edit = runBody(true, PARAMS, 'job', 'd1', ['2', '3'], false, ADVANCED_DEFAULTS, null, samples)
     expect(edit.auto_samples).toMatchObject({ group: '2' }) // 9 is no longer picked: falls back to the first
+  })
+
+  it('sends when the samples are rendered: after training by default, or during it', () => {
+    const samples = { ...SAMPLE_DEFAULTS, enabled: true, prompts: ['a cat'] }
+    expect(runBody(false, PARAMS, 'job', 'd1', ['a'], false, ADVANCED_DEFAULTS, null, samples).auto_samples)
+      .toMatchObject({ when: 'after' })
+    expect(runBody(false, PARAMS, 'job', 'd1', ['a'], false, ADVANCED_DEFAULTS, null, { ...samples, when: 'during' })
+      .auto_samples).toMatchObject({ when: 'during' })
   })
 
   it('sends group keys and no sample ids for an edit dataset', () => {
@@ -202,5 +211,38 @@ describe('numbersProblem', () => {
     const problem = paramsProblem({ ...PARAMS, learning_rate: NaN }, ADVANCED_DEFAULTS, null, SAMPLE_DEFAULTS)
     const ready = { canQueue: true, loading: false, count: 2, name: 'job', edit: false, blocked: [] }
     expect(launchDisabledReason({ ...ready, problem })).toBe('学习率未填写')
+  })
+})
+
+describe('optimizer, loader workers, trigger and checkpoint retention', () => {
+  it('sends the chosen optimizer and worker count', () => {
+    const body = runBody(false, PARAMS, 'job', 'd1', ['a'], false,
+      { ...ADVANCED_DEFAULTS, optimizer: 'sgd', dataset_num_workers: 4 })
+    expect(body).toMatchObject({ optimizer: 'sgd', dataset_num_workers: 4 })
+  })
+
+  it('sends a trimmed trigger word only when one is filled in', () => {
+    expect(runBody(false, PARAMS, 'job', 'd1', ['a'], false, { ...ADVANCED_DEFAULTS, trigger: '  ohwx  ' }).trigger)
+      .toBe('ohwx')
+    expect('trigger' in runBody(false, PARAMS, 'job', 'd1', ['a'], false, { ...ADVANCED_DEFAULTS, trigger: '   ' }))
+      .toBe(false)
+  })
+
+  it('sends keep_checkpoints only when set (blank keeps every checkpoint)', () => {
+    expect(runBody(false, PARAMS, 'job', 'd1', ['a'], false, { ...ADVANCED_DEFAULTS, keep_checkpoints: 3 }).keep_checkpoints)
+      .toBe(3)
+    expect(ADVANCED_DEFAULTS.keep_checkpoints).toBeNull()
+  })
+
+  it('names what the server would refuse', () => {
+    expect(optionsProblem(ADVANCED_DEFAULTS)).toBe('')
+    expect(numbersProblem(PARAMS, { ...ADVANCED_DEFAULTS, dataset_num_workers: 9 })).toBe('数据加载线程数须在 0–8 之间')
+    expect(numbersProblem(PARAMS, { ...ADVANCED_DEFAULTS, dataset_num_workers: NaN })).toBe('数据加载线程数未填写')
+    expect(optionsProblem({ ...ADVANCED_DEFAULTS, keep_checkpoints: 0 })).toBe('保留的 checkpoint 数须为 1–100 的整数')
+    expect(optionsProblem({ ...ADVANCED_DEFAULTS, keep_checkpoints: 2.5 })).toBe('保留的 checkpoint 数须为 1–100 的整数')
+    expect(optionsProblem({ ...ADVANCED_DEFAULTS, trigger: 'a'.repeat(101) })).toBe('触发词最多 100 个字符')
+    expect(optionsProblem({ ...ADVANCED_DEFAULTS, trigger: 'a\nb' })).toBe('触发词不能包含换行或控制字符')
+    expect(paramsProblem(PARAMS, { ...ADVANCED_DEFAULTS, keep_checkpoints: 0 }, null, SAMPLE_DEFAULTS))
+      .toBe('保留的 checkpoint 数须为 1–100 的整数')
   })
 })

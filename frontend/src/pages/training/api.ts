@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 import { apiFetch } from '../../api/client'
 
 export const ROOT = '/api/v1/training'
-export const TABS = ['数据集', '模型与目录', '发起训练', '训练记录', '效果预览'] as const
+export const TABS = ['数据集', '模型与目录', '发起训练', '训练记录', '效果预览', 'LoRA 测试'] as const
 export type Tab = typeof TABS[number]
 export const RUN_STATUS: Record<string, string> = {
   queued: '排队中', preparing: '准备数据', running: '训练中', completed: '已完成',
@@ -26,9 +26,16 @@ export type Sample = {
 /** One edit-dataset group as the server derives it; `problems` are ready-to-display reasons. */
 export type Group = { key: string; output: Sample | null; inputs: (Sample | null)[]; problems: string[] }
 export type DatasetDetail = Dataset & { samples: Sample[]; folders: Folder[]; groups?: Group[] }
+/** A LoRA of a test run as the server stored it: a training checkpoint or a library file, with its strength. */
+export type TestLora = { run?: string; checkpoint?: string; file?: string; strength: number }
 export type Run = {
   id: string; name: string; status: string; total_steps: number; error: string | null;
-  started_at: string | null; finished_at: string | null; kind: 'training' | 'preview' | 'samples';
+  started_at: string | null; finished_at: string | null; kind: 'training' | 'preview' | 'samples' | 'test';
+  /** null for test runs, which belong to no dataset. */
+  dataset_id: string | null
+  notes: string | null
+  /** Training runs: the optimizer (null for other kinds); trigger word and checkpoint retention when set. */
+  optimizer: string | null; trigger: string | null; keep_checkpoints: number | null
   checkpoint: string | null; prompt: string | null; seed: number | null; published: string | null;
   /** Preview: the training run it compares; retried training: the run it was retried from. */
   source_run: string | null;
@@ -40,7 +47,16 @@ export type Run = {
   rank: number | null; resume: { run: string; checkpoint: string } | null; samples_run: string | null;
   /** Sample runs: the prompts and the checkpoints (training order) they render. */
   prompts?: string[]; checkpoints?: string[];
+  /** Test runs: the LoRAs stacked onto the base model. */
+  loras?: TestLora[];
+  /**
+   * Training runs that render samples during training (null otherwise): the prompts, the columns (`base` unless the
+   * run resumes from a LoRA, then one stem per checkpoint the trainer will save) and the images that exist.
+   */
+  live_samples?: LiveSamples | null;
 }
+/** `present`: the file names (`<stem>-p<prompt>.png`) that exist, in grid order; `done` is their count. */
+export type LiveSamples = { prompts: string[]; stems: string[]; done: number; present: string[] }
 export type RunDetail = Run & { step: number; log: string; artifacts: string[]; loss: { step: number; loss: number }[] }
 export type Download = {
   id: string | null; state: string | null; source: string | null; error: string | null;
@@ -52,6 +68,18 @@ export type Environment = {
   storage_error: string | null; free_bytes: number | null;
   gpu: { name: string; free_mib: number; total_mib: number } | null;
 }
+
+/** `GET /runs/{id}/config`: the stored spec and the trainer's own training_args.json (null when absent). */
+export type RunConfig = { spec: Record<string, unknown>; arguments: Record<string, unknown> | null }
+export type Hardware = {
+  gpu: {
+    name: string | null; temperature_c: number | null; utilization_percent: number | null; power_w: number | null
+    power_limit_w: number | null; fan_percent: number | null; memory_used_mib: number | null; memory_total_mib: number | null
+  } | null
+  cpu: { load_1m: number; cores: number }
+  memory: { used_mib: number; total_mib: number } | null
+}
+export type LoraLibrary = { root_configured: boolean; items: { file: string; size: number; modified_at: string }[] }
 
 export function request<T>(path: string, method: string, body?: unknown) {
   return apiFetch<T>(ROOT + path, {
@@ -79,5 +107,37 @@ export function useEnvironment(enabled: boolean) {
     queryKey: ['training', 'preflight'], enabled,
     queryFn: ({ signal }) => apiFetch<Environment>(ROOT + '/preflight', { signal }),
     staleTime: 30_000, refetchOnWindowFocus: false, retry: false,
+  })
+}
+
+/** The job list every studio tab shares (one cache entry; each caller decides whether it polls). */
+export function useRuns(enabled: boolean, refetchInterval: number | false = false) {
+  return useQuery({
+    queryKey: ['training', 'runs'], enabled,
+    queryFn: ({ signal }) => apiFetch<Run[]>(ROOT + '/runs', { signal }), refetchInterval,
+  })
+}
+
+/**
+ * Poll interval for a run's config: a training run writes its training_args.json only after it starts, so keep asking
+ * every 5 s while the run is active and the trainer's arguments are still missing; stop otherwise.
+ */
+export function configRefetchMs(run: { kind: string; status: string }, config: RunConfig | undefined): number | false {
+  return run.kind === 'training' && ACTIVE.includes(run.status) && !config?.arguments ? 5000 : false
+}
+
+/**
+ * Keyed on the status too, and polled while an active training run has no trainer arguments yet: the trainer writes its
+ * training_args.json only some time after the run turns `running`. The same run's previous data stays shown while a
+ * new key loads.
+ */
+export function useRunConfig(run: { id: string; status: string; kind: string }, enabled: boolean) {
+  return useQuery({
+    queryKey: ['training', 'run-config', run.id, run.status], enabled,
+    queryFn: ({ signal }) => apiFetch<RunConfig>(ROOT + `/runs/${run.id}/config`, { signal }),
+    staleTime: 30_000,
+    // Keep the previous status's data while the new key loads, but never another run's (LossChart is not keyed by run).
+    placeholderData: (previous, previousQuery) => previousQuery?.queryKey[2] === run.id ? previous : undefined,
+    refetchInterval: query => configRefetchMs(run, query.state.data),
   })
 }

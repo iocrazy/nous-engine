@@ -6,7 +6,8 @@ function run(id: string, extra: Partial<Run> = {}): Run {
   return {
     id, name: id, status: 'completed', total_steps: 1, error: null, started_at: null, finished_at: null,
     kind: 'training', checkpoint: null, prompt: null, seed: null, published: null, source_run: null,
-    mode: 'image', groups: [], rank: null, resume: null, samples_run: null, ...extra,
+    mode: 'image', groups: [], rank: null, resume: null, samples_run: null, dataset_id: 'd1', notes: null,
+    optimizer: null, trigger: null, keep_checkpoints: null, ...extra,
   }
 }
 
@@ -42,5 +43,20 @@ describe('runModeBadge', () => {
 describe('runModeBadge for sample runs', () => {
   it('marks a samples run 样图', () => {
     expect(runModeBadge(run('s1', { kind: 'samples', source_run: 't1' }), [])).toBe('样图')
+  })
+})
+
+describe('test runs', () => {
+  const runs = [run('t1', { mode: 'edit' }), run('x1', { kind: 'test', dataset_id: null, total_steps: 2 })]
+
+  it('labels a test run LoRA 测试 and gives it no training mode', () => {
+    expect(runModeBadge(runs[1], runs)).toBe('LoRA 测试')
+    expect(sourceMode(runs[1], runs)).toBeNull()
+  })
+
+  it('never takes a retried test run’s source_run for its training', () => {
+    const retried = run('x2', { kind: 'test', dataset_id: null, source_run: 't1' })
+    expect(sourceMode(retried, runs)).toBeNull()
+    expect(runModeBadge(retried, runs)).toBe('LoRA 测试')
   })
 })

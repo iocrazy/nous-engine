@@ -89,7 +89,8 @@ def test_plain_samples_without_slot_are_ignored():
 @pytest.mark.asyncio
 async def test_new_columns_exist_and_migrations_are_idempotent(db_session):
     from src.api.main import _MICRO_MIGRATIONS, _run_micro_migrations
-    statements = tuple(s for s in _MICRO_MIGRATIONS if "training_" in s and "ADD COLUMN" in s)
+    statements = tuple(s for s in _MICRO_MIGRATIONS if "training_" in s and "ADD COLUMN" in s
+                       and "training_runs" not in s)
     assert len(statements) == 4
     async with db_session.bind.connect() as conn:
         async with conn.begin():
@@ -909,11 +910,11 @@ async def test_image_preview_rejects_group(db_client, db_session, tmp_path, monk
         f"{RUNS}/{run_id}/preview", json=preview_body()))
     assert job["status"] == "completed", job
     spec = (await db_session.get(TrainingRun, preview_id)).spec
-    assert set(spec) == {"checkpoint", "prompt", "seed", "size", "steps", "kind", "source_run",
+    assert set(spec) == {"checkpoint", "prompt", "seed", "size", "steps", "strength", "kind", "source_run",
                          "recipe_revision", "gpu", "model_path"}
     config_json = json.loads((config.data / "runs" / preview_id / "preview.json").read_text())
     assert config_json["edit_images"] == []
-    assert list(config_json) == ["prompt", "seed", "size", "steps", "checkpoint", "output", "processor",
+    assert list(config_json) == ["prompt", "seed", "size", "steps", "loras", "output", "processor",
                                  "weights", "edit_images"]
 
 

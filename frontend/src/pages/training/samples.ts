@@ -1,4 +1,4 @@
-import { RUN_STATUS } from './api'
+import { RUN_STATUS, type LiveSamples } from './api'
 
 /** A grid cell the user opened for comparison: the sample run's base image and one checkpoint's image. */
 export type SamplePair = {
@@ -48,4 +48,40 @@ export function cellIndex(checkpoint: number | null, prompt: number, promptCount
 /** Whether a cell's image can exist yet: all of a completed run, else only those written so far (`step`). */
 export function cellReady(run: { status: string; step: number }, index: number): boolean {
   return run.status === 'completed' || index < run.step
+}
+
+/**
+ * 训练中样图 checkpoint columns: the run's `live_samples.stems` without `base`, named like checkpoint files
+ * (`step-500.safetensors`). A resumed run has no `base` stem at all (its starting model is already a LoRA).
+ */
+export function liveCheckpoints(stems: string[]): string[] {
+  return stems.filter(stem => stem !== 'base').map(stem => `${stem}.safetensors`)
+}
+
+/**
+ * Position of a 训练中样图 cell in the order the training process writes them: column by column in `stems` order,
+ * prompts in order. `null` checkpoint is the base column (only present when `stems` has `base`).
+ */
+export function liveCellIndex(stems: string[], checkpoint: string | null, prompt: number, promptCount: number): number {
+  return stems.indexOf(checkpoint === null ? 'base' : checkpointLabel(checkpoint)) * promptCount + prompt
+}
+
+/** Every 训练中样图 file name in the order the training process writes them (the order of `liveCellIndex`). */
+export function liveSampleNames(stems: string[], promptCount: number): string[] {
+  return stems.flatMap(stem => Array.from({ length: promptCount }, (_, index) => `${stem}-p${index}.png`))
+}
+
+export type LiveCell = 'image' | 'pending' | 'missing'
+
+/**
+ * State of every 训练中样图 cell, by `liveCellIndex`, from the files the backend reports (`present`): `image` = the
+ * file exists; `missing` (未生成) = it does not and either a later cell's file exists (images are written in order, so a
+ * gap never fills) or the run is no longer `active`; `pending` = not written yet.
+ */
+export function liveCellStates(live: LiveSamples, active: boolean): LiveCell[] {
+  const names = liveSampleNames(live.stems, live.prompts.length)
+  const present = new Set(live.present)
+  const last = names.reduce((found, name, index) => present.has(name) ? index : found, -1)
+  return names.map((name, index) =>
+    present.has(name) ? 'image' : !active || index < last ? 'missing' : 'pending')
 }
