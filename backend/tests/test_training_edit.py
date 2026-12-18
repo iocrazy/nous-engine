@@ -1,9 +1,20 @@
+import io
+import json
+import zipfile
 from itertools import count
+from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from sqlalchemy import text
 
+from src.api.routes import training_datasets as routes
+from src.models.training import TrainingSample
+from src.services import training_datasets as ds
 from src.services import training_groups as g
+
+from .test_training_datasets import BASE, png
+from .test_training_studio import setup_trainer
 
 _position = count()
 
@@ -85,3 +96,378 @@ async def test_new_columns_exist_and_migrations_are_idempotent(db_session):
             ))).scalars())
     assert {"training_datasets.mode", "training_datasets.slots",
             "training_samples.slot", "training_samples.group_key"} <= names
+
+
+# ---- Task 2: 编辑数据集接口 ----
+
+_colors = count(1)
+
+
+def fresh_png() -> bytes:
+    n = next(_colors)
+    return png(f"#{(n * 37) % 256:02x}{(n * 91) % 256:02x}{(n * 53) % 256:02x}")
+
+
+async def edit_dataset(client, tmp_path, monkeypatch, slots=None) -> str:
+    setup_trainer(tmp_path, monkeypatch)
+    body = {"name": "编辑", "mode": "edit"}
+    if slots is not None:
+        body["slots"] = slots
+    response = await client.post(BASE, json=body)
+    assert response.status_code == 201, response.text
+    return response.json()["id"]
+
+
+async def put(client, dataset_id, name, slot, content=None, caption=""):
+    data = {"caption": caption}
+    if slot is not None:
+        data["slot"] = str(slot)
+    return await client.post(f"{BASE}/{dataset_id}/samples", files={
+        "file": (name, content or fresh_png(), "image/png")}, data=data)
+
+
+async def add(client, dataset_id, name, slot, content=None, caption="") -> dict:
+    response = await put(client, dataset_id, name, slot, content, caption)
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+async def detail(client, dataset_id) -> dict:
+    return (await client.get(f"{BASE}/{dataset_id}")).json()
+
+
+def slots_of(body: dict) -> dict[str, int | None]:
+    return {s["name"]: s["slot"] for s in body["samples"]}
+
+
+@pytest.mark.asyncio
+async def test_create_edit_dataset_defaults(db_client, tmp_path, monkeypatch):
+    dataset_id = await edit_dataset(db_client, tmp_path, monkeypatch)
+    body = await detail(db_client, dataset_id)
+    assert body["mode"] == "edit" and body["slots"] == ["输入"] and body["groups"] == []
+    created = (await db_client.post(BASE, json={"name": "普通"})).json()
+    assert created["mode"] == "image" and created["slots"] is None
+    plain = await detail(db_client, created["id"])
+    assert plain["mode"] == "image" and plain["slots"] is None and "groups" not in plain
+    listed = {row["id"]: row for row in (await db_client.get(BASE)).json()}
+    assert listed[dataset_id]["mode"] == "edit" and listed[dataset_id]["slots"] == ["输入"]
+    assert listed[created["id"]]["mode"] == "image" and listed[created["id"]]["slots"] is None
+
+
+@pytest.mark.asyncio
+async def test_create_edit_dataset_validates_slots(db_client, tmp_path, monkeypatch):
+    setup_trainer(tmp_path, monkeypatch)
+    for slots in ([], ["a", "b", "c", "d", "e"], ["a", " a "], ["a/b"], [".x"], [" "]):
+        response = await db_client.post(BASE, json={"name": "x", "mode": "edit", "slots": slots})
+        assert response.status_code == 422, slots
+    assert (await db_client.post(BASE, json={"name": "x", "slots": ["a"]})).status_code == 422
+    assert (await db_client.post(BASE, json={"name": "x", "mode": "video"})).status_code == 400
+    created = (await db_client.post(BASE, json={"name": "x", "mode": "edit", "slots": [" 人物 ", "背景"]})).json()
+    assert created["slots"] == ["人物", "背景"]
+
+
+async def put_slots(client, dataset_id, items):
+    return await client.put(f"{BASE}/{dataset_id}/slots", json={"slots": items})
+
+
+@pytest.mark.asyncio
+async def test_slots_reorder_remaps_samples(db_client, tmp_path, monkeypatch):
+    dataset_id = await edit_dataset(db_client, tmp_path, monkeypatch, ["人物", "背景"])
+    await add(db_client, dataset_id, "1_a.png", 1)
+    await add(db_client, dataset_id, "1_b.png", 2)
+    await add(db_client, dataset_id, "1_end.png", 0, caption="c")
+    response = await put_slots(db_client, dataset_id, [{"from": 2, "name": "背景"}, {"from": 1, "name": "人物"}])
+    assert response.status_code == 200, response.text
+    body = await detail(db_client, dataset_id)
+    assert body["slots"] == ["背景", "人物"]
+    assert slots_of(body) == {"1_a.png": 2, "1_b.png": 1, "1_end.png": 0}
+    assert [s["name"] for s in body["groups"][0]["inputs"]] == ["1_b.png", "1_a.png"]
+
+
+@pytest.mark.asyncio
+async def test_slots_rename_add_and_remove_empty(db_client, tmp_path, monkeypatch):
+    dataset_id = await edit_dataset(db_client, tmp_path, monkeypatch, ["人物", "空"])
+    await add(db_client, dataset_id, "1_a.png", 1)
+    response = await put_slots(db_client, dataset_id, [{"from": None, "name": "新"}, {"from": 1, "name": "人"}])
+    assert response.status_code == 200
+    body = await detail(db_client, dataset_id)
+    assert body["slots"] == ["新", "人"] and slots_of(body) == {"1_a.png": 2}
+    assert body["groups"][0]["problems"] == ["缺少输出", "输入 1 缺少"]
+
+
+@pytest.mark.asyncio
+async def test_slots_delete_nonempty_is_409(db_client, tmp_path, monkeypatch):
+    dataset_id = await edit_dataset(db_client, tmp_path, monkeypatch, ["人物", "背景"])
+    await add(db_client, dataset_id, "1_a.png", 1)
+    await add(db_client, dataset_id, "1_b.png", 2)
+    before = await detail(db_client, dataset_id)
+    # 同一请求里还改了名、调了位置:整体拒绝,什么都不变
+    response = await put_slots(db_client, dataset_id, [{"from": 1, "name": "改名"}, {"from": None, "name": "新"}])
+    assert response.status_code == 409
+    assert "输入 2 还有素材,请先移走或删除" in response.json()["error"]["message"]
+    after = await detail(db_client, dataset_id)
+    assert after["slots"] == ["人物", "背景"] and after["samples"] == before["samples"]
+
+
+@pytest.mark.asyncio
+async def test_slots_rejects_bad_bodies(db_client, tmp_path, monkeypatch):
+    dataset_id = await edit_dataset(db_client, tmp_path, monkeypatch, ["a", "b"])
+    for items in ([], [{"from": None, "name": str(i)} for i in range(5)],
+                  [{"from": 1, "name": "a"}, {"from": 1, "name": "b"}],
+                  [{"from": 3, "name": "a"}, {"from": 2, "name": "b"}],
+                  [{"from": 0, "name": "a"}, {"from": 2, "name": "b"}],
+                  [{"from": 1, "name": "x"}, {"from": 2, "name": "x"}],
+                  [{"from": 1, "name": "../x"}, {"from": 2, "name": "b"}]):
+        assert (await put_slots(db_client, dataset_id, items)).status_code == 422, items
+    assert (await detail(db_client, dataset_id))["slots"] == ["a", "b"]
+    plain = (await db_client.post(BASE, json={"name": "普通"})).json()["id"]
+    assert (await put_slots(db_client, plain, [{"from": None, "name": "x"}])).status_code == 409
+    assert (await put_slots(db_client, "nope", [{"from": None, "name": "x"}])).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_upload_requires_slot_in_edit_dataset(db_client, tmp_path, monkeypatch):
+    dataset_id = await edit_dataset(db_client, tmp_path, monkeypatch)
+    for slot in (None, 2, -1, "x", "", "²", "1.0"):
+        assert (await put(db_client, dataset_id, "1_a.png", slot)).status_code == 422, slot
+    assert (await detail(db_client, dataset_id))["samples"] == []
+    assert (await add(db_client, dataset_id, "1_a.png", 1))["slot"] == 1
+    assert (await add(db_client, dataset_id, "1_end.png", 0))["slot"] == 0
+    plain = (await db_client.post(BASE, json={"name": "普通"})).json()["id"]
+    assert (await put(db_client, plain, "a.png", 0)).status_code == 422
+    assert (await add(db_client, plain, "a.png", None))["slot"] is None
+
+
+@pytest.mark.asyncio
+async def test_edit_upload_rejects_duplicate_content_only_on_output(db_client, tmp_path, monkeypatch):
+    dataset_id = await edit_dataset(db_client, tmp_path, monkeypatch)
+    shared, target = fresh_png(), fresh_png()
+    await add(db_client, dataset_id, "1_in.png", 1, shared)
+    assert (await put(db_client, dataset_id, "2_in.png", 1, shared)).status_code == 201  # 一张输入被两组共用
+    first = await add(db_client, dataset_id, "1_end.png", 0, target)
+    response = await put(db_client, dataset_id, "2_end.png", 0, target)
+    assert response.status_code == 409 and response.json()["detail"]["duplicate_of"] == first["id"]
+    # 上一组的输出做下一组的输入、上一组的输入做下一组的输出,都是合法的链式编辑
+    assert (await put(db_client, dataset_id, "3_in.png", 1, target)).status_code == 201
+    assert (await put(db_client, dataset_id, "3_end.png", 0, shared)).status_code == 201
+
+
+@pytest.mark.asyncio
+async def test_dataset_returns_groups_with_problems(db_client, tmp_path, monkeypatch):
+    dataset_id = await edit_dataset(db_client, tmp_path, monkeypatch)
+    output = await add(db_client, dataset_id, "1_end.png", 0)
+    (group,) = (await detail(db_client, dataset_id))["groups"]
+    assert group["key"] == "1" and group["output"] == output and group["inputs"] == [None]
+    assert group["problems"] == ["输入 1 缺少", "缺少描述"]
+
+
+async def batch(client, dataset_id, **body):
+    return await client.post(f"{BASE}/{dataset_id}/samples/batch", json=body)
+
+
+@pytest.mark.asyncio
+async def test_regroup_moves_sample_between_groups(db_client, tmp_path, monkeypatch):
+    dataset_id = await edit_dataset(db_client, tmp_path, monkeypatch)
+    await add(db_client, dataset_id, "1_end.png", 0, caption="c")
+    await add(db_client, dataset_id, "1_in.png", 1)
+    await add(db_client, dataset_id, "2_end.png", 0, caption="c")
+    stray = await add(db_client, dataset_id, "x_in.png", 1)
+    groups = (await detail(db_client, dataset_id))["groups"]
+    assert [(g["key"], g["problems"]) for g in groups] == [("1", []), ("2", ["输入 1 缺少"]), ("x", ["缺少输出"])]
+
+    response = await batch(db_client, dataset_id, action="regroup", sample_ids=[stray["id"]], group_key=" 2 ")
+    assert response.status_code == 200 and response.json() == {"affected": 1}
+    body = await detail(db_client, dataset_id)
+    assert [(g["key"], g["problems"]) for g in body["groups"]] == [("1", []), ("2", [])]
+    assert body["groups"][1]["inputs"][0]["id"] == stray["id"]
+    assert {s["id"]: s["group_key"] for s in body["samples"]}[stray["id"]] == "2"
+
+    assert (await batch(db_client, dataset_id, action="regroup", sample_ids=[stray["id"]], group_key=None)).status_code == 200
+    body = await detail(db_client, dataset_id)
+    assert [g["key"] for g in body["groups"]] == ["1", "2", "x"]
+    assert {s["id"]: s["group_key"] for s in body["samples"]}[stray["id"]] is None
+
+    for bad in ("../x", "a/b", " ", ".x"):
+        response = await batch(db_client, dataset_id, action="regroup", sample_ids=[stray["id"]], group_key=bad)
+        assert response.status_code == 422, bad
+    plain = (await db_client.post(BASE, json={"name": "普通"})).json()["id"]
+    sample = await add(db_client, plain, "a.png", None)
+    assert (await batch(db_client, plain, action="regroup", sample_ids=[sample["id"]], group_key="a")).status_code == 409
+
+
+async def caption_ready(monkeypatch):
+    monkeypatch.setenv("NOUS_TRAINING_CAPTION_MODEL", "vision-test")
+    monkeypatch.setattr(routes, "_caption_data_uri", lambda path: f"uri:{path.name}")
+
+
+def caption_url(dataset_id, sample_id):
+    return f"{BASE}/{dataset_id}/samples/{sample_id}/caption"
+
+
+@pytest.mark.asyncio
+async def test_edit_caption_sends_inputs_then_output(db_client, tmp_path, monkeypatch):
+    dataset_id = await edit_dataset(db_client, tmp_path, monkeypatch)
+    source = await add(db_client, dataset_id, "1_start_1.png", 1)
+    output = await add(db_client, dataset_id, "1_end.png", 0)
+    await caption_ready(monkeypatch)
+    model = AsyncMock(return_value=" 把背景换成雪地 ")
+    monkeypatch.setattr(ds, "caption_images", model)
+    plain_model = AsyncMock()
+    monkeypatch.setattr(routes, "call_vllm", plain_model)
+    response = await db_client.post(caption_url(dataset_id, output["id"]), json={"instruction": "描述变化"})
+    assert response.json() == {"state": "saved"}
+    images, question, model_name = model.await_args.args
+    assert len(images) == 2 and images == [f"uri:{source['file']}", f"uri:{output['file']}"]
+    assert question == "描述变化" and model_name == "vision-test"
+    saved = {s["id"]: s for s in (await detail(db_client, dataset_id))["samples"]}[output["id"]]
+    assert saved["caption"] == "把背景换成雪地" and saved["caption_error"] is None
+    plain_model.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_edit_caption_orders_inputs_by_slot_and_honours_regroup(db_client, tmp_path, monkeypatch):
+    dataset_id = await edit_dataset(db_client, tmp_path, monkeypatch, ["a", "b"])
+    second = await add(db_client, dataset_id, "x_b.png", 2)
+    first = await add(db_client, dataset_id, "1_a.png", 1)
+    output = await add(db_client, dataset_id, "1_end.png", 0)
+    await batch(db_client, dataset_id, action="regroup", sample_ids=[second["id"]], group_key="1")
+    await caption_ready(monkeypatch)
+    model = AsyncMock(return_value="变化")
+    monkeypatch.setattr(ds, "caption_images", model)
+    assert (await db_client.post(caption_url(dataset_id, output["id"]), json={"instruction": "i"})).status_code == 200
+    assert model.await_args.args[0] == [f"uri:{first['file']}", f"uri:{second['file']}", f"uri:{output['file']}"]
+
+
+@pytest.mark.asyncio
+async def test_edit_caption_second_output_uses_its_group(db_client, tmp_path, monkeypatch):
+    dataset_id = await edit_dataset(db_client, tmp_path, monkeypatch)
+    source = await add(db_client, dataset_id, "1_in.png", 1)
+    await add(db_client, dataset_id, "1_end.png", 0)
+    extra = await add(db_client, dataset_id, "1_end2.png", 0)  # 组里多一张输出:不是 build_groups 显示的那张
+    await caption_ready(monkeypatch)
+    model = AsyncMock(return_value="变化")
+    monkeypatch.setattr(ds, "caption_images", model)
+    assert (await db_client.post(caption_url(dataset_id, extra["id"]), json={"instruction": "i"})).status_code == 200
+    assert model.await_args.args[0] == [f"uri:{source['file']}", f"uri:{extra['file']}"]
+
+
+@pytest.mark.asyncio
+async def test_edit_caption_rejects_input_sample(db_client, tmp_path, monkeypatch):
+    dataset_id = await edit_dataset(db_client, tmp_path, monkeypatch)
+    source = await add(db_client, dataset_id, "1_start_1.png", 1)
+    await add(db_client, dataset_id, "1_end.png", 0)
+    await caption_ready(monkeypatch)
+    model = AsyncMock(return_value="x")
+    monkeypatch.setattr(ds, "caption_images", model)
+    response = await db_client.post(caption_url(dataset_id, source["id"]), json={"instruction": "i"})
+    assert response.status_code == 422
+    model.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_edit_caption_rejects_incomplete_group(db_client, tmp_path, monkeypatch):
+    dataset_id = await edit_dataset(db_client, tmp_path, monkeypatch)
+    output = await add(db_client, dataset_id, "1_end.png", 0)
+    await caption_ready(monkeypatch)
+    model = AsyncMock(return_value="x")
+    monkeypatch.setattr(ds, "caption_images", model)
+    url = caption_url(dataset_id, output["id"])
+    response = await db_client.post(url, json={"instruction": "i"})
+    assert response.status_code == 422 and response.json()["error"]["message"] == "该组输入不完整"
+    await add(db_client, dataset_id, "1_start_1.png", 1)
+    await add(db_client, dataset_id, "1_start_1b.png", 1)  # 同一路两张:不悄悄取第一张
+    response = await db_client.post(url, json={"instruction": "i"})
+    assert response.status_code == 422 and response.json()["error"]["message"] == "该组输入不完整"
+    model.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_edit_caption_upstream_error_is_recorded_not_leaked(db_client, tmp_path, monkeypatch):
+    dataset_id = await edit_dataset(db_client, tmp_path, monkeypatch)
+    await add(db_client, dataset_id, "1_start_1.png", 1)
+    output = await add(db_client, dataset_id, "1_end.png", 0)
+    await caption_ready(monkeypatch)
+    request = httpx.Request("POST", "http://vl/v1/chat/completions")
+    failure = httpx.HTTPStatusError("secret upstream text", request=request,
+                                    response=httpx.Response(500, text="secret upstream text", request=request))
+    monkeypatch.setattr(ds, "caption_images", AsyncMock(side_effect=failure))
+    response = await db_client.post(caption_url(dataset_id, output["id"]), json={"instruction": "i"})
+    assert response.status_code == 502 and "secret" not in response.text
+    saved = {s["id"]: s for s in (await detail(db_client, dataset_id))["samples"]}[output["id"]]
+    assert saved["caption_error"] == "视觉标注失败" and saved["caption"] == ""
+
+
+@pytest.mark.asyncio
+async def test_caption_images_request_shape(monkeypatch):
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        if len(seen) == 2:
+            return httpx.Response(503, text="busy")
+        return httpx.Response(200, json={"choices": [{"message": {"content": "变化"}}]})
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(ds.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler)))
+    assert await ds.caption_images(["data:a", "data:b"], "说说变化", "vl") == "变化"
+    assert seen[0] == {"model": "vl", "messages": [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": "data:a"}},
+        {"type": "image_url", "image_url": {"url": "data:b"}},
+        {"type": "text", "text": "说说变化"}]}]}
+    with pytest.raises(httpx.HTTPStatusError):
+        await ds.caption_images(["data:a"], "q", "vl")
+
+
+async def export(client, dataset_id) -> zipfile.ZipFile:
+    response = await client.get(f"{BASE}/{dataset_id}/export")
+    assert response.status_code == 200 and response.headers["content-type"] == "application/zip"
+    return zipfile.ZipFile(io.BytesIO(response.content))
+
+
+@pytest.mark.asyncio
+async def test_edit_export_layout(db_client, tmp_path, monkeypatch):
+    dataset_id = await edit_dataset(db_client, tmp_path, monkeypatch)
+    await add(db_client, dataset_id, "1_start_1.png", 1)
+    await add(db_client, dataset_id, "1_end.png", 0, caption="把背景换成雪地")
+    z = await export(db_client, dataset_id)
+    names = z.namelist()
+    assert sorted(names) == ["input_1/1_start_1.png", "metadata.json", "output/1_end.png"]
+    assert json.loads(z.read("metadata.json")) == [
+        {"image": "output/1_end.png", "edit_image": ["input_1/1_start_1.png"], "prompt": "把背景换成雪地"}]
+    assert list((tmp_path / "storage" / "tmp").glob("*")) == []
+
+
+@pytest.mark.asyncio
+async def test_edit_export_lists_only_trainable_groups(db_client, tmp_path, monkeypatch):
+    dataset_id = await edit_dataset(db_client, tmp_path, monkeypatch, ["人物", "背景"])
+    folder = (await db_client.post(f"{BASE}/{dataset_id}/folders", json={"name": "f"})).json()["id"]
+    a = await add(db_client, dataset_id, "1_a", 1)  # 显示名没有扩展名 → 补存储文件的扩展名
+    await add(db_client, dataset_id, "1_b.png", 2)
+    out = await add(db_client, dataset_id, "1_end.png", 0)  # 空描述:allow_blank 口径仍可训练
+    await batch(db_client, dataset_id, action="move", sample_ids=[a["id"], out["id"]], folder_id=folder)
+    await add(db_client, dataset_id, "2_a.png", 1)
+    await add(db_client, dataset_id, "2_end.png", 0, caption="缺背景")
+    z = await export(db_client, dataset_id)
+    assert sorted(z.namelist()) == ["input_1/1_a.png", "input_1/2_a.png", "input_2/1_b.png",
+                                    "metadata.json", "output/1_end.png", "output/2_end.png"]
+    assert json.loads(z.read("metadata.json")) == [
+        {"image": "output/1_end.png", "edit_image": ["input_1/1_a.png", "input_2/1_b.png"], "prompt": ""}]
+
+
+def edit_row(sample_id, name, slot, caption="", file=None):
+    return TrainingSample(id=sample_id, dataset_id="d", name=name, stem=ds.split_name(name)[0], file=file or "x.png",
+                          caption=caption, folder_id=None, slot=slot, group_key=None, position=int(sample_id))
+
+
+def test_write_edit_export_skips_unsafe_and_missing(tmp_path):
+    (tmp_path / "x.png").write_bytes(b"1")
+    rows = [edit_row("1", "1_end.png", 0, "c"), edit_row("2", "1_in.png", 1),
+            edit_row("3", "2_end.png", 0, "c"), edit_row("4", "2_in.png", 1, file="gone.png"),
+            edit_row("5", "../x.png", 1)]
+    rows[4].group_key = "1"
+    target = tmp_path / "out.zip"
+    ds.write_edit_export(target, tmp_path, rows, 1)
+    z = zipfile.ZipFile(target)
+    assert sorted(z.namelist()) == ["input_1/1_in.png", "metadata.json", "output/1_end.png", "output/2_end.png"]
+    # 组 1 的第二张输入名字不安全被跳过,但它仍让组 1 「输入 1 多于一张」→ 不进 metadata;组 2 输入文件缺失 → 不进
+    assert json.loads(z.read("metadata.json")) == []
