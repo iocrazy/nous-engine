@@ -339,6 +339,11 @@ The UI route `/api-keys` is the React Router path users see; the backend endpoin
   本模型在载时整卡只剩 2–6 GiB,两边基本不能同时干活。显存是纯 PyTorch 按需分配,没有比例旋钮。
   同卡的 WeMM-Video(38 GiB)也和它互斥:WeMM-Video 在载时本模型加载不了,反过来调用方唤醒 WeMM-Video 会拿到 503。
 
+- **第二条加载路径:ComfyUI 托管**(2026-12-18,节点 `comfy_nodes/nous_drama3/`,说明 `docs/drama3-in-comfyui.md`)。
+  ComfyUI 的显存管理替它让位,但 ComfyUI 必须带 `--disable-cuda-malloc`(否则预热时整个进程 abort),节点的依赖只能
+  `--no-deps` 补装(`infra/install-drama3-comfy-node.sh`),绝不照 fish-speech 的 pyproject 装 —— 那会换掉 ComfyUI 的
+  torch / transformers。两条路径不能同时加载。
+
 ## 语音多合一 (`nous-tts-all-in-one`) 与音色库
 
 - 接入说明 `docs/tts-all-in-one.md`。服务是 `source_type: builtin`:契约(快照 / 入参 / 出参)写在
