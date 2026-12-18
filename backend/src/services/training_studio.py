@@ -29,6 +29,7 @@ TRAINER_REVISION = "4f67cdf053341ee19a1995b99f3edce76ec11d1c"
 TRAINER_SCRIPT = "examples/qwen_image_21/model_training/train.py"
 PREVIEW_SCRIPT = Path(__file__).with_name("training_preview.py")
 SAMPLE_SHEET_SCRIPT = Path(__file__).with_name("training_sample_sheet.py")
+ENTRY_SCRIPT = Path(__file__).with_name("training_entry.py")
 ACTIVE = ("preparing", "running", "cancelling")
 ARTIFACT = re.compile(r"(?:step|epoch)-[0-9]+\.safetensors")
 # 样图文件名是前后端契约:底模 base-p{i}.png,LoRA {checkpoint 去掉扩展名}-p{i}.png
@@ -422,11 +423,68 @@ def total_steps(spec: dict) -> int:
     return len(spec["samples"]) * spec["repeat"] * spec["epochs"]
 
 
+def live_samples_enabled(spec: dict) -> bool:
+    """训练中样图:训练进程在每次保存 checkpoint 后出图。旧 spec 与 when=after 都是训练完成后另排样图任务。"""
+    return (spec.get("auto_samples") or {}).get("when") == "during"
+
+
+def live_sample_stems(spec: dict) -> list[str]:
+    """训练中样图的各列:底模 + 训练器将保存的每个 checkpoint(名字按训练器规则由步数推出)。
+    设了 save_steps 只写 step-N,末尾不整除时补一个 step-<总步数>;否则每轮一个 epoch-<i>(从 0 起)。"""
+    every = spec.get("save_steps") or 0
+    if every:
+        total = total_steps(spec)
+        steps = list(range(every, total + 1, every))
+        if total % every:
+            steps.append(total)
+        names = [f"step-{step}" for step in steps]
+    else:
+        names = [f"epoch-{index}" for index in range(spec["epochs"])]
+    return ["base", *names]
+
+
+def live_sample_images(spec: dict) -> list[str]:
+    """该训练应有的全部训练中样图文件名;命名同样图任务:<列>-p<提示词序号>.png。"""
+    prompts = spec["auto_samples"]["prompts"]
+    return [f"{stem}-p{index}.png" for stem in live_sample_stems(spec) for index in range(len(prompts))]
+
+
+def _live_edit_images(dataset: Path, spec: dict) -> list[str]:
+    """编辑训练的样图输入:训练快照里所选组的输入图(数据集目录内的绝对路径)。"""
+    group = spec["auto_samples"].get("group")
+    if group is None:
+        return []
+    sample = next((item for item in spec["samples"] if item["group"] == group), None)
+    if sample is None:
+        raise ValueError("样本组不在该训练任务的快照里")
+    root = dataset.resolve()
+    paths = []
+    for name in sample["edit_files"]:
+        path = (root / name).resolve()
+        if not path.is_relative_to(root) or not path.is_file():
+            raise ValueError("样图输入图不存在")
+        paths.append(str(path))
+    return paths
+
+
 def training_command(config: TrainingConfig, model: Path, dataset: Path, directory: Path, spec: dict) -> list[str]:
     assert config.trainer is not None
+    python, script = str(config.trainer / ".venv/bin/python"), str(config.trainer / TRAINER_SCRIPT)
+    arguments = _trainer_arguments(config, model, dataset, directory, spec)
+    if not live_samples_enabled(spec):
+        return [python, script, *arguments]
+    auto = spec["auto_samples"]
+    live = directory / "live_samples.json"
+    live.write_text(json.dumps({
+        **{key: auto[key] for key in ("prompts", "seed", "size", "steps")},
+        "edit_images": _live_edit_images(dataset, spec), "output": str(directory),
+    }, ensure_ascii=False), encoding="utf-8")
+    return [python, str(ENTRY_SCRIPT), str(live), script, *arguments]
+
+
+def _trainer_arguments(config: TrainingConfig, model: Path, dataset: Path, directory: Path, spec: dict) -> list[str]:
     edit = spec.get("mode") == "edit"
     return [
-        str(config.trainer / ".venv/bin/python"), str(config.trainer / TRAINER_SCRIPT),
         "--dataset_base_path", str(dataset), "--dataset_metadata_path", str(directory / "metadata.json"),
         "--data_file_keys", "image,edit_image" if edit else "image", "--model_paths", json.dumps(weight_paths(model)),
         "--processor_path", str(model / "processor"), "--output_path", str(directory),
@@ -649,7 +707,8 @@ async def _execute(config: TrainingConfig, run: TrainingRun, lease: int) -> None
             except Exception:
                 logger.exception("Failed to prune checkpoints of training run %s", run.id)
         status = "completed"
-        if kind == "training" and run.spec.get("auto_samples"):
+        if kind == "training" and run.spec.get("auto_samples") and not live_samples_enabled(run.spec):
+            # 训练中样图模式已在训练进程里出过图,不再排样图任务。
             # 样图任务在写 completed 之前备好,与 completed 同一事务落库:不会出现「已完成但样图还没排」的间隙
             samples, error = await _prepare_samples(config, run)
     except asyncio.CancelledError:

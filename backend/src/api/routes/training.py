@@ -37,6 +37,7 @@ class AutoSamples(BaseModel):
     size: Literal[512, 768, 1024] = 768
     steps: int = Field(default=25, ge=5, le=50)
     group: str | None = Field(default=None, min_length=1, max_length=255)  # 编辑数据集:快照里的组
+    when: Literal["during", "after"] = "after"  # during:训练进程每保存一个 checkpoint 就出图
 
 
 class RunInput(Named):
@@ -64,7 +65,7 @@ class RunInput(Named):
     keep_checkpoints: int | None = Field(default=None, ge=1, le=100)  # 训练成功后只留最近 N 个 checkpoint
     resume_run: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     resume_checkpoint: str | None = Field(default=None, pattern=r"^(?:step|epoch)-[0-9]+\.safetensors$")
-    auto_samples: AutoSamples | None = None  # 训练完成后自动生成「checkpoint × 提示词」样图
+    auto_samples: AutoSamples | None = None  # 自动生成「checkpoint × 提示词」样图(训练中或训练完成后)
 
 
 def _check_resolution(body: RunInput) -> None:
@@ -171,11 +172,25 @@ def _total_steps(spec: dict) -> int:
     return studio.total_steps(spec)
 
 
+def _live_samples(run: TrainingRun) -> dict | None:
+    """训练中样图的网格:各提示词、应有的各列与已写好的图数(只数应有的文件名,正在写的 .半张 不算)。"""
+    if not studio.live_samples_enabled(run.spec):
+        return None
+    expected = set(studio.live_sample_images(run.spec))
+    try:  # 列表页每行都会走到这里:列一次目录,不逐个文件 stat
+        with os.scandir(studio.settings().data / "runs" / run.id) as entries:
+            done = sum(1 for entry in entries
+                       if entry.name in expected and entry.is_file(follow_symlinks=False))
+    except OSError:  # 还没开始(目录不存在)
+        done = 0
+    return {"prompts": run.spec["auto_samples"]["prompts"], "stems": studio.live_sample_stems(run.spec), "done": done}
+
+
 def _run_view(run: TrainingRun, samples_run: str | None = None) -> dict:
     kind = run.spec.get("kind", "training")
     extra = {}
     if kind == "training":
-        extra["samples_run"] = samples_run
+        extra.update(samples_run=samples_run, live_samples=_live_samples(run))
     elif kind == "samples":
         extra.update(prompts=run.spec["prompts"], checkpoints=run.spec["checkpoints"])
     elif kind == "test":
@@ -315,6 +330,8 @@ def _check_auto_samples(body: RunInput, edit: bool) -> None:
         raise HTTPException(422, "编辑数据集的自动样图需要选择本次训练里的一个样本组")
     if not edit and group is not None:
         raise HTTPException(422, "普通数据集的自动样图不接受样本组")
+    if body.auto_samples.when == "during" and body.model_cpu_offload:  # 卸载时 pipeline 不在显存里
+        raise HTTPException(422, "模型 CPU 卸载时不能在训练中出样图,请改为训练完成后")
 
 
 def _edit_snapshot(body: RunInput, rows: list, slot_count: int) -> list[dict] | JSONResponse:
@@ -609,7 +626,8 @@ async def get_sample(run_id: str, name: str, session: AsyncSession = Depends(get
     if not studio.SAMPLE_IMAGE.fullmatch(name):
         raise HTTPException(404, "样图不存在")
     run = await _run(session, run_id)
-    if run.spec.get("kind") != "samples":
+    kind = run.spec.get("kind", "training")
+    if kind != "samples" and not (kind == "training" and studio.live_samples_enabled(run.spec)):
         raise HTTPException(404, "样图不存在")
     path = studio.settings().data / "runs" / run_id / name
     if not path.is_file() or path.is_symlink():
