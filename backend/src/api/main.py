@@ -20,6 +20,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from src.api.routes import training as training_routes
+from src.api.routes import training_datasets as training_datasets_routes
 from src.api.routes import understand, generate, tts, engines, audio, voices, openai_compat, ollama_compat, api_gateway as api_gateway_routes, settings, workflows, agents, skills, monitor, node_packages, execution_tasks, apps, logs, context_cache as context_cache_routes, files as files_routes, services as services_routes, workflow_publish as workflow_publish_routes, usage as usage_routes, dashboard as dashboard_routes, api_keys as api_keys_routes, anthropic_compat, observability, image_files as image_files_routes, models as models_routes, predictions as predictions_routes, comfy_templates as comfy_templates_routes, skill_runs as skill_runs_routes, rerank as rerank_routes, shot_boundaries as shot_boundaries_routes
 from src.api.ws_tts import handle_tts_websocket
 from src.services.gpu_monitor import memory_guard_loop
@@ -82,6 +83,18 @@ _MICRO_MIGRATIONS: tuple[str, ...] = (
 )
 
 
+async def _run_micro_migrations(conn, statements) -> None:
+    """逐条跑微迁移,每条包在 SAVEPOINT 里:单条失败只回滚它自己,不会把外层事务
+    (连同前面的 create_all)一起打成 aborted。"""
+    from sqlalchemy import text  # noqa: PLC0415
+    for _ddl in statements:
+        try:
+            async with conn.begin_nested():
+                await conn.execute(text(_ddl))
+        except Exception as _e:  # noqa: BLE001 — 微迁移 best-effort
+            logger.warning("micro-migration skipped (%s): %s", _ddl, _e)
+
+
 async def _connect_and_init_db() -> None:
     """建表 + 跑微迁移,带连接重试。lifespan 启动第一步(god-lifespan 拆分,行为不变)。
 
@@ -127,12 +140,7 @@ async def _connect_and_init_db() -> None:
             import src.models.voice_library  # noqa: F401, PLC0415
             async with engine.begin() as conn:
                 await conn.run_sync(Base.metadata.create_all)
-                from sqlalchemy import text  # noqa: PLC0415
-                for _ddl in _MICRO_MIGRATIONS:
-                    try:
-                        await conn.execute(text(_ddl))
-                    except Exception as _e:  # noqa: BLE001 — 微迁移 best-effort
-                        logger.warning("micro-migration skipped (%s): %s", _ddl, _e)
+                await _run_micro_migrations(conn, _MICRO_MIGRATIONS)
             logger.info("Database tables ensured%s", f" (after {attempt} retries)" if attempt else "")
             return
         except Exception as e:
@@ -474,6 +482,13 @@ async def lifespan(app: FastAPI):
         os.environ["NO_PROXY"] = f"{no_proxy},localhost,127.0.0.1" if no_proxy else "localhost,127.0.0.1"
 
     await _connect_and_init_db()
+    try:
+        from src.services.training_datasets import migrate_legacy_samples
+        await migrate_legacy_samples()
+    except Exception:
+        # 单个数据集失败在函数内部记日志并回滚(旧 JSON 原样保留,下次启动重试);
+        # 这里只兜函数整体的意外失败:记日志,不阻断启动。
+        logger.exception("training samples migration failed")
     _install_log_handlers()
 
     # GPU 拓扑预热(审查 #17):`nvidia-smi topo -m` / 卡信息各要几十毫秒的同步
@@ -1026,6 +1041,7 @@ def create_app() -> FastAPI:
     app.include_router(rerank_routes.router)
     app.include_router(shot_boundaries_routes.router)
     app.include_router(workflows.router)
+    app.include_router(training_datasets_routes.router)
     app.include_router(training_routes.router)
     app.include_router(agents.router)
     app.include_router(skills.router)
