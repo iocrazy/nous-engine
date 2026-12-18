@@ -133,6 +133,9 @@ class Runtime:
         self.patcher = Drama3Patcher(self)
 
     def _load_from_disk(self):
+        if torch.cuda.get_allocator_backend() != "native":
+            # Loading anyway would abort the whole ComfyUI process during warm-up, not just this node.
+            raise RuntimeError("Drama 3 needs ComfyUI started with --disable-cuda-malloc")
         fish, model_dir = _env_dir("NOUS_FISH_SPEECH_DIR"), _env_dir("NOUS_DRAMA3_MODEL_DIR")
         started = time.time()
         if fish not in sys.path:

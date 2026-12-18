@@ -27,6 +27,7 @@ Fish Audio Drama 3 有两条加载路径,同一时刻只用一条(一份 43 GiB,
 - **ComfyUI 必须带 `--disable-cuda-malloc`**。Drama 3 的 FP8 Triton 内核读不了默认分配器(cudaMallocAsync)
   分出来的显存指针,预热时**整个 ComfyUI 进程 abort**(不是节点报错)。2026-12-18 实测换掉后 Qwen Image 2.1
   文生图热态仍是 11.0 秒、显存峰值不变。
+  节点自己会检查:分配器不对就直接报错、不加载,ComfyUI 进程不受影响。
 - **让位时放内存还是直接释放,看当时的可用内存**。放内存要占约 40 GiB;放了之后可用内存会低于
   `NOUS_DRAMA3_RAM_HEADROOM_GB`(默认 24)就改成直接释放。这台机器平时可用 55–60 GiB,所以多数时候是直接释放 ——
   2026-12-18 强行放内存时可用内存一度掉到 15 GiB,GPU 0 上的常驻模型和它共用这些内存。
