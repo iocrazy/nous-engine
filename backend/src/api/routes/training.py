@@ -58,6 +58,10 @@ class RunInput(Named):
     weight_decay: float = Field(default=0.01, ge=0, le=0.1)
     gradient_checkpointing_offload: bool = False
     model_cpu_offload: bool = False
+    optimizer: Literal["adamw", "adam", "sgd"] = "adamw"
+    dataset_num_workers: int = Field(default=0, ge=0, le=8)
+    trigger: str | None = None  # 规则在路由里校验(显式 422);只改 metadata.json 的描述,不进命令行
+    keep_checkpoints: int | None = Field(default=None, ge=1, le=100)  # 训练成功后只留最近 N 个 checkpoint
     resume_run: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     resume_checkpoint: str | None = Field(default=None, pattern=r"^(?:step|epoch)-[0-9]+\.safetensors$")
     auto_samples: AutoSamples | None = None  # 训练完成后自动生成「checkpoint × 提示词」样图
@@ -73,6 +77,22 @@ def _check_resolution(body: RunInput) -> None:
             raise HTTPException(422, "固定分辨率时不能设置最小像素数")
         if body.min_pixels > body.max_pixels:
             raise HTTPException(422, "最小像素数不能大于最大像素数")
+
+
+TRIGGER_MAX = 100
+
+
+def _clean_trigger(value: str | None) -> str | None:
+    if value is None:
+        return None
+    trigger = value.strip()
+    if not trigger:
+        raise HTTPException(422, "触发词不能为空")
+    if len(trigger) > TRIGGER_MAX:
+        raise HTTPException(422, f"触发词最多 {TRIGGER_MAX} 个字符")
+    if any(ord(char) < 32 or ord(char) == 127 for char in trigger):  # 换行、制表、NUL 等控制字符
+        raise HTTPException(422, "触发词不能包含换行或控制字符")
+    return trigger
 
 
 def _unprocessable(message: str, code: str) -> JSONResponse:
@@ -167,6 +187,8 @@ def _run_view(run: TrainingRun, samples_run: str | None = None) -> dict:
         "total_steps": _total_steps(run.spec),
         "source_run": run.spec.get("source_run"),
         "resume": run.spec.get("resume"), "rank": run.spec.get("rank"),
+        "optimizer": run.spec.get("optimizer", "adamw") if kind == "training" else None,
+        "trigger": run.spec.get("trigger"), "keep_checkpoints": run.spec.get("keep_checkpoints"),
         "checkpoint": run.spec.get("checkpoint"), "prompt": run.spec.get("prompt"), "seed": run.spec.get("seed"),
         "published": run.spec.get("published"),
         "mode": run.spec.get("mode", "image"),
@@ -314,6 +336,7 @@ def _edit_snapshot(body: RunInput, rows: list, slot_count: int) -> list[dict] | 
 @router.post("/runs", status_code=202)
 async def create_run(body: RunInput, session: AsyncSession = Depends(get_async_session)):
     _check_resolution(body)
+    trigger = _clean_trigger(body.trigger)
     found = await _dataset(session, body.dataset_id)  # 先 404(普通读,不持锁);模式建后不可改
     edit = found.mode == "edit"
     if edit and (body.group_keys is None or body.sample_ids is not None):
@@ -330,6 +353,7 @@ async def create_run(body: RunInput, session: AsyncSession = Depends(get_async_s
         "name", "dataset_id", "sample_ids", "group_keys", "allow_blank", "resume_run", "resume_checkpoint",
         "auto_samples",
     })
+    spec["trigger"] = trigger
     if body.auto_samples is not None:
         spec["auto_samples"] = body.auto_samples.model_dump(exclude_none=True)
     resume = await _resume_spec(session, body, "edit" if edit else "image")

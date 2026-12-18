@@ -41,6 +41,8 @@ PREVIEW_INPUT_TOKEN = re.compile(r"[0-9a-f]{32}")
 PREVIEW_INPUT_FILE = re.compile(r"([1-4])\.(?:png|jpg|webp)")
 PREVIEW_INPUT_TTL = 24 * 3600
 RUN_ID = re.compile(r"[0-9a-f]{32}")
+# 非默认优化器 → 训练器 --customized_optimizer 的类路径(构造参数 lr、weight_decay);adamw 是训练器默认,不加 flag
+OPTIMIZERS = {"adam": "torch.optim.Adam", "sgd": "torch.optim.SGD"}
 LORA_LIBRARY = "qwen2.1"
 # LoRA 库里可被测试器引用的文件名(相对 NOUS_TRAINING_LORA_ROOT):只认 qwen2.1/ 下一层
 LORA_FILE = re.compile(r"qwen2\.1/[\w.\- \u4e00-\u9fff]+\.safetensors")
@@ -398,12 +400,21 @@ def samples_command(config: TrainingConfig, model: Path, output: Path, spec: dic
     return [str(config.trainer / ".venv/bin/python"), str(SAMPLE_SHEET_SCRIPT), str(config_file)]
 
 
+def with_trigger(caption: str, trigger: str | None) -> str:
+    """训练描述加触发词前缀:已含该词(大小写敏感的子串)不变,空描述就是触发词本身。"""
+    if not trigger or trigger in caption:
+        return caption
+    return f"{trigger}, {caption}" if caption else trigger
+
+
 def metadata_rows(spec: dict) -> list[dict]:
-    """训练用 metadata.json 的行。没有 mode 键的快照是普通图片 run,行格式与一期逐字节一致。"""
+    """训练用 metadata.json 的行。没有 mode 键的快照是普通图片 run,行格式与一期逐字节一致。
+    触发词只改这里的 prompt,快照里的描述不变。"""
+    trigger = spec.get("trigger")
     if spec.get("mode") == "edit":
-        return [{"image": sample["file"], "edit_image": sample["edit_files"], "prompt": sample["caption"]}
-                for sample in spec["samples"]]
-    return [{"image": sample["file"], "prompt": sample["caption"]} for sample in spec["samples"]]
+        return [{"image": sample["file"], "edit_image": sample["edit_files"],
+                 "prompt": with_trigger(sample["caption"], trigger)} for sample in spec["samples"]]
+    return [{"image": sample["file"], "prompt": with_trigger(sample["caption"], trigger)} for sample in spec["samples"]]
 
 
 def total_steps(spec: dict) -> int:
@@ -435,6 +446,9 @@ def training_command(config: TrainingConfig, model: Path, dataset: Path, directo
         *(["--weight_decay", str(spec["weight_decay"])] if spec.get("weight_decay", 0.01) != 0.01 else []),
         *(["--use_gradient_checkpointing_offload"] if spec.get("gradient_checkpointing_offload") else []),
         *(["--enable_model_cpu_offload"] if spec.get("model_cpu_offload") else []),
+        *(["--customized_optimizer", OPTIMIZERS[spec["optimizer"]]]
+          if spec.get("optimizer", "adamw") != "adamw" else []),
+        *(["--dataset_num_workers", str(spec["dataset_num_workers"])] if spec.get("dataset_num_workers") else []),
         *(["--lora_checkpoint", str(config.data / "runs" / spec["resume"]["run"] / spec["resume"]["checkpoint"])]
           if spec.get("resume") else []),
     ]
@@ -443,6 +457,27 @@ def training_command(config: TrainingConfig, model: Path, dataset: Path, directo
 def artifact_order(name: str) -> tuple[bool, int]:
     """step-* 在前、epoch-* 在后,各自按数字升序;字典序会把 step-1000 排到 step-500 前面。"""
     return name.startswith("epoch"), int(re.search(r"[0-9]+", name)[0])
+
+
+def prune_checkpoints(directory: Path, keep: int) -> list[str]:
+    """只留按 artifact_order 排序的最后 keep 个 checkpoint(必含最终权重),删掉其余并返回被删的文件名。
+    只碰匹配 ARTIFACT 的常规文件(不跟随符号链接);删不掉的只记日志。"""
+    try:
+        found = sorted((path.name for path in directory.iterdir()
+                        if ARTIFACT.fullmatch(path.name) and path.is_file() and not path.is_symlink()),
+                       key=artifact_order)
+    except OSError:
+        logger.exception("Failed to list checkpoints in %s", directory)
+        return []
+    removed = []
+    for name in found[:max(0, len(found) - keep)]:
+        try:
+            (directory / name).unlink()
+        except OSError:
+            logger.exception("Failed to delete checkpoint %s", directory / name)
+            continue
+        removed.append(name)
+    return removed
 
 
 def pick_checkpoints(artifacts: list[str], limit: int = 8) -> list[str]:
@@ -605,6 +640,14 @@ async def _execute(config: TrainingConfig, run: TrainingRun, lease: int) -> None
                 raise ValueError("训练器未生成完整的样图")
         elif not run_metrics(output)["artifacts"]:
             raise ValueError("训练器未产出 checkpoint。请查看日志。")
+        if kind == "training" and run.spec.get("keep_checkpoints"):
+            # 在准备自动样图之前裁剪:样图任务只引用留下来的 checkpoint;裁剪出错不影响训练结果
+            try:
+                removed = prune_checkpoints(output, run.spec["keep_checkpoints"])
+                if removed:
+                    logger.info("Training run %s pruned checkpoints: %s", run.id, ", ".join(removed))
+            except Exception:
+                logger.exception("Failed to prune checkpoints of training run %s", run.id)
         status = "completed"
         if kind == "training" and run.spec.get("auto_samples"):
             # 样图任务在写 completed 之前备好,与 completed 同一事务落库:不会出现「已完成但样图还没排」的间隙
