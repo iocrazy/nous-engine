@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
-  cellIndex, cellReady, checkpointLabel, isNotice, liveCellIndex, liveCellState, liveCheckpoints, liveFrontier, sampleName, samplesStatus,
+  cellIndex, cellReady, checkpointLabel, isNotice, liveCellIndex, liveCellStates, liveCheckpoints, liveSampleNames, sampleName, samplesStatus,
 } from './samples'
 
 describe('sample names', () => {
@@ -78,44 +78,40 @@ describe('liveCellIndex', () => {
   })
 })
 
-describe('liveFrontier', () => {
-  it('is the count of written images while nothing failed to load', () => {
-    expect(liveFrontier(0, [])).toBe(0)
-    expect(liveFrontier(4, [])).toBe(4)
-  })
-  it('moves past every gap below it, since images are written strictly in order', () => {
-    // 2 prompts: base 0-1 written, step-500 (2-3) failed, step-1000 (4-5) written: done = 4.
-    expect(liveFrontier(4, [2])).toBe(5)
-    expect(liveFrontier(4, [3, 2])).toBe(6)
-  })
-  it('ignores failures at or beyond it (not reached yet)', () => {
-    expect(liveFrontier(4, [4, 5])).toBe(4)
-    // A gap below lets the next failure count too.
-    expect(liveFrontier(4, [2, 4])).toBe(6)
+describe('liveSampleNames', () => {
+  it('lists every image in grid order: column by column, prompts in order', () => {
+    expect(liveSampleNames(['base', 'step-3'], 2)).toEqual(['base-p0.png', 'base-p1.png', 'step-3-p0.png', 'step-3-p1.png'])
+    expect(liveSampleNames(['step-3', 'step-6'], 1)).toEqual(['step-3-p0.png', 'step-6-p0.png'])
+    expect(liveSampleNames(['base'], 2)).toEqual(['base-p0.png', 'base-p1.png'])
+    expect(liveSampleNames(['base', 'step-3'], 0)).toEqual([])
   })
 })
 
-describe('liveCellState', () => {
-  const active = { done: 4, finished: false, frontier: 4, maxLoaded: 3 }
-  it('requests a cell below the frontier and waits on the rest while the run is active', () => {
-    expect(liveCellState(3, active)).toBe('image')
-    expect(liveCellState(4, active)).toBe('pending')
-    expect(liveCellState(9, active)).toBe('pending')
+describe('liveCellStates', () => {
+  const stems = ['base', 'step-1', 'step-2', 'step-3']
+  const live = (present: string[]) => ({ prompts: ['a', 'b'], stems, done: present.length, present })
+
+  it('shows present images and waits on the rest while the run is active', () => {
+    expect(liveCellStates(live(['base-p0.png', 'base-p1.png', 'step-1-p0.png']), true)).toEqual(
+      ['image', 'image', 'image', 'pending', 'pending', 'pending', 'pending', 'pending'])
   })
-  it('requests every cell once the run stopped', () => {
-    expect(liveCellState(9, { ...active, finished: true })).toBe('image')
+  it('marks a gap before a later present image 未生成, even while active', () => {
+    // step-1's render failed after its first prompt; step-2 is written.
+    expect(liveCellStates(live(['base-p0.png', 'base-p1.png', 'step-1-p0.png', 'step-2-p0.png']), true)).toEqual(
+      ['image', 'image', 'image', 'missing', 'image', 'pending', 'pending', 'pending'])
   })
-  it('marks a failed cell 未生成 once a later cell loaded', () => {
-    expect(liveCellState(2, { ...active, frontier: 6, maxLoaded: 5, failedAt: 4 })).toBe('missing')
-    // Even when it failed at an older count: a gap never fills.
-    expect(liveCellState(2, { ...active, frontier: 6, maxLoaded: 5, failedAt: 2 })).toBe('missing')
+  it('marks everything absent 未生成 once the run stopped', () => {
+    expect(liveCellStates(live(['base-p0.png', 'base-p1.png', 'step-2-p1.png']), false)).toEqual(
+      ['image', 'image', 'missing', 'missing', 'missing', 'image', 'missing', 'missing'])
   })
-  it('keeps a failed cell pending until the count moves, then retries it', () => {
-    expect(liveCellState(4, { ...active, frontier: 6, failedAt: 4 })).toBe('pending')
-    expect(liveCellState(4, { ...active, done: 6, frontier: 6, failedAt: 4 })).toBe('image')
+  it('handles no prompts, a base-only grid and a resumed run without base', () => {
+    expect(liveCellStates({ prompts: [], stems, done: 0, present: [] }, true)).toEqual([])
+    expect(liveCellStates({ prompts: ['a'], stems: ['base'], done: 1, present: ['base-p0.png'] }, false)).toEqual(['image'])
+    expect(liveCellStates({ prompts: ['a'], stems: ['step-1', 'step-2'], done: 1, present: ['step-2-p0.png'] }, true))
+      .toEqual(['missing', 'image'])
   })
-  it('marks a failed cell 未生成 after the run stopped, but retries one that failed at an older count first', () => {
-    expect(liveCellState(4, { ...active, finished: true, failedAt: 4 })).toBe('missing')
-    expect(liveCellState(4, { ...active, done: 6, finished: true, failedAt: 4 })).toBe('image')
+  it('ignores names that are not cells of the grid', () => {
+    expect(liveCellStates({ prompts: ['a'], stems: ['base', 'step-1'], done: 1, present: ['step-9-p0.png'] }, true))
+      .toEqual(['pending', 'pending'])
   })
 })

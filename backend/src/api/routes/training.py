@@ -173,19 +173,21 @@ def _total_steps(spec: dict) -> int:
 
 
 def _live_samples(run: TrainingRun) -> dict | None:
-    """训练中样图的网格:各提示词、应有的各列与已写好的图数(只数应有的文件名,正在写的 .半张 不算)。"""
+    """训练中样图的网格:各提示词、应有的各列、已写好的图(present,只认应有的文件名,正在写的 .半张 不算;
+    按网格顺序)与其张数。前端只按 present 判断格子,不靠请求失败去猜缺口。"""
     if not studio.live_samples_enabled(run.spec):
         return None
     if studio.live_checkpoint_count(run.spec) > studio.LIVE_SAMPLES_MAX_CHECKPOINTS:
         return None  # 提交时已拒;异常行不在列表视图里列出巨量名字
-    expected = set(studio.live_sample_images(run.spec))
+    expected = studio.live_sample_images(run.spec)  # 网格顺序
     try:  # 列表页每行都会走到这里:列一次目录,不逐个文件 stat
         with os.scandir(studio.settings().data / "runs" / run.id) as entries:
-            done = sum(1 for entry in entries
-                       if entry.name in expected and entry.is_file(follow_symlinks=False))
+            found = {entry.name for entry in entries if entry.is_file(follow_symlinks=False)}
     except OSError:  # 还没开始(目录不存在)
-        done = 0
-    return {"prompts": run.spec["auto_samples"]["prompts"], "stems": studio.live_sample_stems(run.spec), "done": done}
+        found = set()
+    present = [name for name in expected if name in found]
+    return {"prompts": run.spec["auto_samples"]["prompts"], "stems": studio.live_sample_stems(run.spec),
+            "done": len(present), "present": present}
 
 
 def _run_view(run: TrainingRun, samples_run: str | None = None) -> dict:

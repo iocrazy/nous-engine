@@ -1,4 +1,4 @@
-import { RUN_STATUS } from './api'
+import { RUN_STATUS, type LiveSamples } from './api'
 
 /** A grid cell the user opened for comparison: the sample run's base image and one checkpoint's image. */
 export type SamplePair = {
@@ -66,30 +66,22 @@ export function liveCellIndex(stems: string[], checkpoint: string | null, prompt
   return stems.indexOf(checkpoint === null ? 'base' : checkpointLabel(checkpoint)) * promptCount + prompt
 }
 
-/**
- * How far (by `cellIndex`) the training run has written its live samples. Images are written strictly in order and
- * `done` counts the files that exist, so every gap below the frontier (a cell whose image failed to load — a render
- * that failed for good) pushes it one further.
- */
-export function liveFrontier(done: number, failed: number[]): number {
-  let frontier = done
-  for (const index of [...failed].sort((a, b) => a - b)) if (index < frontier) frontier++
-  return frontier
+/** Every 训练中样图 file name in the order the training process writes them (the order of `liveCellIndex`). */
+export function liveSampleNames(stems: string[], promptCount: number): string[] {
+  return stems.flatMap(stem => Array.from({ length: promptCount }, (_, index) => `${stem}-p${index}.png`))
 }
 
 export type LiveCell = 'image' | 'pending' | 'missing'
 
 /**
- * One 训练中样图 cell: `image` = request it, `pending` = the loading placeholder, `missing` = 未生成.
- * `failedAt` is the `done` count at which its image failed to load (absent when it has not failed); `maxLoaded` the
- * highest cell index whose image loaded (-1 for none); `finished` = the run is no longer active.
+ * State of every 训练中样图 cell, by `liveCellIndex`, from the files the backend reports (`present`): `image` = the
+ * file exists; `missing` (未生成) = it does not and either a later cell's file exists (images are written in order, so a
+ * gap never fills) or the run is no longer `active`; `pending` = not written yet.
  */
-export function liveCellState(index: number, { done, finished, frontier, maxLoaded, failedAt }: {
-  done: number; finished: boolean; frontier: number; maxLoaded: number; failedAt?: number
-}): LiveCell {
-  if (failedAt !== undefined) {
-    if (maxLoaded > index) return 'missing' // a later image exists: this render failed and never comes back
-    if (failedAt === done) return finished ? 'missing' : 'pending'
-  }
-  return finished || index < frontier ? 'image' : 'pending'
+export function liveCellStates(live: LiveSamples, active: boolean): LiveCell[] {
+  const names = liveSampleNames(live.stems, live.prompts.length)
+  const present = new Set(live.present)
+  const last = names.reduce((found, name, index) => present.has(name) ? index : found, -1)
+  return names.map((name, index) =>
+    present.has(name) ? 'image' : !active || index < last ? 'missing' : 'pending')
 }

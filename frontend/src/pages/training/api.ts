@@ -50,12 +50,13 @@ export type Run = {
   /** Test runs: the LoRAs stacked onto the base model. */
   loras?: TestLora[];
   /**
-   * Training runs that render samples during training (null otherwise): the prompts, the columns (`base`, then one
-   * stem per checkpoint the trainer will save) and how many of the images exist.
+   * Training runs that render samples during training (null otherwise): the prompts, the columns (`base` unless the
+   * run resumes from a LoRA, then one stem per checkpoint the trainer will save) and the images that exist.
    */
   live_samples?: LiveSamples | null;
 }
-export type LiveSamples = { prompts: string[]; stems: string[]; done: number }
+/** `present`: the file names (`<stem>-p<prompt>.png`) that exist, in grid order; `done` is their count. */
+export type LiveSamples = { prompts: string[]; stems: string[]; done: number; present: string[] }
 export type RunDetail = Run & { step: number; log: string; artifacts: string[]; loss: { step: number; loss: number }[] }
 export type Download = {
   id: string | null; state: string | null; source: string | null; error: string | null;

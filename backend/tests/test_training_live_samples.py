@@ -101,7 +101,7 @@ async def test_during_mode_enqueues_no_samples_run(db_client, db_session, tmp_pa
     run_id = await submit(db_client, dataset_id, sample_id, auto_samples=DURING)
     assert (await load_run(run_id)).spec["auto_samples"]["when"] == "during"
     queued = (await db_client.get(f"{RUNS}/{run_id}")).json()
-    assert queued["live_samples"] == {"prompts": AUTO["prompts"], "stems": ["base", "epoch-0"], "done": 0}
+    assert queued["live_samples"] == {"prompts": AUTO["prompts"], "stems": ["base", "epoch-0"], "done": 0, "present": []}
 
     trained = await execute(config, run_id)
     assert trained.status == "completed" and trained.error is None
@@ -109,7 +109,8 @@ async def test_during_mode_enqueues_no_samples_run(db_client, db_session, tmp_pa
     assert [item["kind"] for item in runs] == ["training"]  # 没有排样图任务
     view = runs[0]
     assert view["samples_run"] is None
-    assert view["live_samples"] == {"prompts": AUTO["prompts"], "stems": ["base", "epoch-0"], "done": 4}
+    assert view["live_samples"] == {"prompts": AUTO["prompts"], "stems": ["base", "epoch-0"], "done": 4,
+                                    "present": ["base-p0.png", "base-p1.png", "epoch-0-p0.png", "epoch-0-p1.png"]}
     assert (config.data / "runs" / run_id / "live_samples.json").is_file()
 
 
@@ -147,8 +148,8 @@ async def test_during_with_cpu_offload_is_422(db_client, tmp_path, monkeypatch):
     assert bad.status_code in (400, 422)
 
 
-async def seed_training(db_session, dataset_id, auto_samples, *, status="running"):
-    spec = {"epochs": 1, "repeat": 1, "save_steps": 0, "samples": [{"file": "a.png", "caption": "x"}]}
+async def seed_training(db_session, dataset_id, auto_samples, *, status="running", epochs=1):
+    spec = {"epochs": epochs, "repeat": 1, "save_steps": 0, "samples": [{"file": "a.png", "caption": "x"}]}
     if auto_samples is not None:
         spec["auto_samples"] = auto_samples
     run = TrainingRun(id=uuid4().hex, dataset_id=dataset_id, name="训练", status=status, spec=spec)
@@ -174,7 +175,7 @@ async def test_live_sample_file_is_served_from_training_run(db_client, db_sessio
     (directory / "epoch-0-p0.png").symlink_to(directory / "train.log")
     assert (await db_client.get(f"{RUNS}/{run_id}/samples/epoch-0-p0.png")).status_code == 404
     view = (await db_client.get(f"{RUNS}/{run_id}")).json()
-    assert view["live_samples"] == {"prompts": ["a"], "stems": ["base", "epoch-0"], "done": 1}
+    assert view["live_samples"] == {"prompts": ["a"], "stems": ["base", "epoch-0"], "done": 1, "present": ["base-p0.png"]}
 
     # 训练完成后出图模式与旧任务:训练目录里的图不经这个接口给出
     for auto in (SAMPLES, None):
@@ -183,6 +184,25 @@ async def test_live_sample_file_is_served_from_training_run(db_client, db_sessio
         (config.data / "runs" / other / "base-p0.png").write_bytes(b"x")
         assert (await db_client.get(f"{RUNS}/{other}/samples/base-p0.png")).status_code == 404
         assert (await db_client.get(f"{RUNS}/{other}")).json()["live_samples"] is None
+
+
+@pytest.mark.asyncio
+async def test_live_view_lists_present_images_in_grid_order(db_client, db_session, tmp_path, monkeypatch):
+    """present 只含应有的文件名、按网格顺序(列 → 提示词),中间缺的图留空;done == len(present)。"""
+    config = setup_trainer(tmp_path, monkeypatch)
+    dataset_id, _ = await create_sample(db_client)
+    run_id = await seed_training(db_session, dataset_id, {**DURING, "prompts": ["a", "b"]}, epochs=3)
+    directory = config.data / "runs" / run_id
+    directory.mkdir(parents=True)
+    # 写入顺序打乱;epoch-0 整列失败,epoch-1 只出了第 2 张之前的一张,另有无关文件与越界的列
+    for name in ("epoch-2-p1.png", "base-p1.png", "epoch-1-p0.png", "base-p0.png", "epoch-2-p0.png",
+                 "epoch-3-p0.png", "base-p2.png", "notes.png"):
+        (directory / name).write_bytes(b"x")
+    (directory / "epoch-1-p1.png").mkdir()  # 不是常规文件
+    live = (await db_client.get(f"{RUNS}/{run_id}")).json()["live_samples"]
+    assert live["stems"] == ["base", "epoch-0", "epoch-1", "epoch-2"]
+    assert live["present"] == ["base-p0.png", "base-p1.png", "epoch-1-p0.png", "epoch-2-p0.png", "epoch-2-p1.png"]
+    assert live["done"] == len(live["present"])
 
 
 @pytest.mark.asyncio

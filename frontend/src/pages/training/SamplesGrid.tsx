@@ -3,22 +3,19 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { apiFetch } from '../../api/client'
 import { ACTIVE, RETRYABLE, ROOT, request, type LiveSamples, type RunDetail } from './api'
 import {
-  cellIndex, cellReady, checkpointLabel, liveCellIndex, liveCellState, liveCheckpoints, liveFrontier, sampleName,
-  samplesStatus, type SamplePair,
+  cellIndex, cellReady, checkpointLabel, liveCellIndex, liveCellStates, liveCheckpoints, sampleName, samplesStatus,
+  type SamplePair,
 } from './samples'
 
 const placeholder = (label: string, state = '未生成') =>
   <span className="training-samples-empty" aria-label={`${label}(${state})`}>…</span>
 const missing = (label: string) => <span className="training-samples-empty" aria-label={`${label}(未生成)`}>未生成</span>
 
-/**
- * An image, as a button into the comparison when `onOpen` is given. `eager`: load even while scrolled out of view
- * (the live grid needs every load / error event to find gaps).
- */
-function Picture({ url, label, onOpen, onLoad, onError, eager = false }: {
-  url: string; label: string; onOpen?: () => void; onLoad?: () => void; onError: () => void; eager?: boolean
+/** An image, as a button into the comparison when `onOpen` is given. */
+function Picture({ url, label, onOpen, onError }: {
+  url: string; label: string; onOpen?: () => void; onError: () => void
 }) {
-  const image = <img src={url} alt={label} loading={eager ? 'eager' : 'lazy'} onLoad={onLoad} onError={onError} />
+  const image = <img src={url} alt={label} loading="lazy" onError={onError} />
   return onOpen ? <button type="button" onClick={onOpen} title="在效果预览中对比">{image}</button> : image
 }
 
@@ -111,20 +108,27 @@ export default function SamplesGrid({ samplesRun, viewing, onOpen }: Props) {
 }
 
 /**
+ * A 训练中样图 file the backend reports as written. A failed load (a network blip) is retried once with a cache-buster;
+ * after that the browser's broken image stays — the cell never turns 未生成 for a file that exists.
+ */
+function LiveImage({ url, label, onOpen }: { url: string; label: string; onOpen?: () => void }) {
+  const [retried, setRetried] = useState(false)
+  return <Picture url={retried ? `${url}?retry=1` : url} label={label} onOpen={onOpen}
+    onError={() => setRetried(true)} />
+}
+
+/**
  * 训练中样图: the grid a training run renders itself after each checkpoint it saves (`live_samples`), images served by
- * the training run. Mount it keyed on the run: what loaded and what failed is remembered per run.
+ * the training run. Which cells exist comes from the backend (`present`); only those are requested.
  */
 export function LiveSamplesGrid({ run, live, onOpen }: {
   run: RunDetail; live: LiveSamples; onOpen: (pair: SamplePair) => void
 }) {
-  const [maxLoaded, setMaxLoaded] = useState(-1)
-  // Cell index -> the `done` count at which its image failed to load.
-  const [failed, setFailed] = useState<ReadonlyMap<number, number>>(new Map())
   const { prompts, stems, done } = live
   const base = stems.includes('base')
   const checkpoints = liveCheckpoints(stems)
   const finished = !ACTIVE.includes(run.status)
-  const frontier = liveFrontier(done, [...failed.keys()])
+  const states = liveCellStates(live, !finished)
   const total = stems.length * prompts.length
   return (
     <section className="training-samples-grid">
@@ -133,23 +137,13 @@ export function LiveSamplesGrid({ run, live, onOpen }: {
       {!base && <p>续训任务没有底模样图,不能对比</p>}
       <SampleTable prompts={prompts} checkpoints={checkpoints} base={base} cell={(name, _column, index, prompt) => {
         const label = name === null ? `底模 ${index + 1}` : `${checkpointLabel(name)} ${index + 1}`
-        const cell = liveCellIndex(stems, name, index, prompts.length)
-        const state = liveCellState(cell, { done, finished, frontier, maxLoaded, failedAt: failed.get(cell) })
+        const state = states[liveCellIndex(stems, name, index, prompts.length)]
         if (state === 'missing') return missing(label)
         if (state === 'pending') return placeholder(label, '等待生成')
-        return <Picture url={`${ROOT}/runs/${run.id}/samples/${sampleName(name, index)}`} label={label} eager
-          onOpen={name !== null && base
-            ? () => onOpen({ samplesRun: run.id, source: run.id, checkpoint: name, index, prompt }) : undefined}
-          onLoad={() => {
-            setMaxLoaded(previous => Math.max(previous, cell))
-            setFailed(previous => {
-              if (!previous.has(cell)) return previous
-              const next = new Map(previous)
-              next.delete(cell)
-              return next
-            })
-          }}
-          onError={() => setFailed(previous => new Map(previous).set(cell, done))} />
+        // The comparison needs this prompt's base image too.
+        const comparable = name !== null && base && states[liveCellIndex(stems, null, index, prompts.length)] === 'image'
+        return <LiveImage url={`${ROOT}/runs/${run.id}/samples/${sampleName(name, index)}`} label={label}
+          onOpen={comparable ? () => onOpen({ samplesRun: run.id, source: run.id, checkpoint: name, index, prompt }) : undefined} />
       }} />
     </section>
   )

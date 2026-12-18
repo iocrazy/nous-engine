@@ -96,27 +96,38 @@ describe('RunsTab with samples rendered during training', () => {
     return onOpenSample
   }
 
-  it('requests the images written so far and marks a failed column 未生成 once a later one loaded', async () => {
-    // base and step-2 are written, step-1's render failed: done = 2.
-    const onOpen = mount({ prompts: ['a cat'], stems: ['base', 'step-1', 'step-2', 'step-3'], done: 2 })
-    const failed = await screen.findByAltText('step-1 1')
-    expect(screen.getByAltText('底模 1').getAttribute('src')).toBe(`/api/v1/training/runs/${TRAINING}/samples/base-p0.png`)
-    expect(screen.getByLabelText('step-2 1(等待生成)')).toBeTruthy()
-    fireEvent.error(failed)
-    // The gap moves the frontier on: step-2 is requested, step-1 waits for proof that it never comes.
+  it('requests only the images the backend reports and marks a gap before a later image 未生成', async () => {
+    // step-1's render failed; step-2's first image is written.
+    const onOpen = mount({ prompts: ['a cat', 'a dog'], stems: ['base', 'step-1', 'step-2', 'step-3'], done: 3,
+      present: ['base-p0.png', 'base-p1.png', 'step-2-p0.png'] })
     const later = await screen.findByAltText('step-2 1')
-    expect(screen.getByLabelText('step-1 1(等待生成)')).toBeTruthy()
-    fireEvent.load(later)
-    expect(await screen.findByLabelText('step-1 1(未生成)')).toBeTruthy()
+    expect(later.getAttribute('src')).toBe(`/api/v1/training/runs/${TRAINING}/samples/step-2-p0.png`)
+    expect(screen.getByLabelText('step-1 1(未生成)')).toBeTruthy()
+    expect(screen.getByLabelText('step-1 2(未生成)')).toBeTruthy()
+    expect(screen.getByLabelText('step-2 2(等待生成)')).toBeTruthy()
     expect(screen.getByLabelText('step-3 1(等待生成)')).toBeTruthy()
-    fireEvent.click(later)
+    expect(screen.queryByAltText('step-1 1')).toBeNull()
+    // A failed load of a written file is retried once with a cache-buster and never turns 未生成.
+    fireEvent.error(later)
+    expect(screen.getByAltText('step-2 1').getAttribute('src')).toContain('step-2-p0.png?retry=1')
+    fireEvent.error(screen.getByAltText('step-2 1'))
+    expect(screen.getByAltText('step-2 1')).toBeTruthy()
+    fireEvent.click(screen.getByAltText('step-2 1'))
     expect(onOpen).toHaveBeenCalledWith({
       samplesRun: TRAINING, source: TRAINING, checkpoint: 'step-2.safetensors', index: 0, prompt: 'a cat',
     })
   })
 
+  it('offers no comparison when the base image of that prompt is missing', async () => {
+    const onOpen = mount({ prompts: ['a cat'], stems: ['base', 'step-1'], done: 1, present: ['step-1-p0.png'] })
+    const image = await screen.findByAltText('step-1 1')
+    expect(screen.getByLabelText('底模 1(未生成)')).toBeTruthy()
+    fireEvent.click(image)
+    expect(onOpen).not.toHaveBeenCalled()
+  })
+
   it('shows no base column for a resumed run and offers no comparison', async () => {
-    const onOpen = mount({ prompts: ['a cat'], stems: ['step-1', 'step-2'], done: 1 })
+    const onOpen = mount({ prompts: ['a cat'], stems: ['step-1', 'step-2'], done: 1, present: ['step-1-p0.png'] })
     const image = await screen.findByAltText('step-1 1')
     expect(image.getAttribute('src')).toBe(`/api/v1/training/runs/${TRAINING}/samples/step-1-p0.png`)
     expect(screen.queryByText('底模')).toBeNull()
