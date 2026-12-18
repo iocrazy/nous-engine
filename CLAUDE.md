@@ -121,8 +121,10 @@ The UI route `/api-keys` is the React Router path users see; the backend endpoin
 - 两张卡(PCI 序,`src/api/main.py` setdefault 了 `CUDA_DEVICE_ORDER=PCI_BUS_ID`):
   `cuda:0` = RTX PRO 5000 Blackwell 71.7GiB(`GPU-f4334111-b8d2-4df3-ea0f-6177698f8ce9`)
   承**全部推理服务**(LLM/ASR/embedding/OCR);`cuda:1` = RTX PRO 6000 Blackwell 95.6GiB
-  (`GPU-d24ed424-5712-55e9-9b95-77d997ac80dc`)**ComfyUI 主用**(两个按需例外,都是 `gpu: 1`、非常驻、ttl 1h,加载前确认 ComfyUI 没在渲染:2026-09-27 的
-  Qwen3-VL-Reranker-8B,2026-12-17 的 Fish Audio Drama 3 —— 后者占 ~43 GiB,见「Fish Audio Drama 3」节),systemd 单元用 UUID 钉卡
+  (`GPU-d24ed424-5712-55e9-9b95-77d997ac80dc`)**ComfyUI 主用**(三个按需例外,都是 `gpu: 1`、非常驻,加载前确认 ComfyUI 没在渲染:2026-09-27 的
+  Qwen3-VL-Reranker-8B(ttl 1h),2026-12-17 的 WeMM-Video 35B NVFP4(~38 GiB,ttl 10 分钟,调用方可用 API key 唤醒,
+  见 `docs/wemm-video.md`)和 Fish Audio Drama 3(~43 GiB,ttl 1h,见「Fish Audio Drama 3」节)。
+  **后两个装不下同一张卡**:ComfyUI 空闲 47 + 38 + 43 > 95.6 GiB,谁先加载谁占着,另一个加载会报 `ModelLoadError`),systemd 单元用 UUID 钉卡
   (索引随插拔漂移,UUID 不会;MOSS ASR 子进程同理用 UUID)。2026-09-20 原先两张 RTX 3090
   (旧索引 0/2,NVLink 互联)已物理拔除,`hardware.yaml` 的跨卡组 `llm-tp` 随之删除,现在
   只有 `llm`/`tts` 两个**单卡组**(`image` 组已随图像引擎删除,见「图像引擎」节),**没有
@@ -330,6 +332,7 @@ The UI route `/api-keys` is the React Router path users see; the backend endpoin
   适配器测试一律 mock `subprocess.Popen`。
 - **放在 GPU 1(Pro 6000)且绝不设常驻**(用户 2026-12-17 决定):ComfyUI 空闲时自己占 ~47 GiB,
   本模型在载时整卡只剩 2–6 GiB,两边基本不能同时干活。显存是纯 PyTorch 按需分配,没有比例旋钮。
+  同卡的 WeMM-Video(38 GiB)也和它互斥:WeMM-Video 在载时本模型加载不了,反过来调用方唤醒 WeMM-Video 会拿到 503。
 
 ## 语音多合一 (`nous-tts-all-in-one`) 与音色库
 

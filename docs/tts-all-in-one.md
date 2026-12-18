@@ -19,6 +19,9 @@ curl --noproxy '*' -sS "${auth[@]}" -X POST "$BASE/api/v1/engines/fishaudio_dram
 
 然后给要调用它的 API key 授权这个服务(和其他服务一样)。
 
+加载前 GPU 1 要有约 44 GiB 空闲:ComfyUI 在出图、或同卡的 WeMM-Video(38 GiB,闲置 10 分钟自动卸载)在载时加载会失败;
+反过来 Drama 3 在载时,调用方唤醒 WeMM-Video 会拿到 503。
+
 **服务不会自己加载模型。** Drama 3 闲置 1 小时自动卸载;卸载后提交的任务立刻失败,错误以
 `model_not_ready` 开头。这是有意的:它和 ComfyUI 共用 GPU 1,基本二选一,什么时候让谁用是人的决定。
 
