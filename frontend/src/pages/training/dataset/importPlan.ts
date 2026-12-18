@@ -1,3 +1,5 @@
+import { slotForFolder } from './groups'
+
 export type ImportItem = {
   image: File
   caption: File | undefined
@@ -29,4 +31,30 @@ export function planImport(files: File[], subfolders: boolean): { items: ImportI
   })
   const unmatched = [...txt].filter(([key]) => !imageKeys.has(key)).map(([, file]) => pathOf(file))
   return { items, unmatched }
+}
+
+export type EditImportItem = { image: File; caption: File | undefined; slot: number }
+
+/**
+ * Edit-dataset import. With `fixedSlot` (a column's own upload) every image goes to that slot; otherwise the
+ * first-level folder picks it (`slotForFolder`) and images it cannot place are counted in `skipped`.
+ * Same-name TXT become captions only for outputs (slot 0).
+ */
+export function planEditImport(files: File[], slots: string[], fixedSlot: number | null) {
+  const { items, unmatched } = planImport(files, fixedSlot === null)
+  const routed: EditImportItem[] = []
+  let skipped = 0
+  for (const { image, caption, folder } of items) {
+    const slot = fixedSlot ?? (folder === null ? null : slotForFolder(folder, slots))
+    if (slot === null) skipped++
+    else routed.push({ image, caption: slot === 0 ? caption : undefined, slot })
+  }
+  return { items: routed, skipped, unmatched }
+}
+
+/** Text of a same-name TXT sidecar ('' when there is none). */
+export async function captionSidecar(file: File | undefined) {
+  if (!file) return ''
+  if (file.size > 32 * 1024) throw new Error(`${file.name} 超过 TXT 大小限制`)
+  return (await file.text()).trim()
 }

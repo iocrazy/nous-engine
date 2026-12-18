@@ -7,6 +7,7 @@ export type BatchBody =
   | { action: 'delete' }
   | { action: 'reorder' }
   | { action: 'caption_edit'; prefix: string; suffix: string; find: string; replace: string }
+  | { action: 'regroup'; group_key: string | null }
 
 /** The only caller of the batch endpoint. */
 export function postBatch(datasetId: string, sampleIds: string[], body: BatchBody) {

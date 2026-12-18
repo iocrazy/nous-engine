@@ -11,9 +11,11 @@ type Props = {
   /** Replace the picked set among the visible ids; picked ids that are not visible stay untouched. */
   onReplaceVisible: (ids: string[]) => void
   onClear: () => void
+  /** Unit after the picked count, e.g. 「组」. */
+  unit?: string
 }
 
-export default function SelectionBar({ visibleIds, picked, pickedCount, onReplaceVisible, onClear }: Props) {
+export default function SelectionBar({ visibleIds, picked, pickedCount, onReplaceVisible, onClear, unit = '' }: Props) {
   const [start, setStart] = useState(1)
   const [step, setStep] = useState(2)
   return (
@@ -24,7 +26,7 @@ export default function SelectionBar({ visibleIds, picked, pickedCount, onReplac
       <label>起始<input type="number" min={1} value={start} onChange={e => setStart(Number(e.target.value))} /></label>
       <label>间隔<input type="number" min={1} value={step} onChange={e => setStep(Number(e.target.value))} /></label>
       <button disabled={!visibleIds.length} onClick={() => onReplaceVisible(selectInterval(visibleIds, start, step))}>按间隔选择</button>
-      <span role="status">已选 {pickedCount}</span>
+      <span role="status">已选 {pickedCount}{unit && ` ${unit}`}</span>
     </div>
   )
 }

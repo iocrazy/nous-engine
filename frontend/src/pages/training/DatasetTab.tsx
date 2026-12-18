@@ -3,11 +3,15 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { confirmDialog } from '../../stores/confirm'
 import { apiFetch } from '../../api/client'
 import GalleryImagePicker from '../../components/playground/GalleryImagePicker'
-import { ROOT, request, useDatasetDetail, useReportError, type Dataset, type Folder, type Tab } from './api'
+import {
+  ROOT, request, useDatasetDetail, useReportError, type Dataset, type DatasetMode, type Folder, type Tab,
+} from './api'
+import EditDatasetTab from './EditDatasetTab'
 import BatchPanel from './dataset/BatchPanel'
 import type { BatchContext } from './dataset/batchContext'
 import { errorDetail } from './dataset/batch'
-import { planImport } from './dataset/importPlan'
+import DatasetPicker from './dataset/DatasetPicker'
+import { captionSidecar, planImport } from './dataset/importPlan'
 import FolderList from './dataset/FolderList'
 import type { ViewMode } from './dataset/format'
 import SampleList from './dataset/SampleList'
@@ -17,12 +21,6 @@ import {
 } from './dataset/selection'
 
 type CaptionFilter = 'all' | 'labeled' | 'empty' | 'failed'
-
-async function captionSidecar(file: File | undefined) {
-  if (!file) return ''
-  if (file.size > 32 * 1024) throw new Error(`${file.name} 超过 TXT 大小限制`)
-  return (await file.text()).trim()
-}
 
 type Props = {
   active: boolean
@@ -51,13 +49,16 @@ export default function DatasetTab({
   const [captionBusy, setCaptionBusy] = useState(false)
   const [batchError, setBatchError] = useState<Error | null>(null)
   const [folderImport, setFolderImport] = useState(true)
-  const [datasetName, setDatasetName] = useState('')
+  const [editError, setEditError] = useState<Error | null>(null)
   const [picker, setPicker] = useState(false)
 
   const datasets = useQuery({
     queryKey: ['training', 'datasets'], queryFn: () => apiFetch<Dataset[]>(ROOT + '/datasets'),
   })
   const dataset = useDatasetDetail(datasetId)
+  // The list already knows the mode, so a plain dataset renders at once; unknown (just created) renders nothing yet.
+  const mode = dataset.data?.mode ?? datasets.data?.find(item => item.id === datasetId)?.mode
+  const edit = mode === 'edit'
   const captionModel = useQuery({
     queryKey: ['training', 'caption-model'], enabled: active,
     queryFn: () => apiFetch<{ model: string | null }>(ROOT + '/caption-model'),
@@ -78,10 +79,9 @@ export default function DatasetTab({
   }
 
   const makeDataset = useMutation({
-    mutationFn: () => request<Dataset>('/datasets', 'POST', { name: datasetName }),
+    mutationFn: ({ name, mode }: { name: string; mode: DatasetMode }) => request<Dataset>('/datasets', 'POST', { name, mode }),
     onSuccess: async (result) => {
       changeDataset(result.id)
-      setDatasetName('')
       await refreshDataset(result.id)
     },
   })
@@ -157,8 +157,8 @@ export default function DatasetTab({
   })
 
   // A batch failure is the newest thing the user did; it wins over older upload / folder errors.
-  useReportError(onError, datasets.error || dataset.error || batchError || makeDataset.error || upload.error
-    || saveCaption.error || folderOp.error)
+  useReportError(onError, datasets.error || dataset.error || batchError || editError || makeDataset.error
+    || upload.error || saveCaption.error || folderOp.error)
 
   const samples = useMemo(() => dataset.data?.samples ?? [], [dataset.data])
   const folders = dataset.data?.folders ?? []
@@ -173,7 +173,8 @@ export default function DatasetTab({
   }), [samples, sortMode, effectiveFolder, search, captionFilter])
   const visibleIds = visibleSamples.map(sample => sample.id)
   const displayIds = useMemo(() => sortSamples(samples, sortMode).map(sample => sample.id), [samples, sortMode])
-  useEffect(() => onDisplayIds(displayIds), [displayIds, onDisplayIds])
+  // An edit dataset reports its group keys itself.
+  useEffect(() => { if (mode === 'image') onDisplayIds(displayIds) }, [mode, displayIds, onDisplayIds])
   const targetIds = orderPickedForLaunch(displayIds, picked)
   const pickedCount = targetIds.length
   const pickedSet = useMemo(() => new Set(picked), [picked])
@@ -199,19 +200,15 @@ export default function DatasetTab({
 
   return (
     <>
-      <div className="training-toolbar">
-        <label>数据集
-          <select value={datasetId} disabled={captionBusy} onChange={e => changeDataset(e.target.value)}>
-            <option value="">选择数据集</option>
-            {datasets.data?.map(item => <option key={item.id} value={item.id}>{item.name} · {item.count} 张</option>)}
-          </select>
-        </label>
-        <form onSubmit={e => { e.preventDefault(); makeDataset.mutate() }}>
-          <label>新建数据集<input value={datasetName} maxLength={120} onChange={e => setDatasetName(e.target.value)} /></label>
-          <button disabled={!datasetName.trim() || makeDataset.isPending || captionBusy}>创建</button>
-        </form>
-      </div>
-      {datasetId && (
+      <DatasetPicker datasets={datasets.data} datasetId={datasetId} busy={captionBusy} creating={makeDataset.isPending}
+        onSelect={changeDataset} onCreate={(name, mode) => makeDataset.mutateAsync({ name, mode })} />
+      {datasetId && edit && dataset.data && (
+        <EditDatasetTab key={datasetId} active={active} detail={dataset.data} picked={picked} setPicked={setPicked}
+          onDisplayIds={onDisplayIds} setTab={setTab} setStatus={setStatus} onError={setEditError}
+          onCaptionBusy={setCaptionBusy} captionModel={captionModel.data?.model ?? null}
+          refresh={() => refreshDataset(datasetId)} />
+      )}
+      {datasetId && mode === 'image' && (
         <>
           <div className="training-toolbar">
             <label className="training-file">导入图片和同名 TXT

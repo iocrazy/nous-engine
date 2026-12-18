@@ -38,7 +38,7 @@ export default function RenameTab({ ctx }: { ctx: BatchContext }) {
       <div className="training-toolbar">
         <button disabled={!ids.length || !prefix.trim() || rename.isPending} onClick={() => rename.mutate()}>
           重命名所选 {ids.length} 张</button>
-        {!ids.length && <small>{NEED_PICK}</small>}
+        {!ids.length && <small>{ctx.needPick ?? NEED_PICK}</small>}
       </div>
     </div>
   )
