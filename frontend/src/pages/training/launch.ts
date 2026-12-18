@@ -29,16 +29,56 @@ export function sampleGroup(state: SampleState, picked: string[]): string {
   return picked.includes(state.group) ? state.group : picked[0] ?? ''
 }
 
+type NumberField = {
+  key: keyof LaunchParams | 'gradient_accumulation_steps' | 'warm_up_steps' | 'weight_decay'
+  label: string; min: number; max: number; integer: boolean
+  /** The server wants a value strictly above `min` (学习率 > 0). */
+  aboveMin?: boolean
+}
+/** Every number 开始训练 sends, with the server's range; most of them live in the folded 高级参数. */
+export const NUMBER_FIELDS: NumberField[] = [
+  { key: 'epochs', label: '训练轮数', min: 1, max: 100, integer: true },
+  { key: 'repeat', label: '数据重复次数', min: 1, max: 100, integer: true },
+  { key: 'rank', label: 'LoRA Rank', min: 1, max: 128, integer: true },
+  { key: 'learning_rate', label: '学习率', min: 0, max: 0.01, integer: false, aboveMin: true },
+  { key: 'save_steps', label: '每几步保存', min: 0, max: 10000, integer: true },
+  { key: 'max_pixels', label: '最大像素数', min: 65536, max: 4194304, integer: true },
+  { key: 'gradient_accumulation_steps', label: '梯度累积', min: 1, max: 16, integer: true },
+  { key: 'warm_up_steps', label: '预热步数', min: 0, max: 1000, integer: true },
+  { key: 'weight_decay', label: '权重衰减', min: 0, max: 0.1, integer: false },
+]
+
+/** The first number field that is blank or outside what the server takes, named; '' when all can be sent. */
+export function numbersProblem(params: LaunchParams, advanced: AdvancedState): string {
+  const values: Record<NumberField['key'], number> = { ...advanced, ...params }
+  for (const { key, label, min, max, integer, aboveMin } of NUMBER_FIELDS) {
+    const value = values[key]
+    if (!Number.isFinite(value)) return `${label}未填写`
+    if (integer && !Number.isInteger(value)) return `${label}须为整数`
+    if (aboveMin ? value <= min || value > max : value < min || value > max) {
+      return aboveMin ? `${label}须大于 ${min} 且不超过 ${max}` : `${label}须在 ${min}–${max} 之间`
+    }
+  }
+  return ''
+}
+
 /** Why the fixed resolution cannot be sent, '' when it can (or the resolution is dynamic). */
 export function resolutionProblem(advanced: AdvancedState, maxPixels: number): string {
   if (advanced.fixed) {
     const { height, width } = advanced
-    if (height === null || width === null) return '固定分辨率需要同时填写宽和高'
-    if (height % 32 || width % 32) return '固定分辨率的宽和高必须是 32 的倍数'
+    if (height === null || width === null || !Number.isFinite(height) || !Number.isFinite(width)) {
+      return '固定分辨率需要同时填写宽和高'
+    }
+    if (!Number.isInteger(height) || !Number.isInteger(width) || height % 32 || width % 32) {
+      return '固定分辨率的宽和高必须是 32 的倍数'
+    }
     if (height < 256 || height > 2048 || width < 256 || width > 2048) return '固定分辨率的宽和高须在 256–2048 之间'
     return ''
   }
-  if (advanced.min_pixels !== null && advanced.min_pixels > maxPixels) return '最小像素数不能大于最大像素数'
+  const minPixels = advanced.min_pixels
+  if (minPixels === null) return ''
+  if (!Number.isInteger(minPixels) || minPixels < 65536) return '最小像素数须为不小于 65536 的整数'
+  if (minPixels > maxPixels) return '最小像素数不能大于最大像素数'
   return ''
 }
 
@@ -52,10 +92,10 @@ export function sampleProblem(state: SampleState): string {
 }
 
 /** Everything beyond name and selection that 开始训练 needs, as the first reason it cannot go. */
-export function paramsProblem(advanced: AdvancedState, maxPixels: number, resume: { run: string; checkpoint: string } | null,
-  samples: SampleState): string {
-  return resolutionProblem(advanced, maxPixels) || (resume && !resume.checkpoint ? '选择续训的 checkpoint' : '')
-    || sampleProblem(samples)
+export function paramsProblem(params: LaunchParams, advanced: AdvancedState,
+  resume: { run: string; checkpoint: string } | null, samples: SampleState): string {
+  return numbersProblem(params, advanced) || resolutionProblem(advanced, params.max_pixels)
+    || (resume && !resume.checkpoint ? '选择续训的 checkpoint' : '') || sampleProblem(samples)
 }
 
 /**

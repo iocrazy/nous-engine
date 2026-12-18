@@ -36,3 +36,16 @@ export function samplesStatus(run: SamplesProgress): string {
   if (run.status === 'failed') return run.error ? `失败:${run.error}` : '失败'
   return RUN_STATUS[run.status] ?? run.status
 }
+
+/**
+ * Position of a grid cell in the order the samples run writes images: every prompt's base image first
+ * (prompt 0..n-1), then checkpoint by checkpoint, prompts in order. `null` checkpoint is the base column.
+ */
+export function cellIndex(checkpoint: number | null, prompt: number, promptCount: number): number {
+  return (checkpoint === null ? 0 : (checkpoint + 1) * promptCount) + prompt
+}
+
+/** Whether a cell's image can exist yet: all of a completed run, else only those written so far (`step`). */
+export function cellReady(run: { status: string; step: number }, index: number): boolean {
+  return run.status === 'completed' || index < run.step
+}

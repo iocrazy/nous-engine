@@ -29,7 +29,7 @@ export default function AdvancedParams({ params, setParams, advanced, setAdvance
         <label>预热步数<input type="number" required value={advanced.warm_up_steps} min={0} max={1000}
           step={1} onChange={e => patch({ warm_up_steps: e.target.valueAsNumber })} /></label>
         <label>权重衰减<input type="number" required value={advanced.weight_decay} min={0} max={0.1}
-          step={0.001} onChange={e => patch({ weight_decay: e.target.valueAsNumber })} /></label>
+          step="any" onChange={e => patch({ weight_decay: e.target.valueAsNumber })} /></label>
       </div>
       <fieldset className="training-resolution">
         <legend>分辨率策略</legend>

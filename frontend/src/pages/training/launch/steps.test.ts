@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { checkpointCount, estimateSteps, optimizerUpdates } from './steps'
+import { checkpointCount, estimateSteps, optimizerUpdates, stepsSummary } from './steps'
 
 describe('estimateSteps', () => {
   it('is samples x repeat x epochs', () => {
@@ -22,5 +22,21 @@ describe('checkpointCount', () => {
   })
   it('counts one file per epoch when saving by epoch', () => {
     expect(checkpointCount(60, 0, 3)).toBe(3)
+  })
+})
+
+describe('stepsSummary', () => {
+  const inputs = { count: 10, repeat: 3, epochs: 2, saveSteps: 0, accumulation: 1 }
+
+  it('reads steps and checkpoints, adding updates only when accumulating', () => {
+    expect(stepsSummary(inputs)).toBe('预计 60 步 · 将保存 2 个 checkpoint')
+    expect(stepsSummary({ ...inputs, saveSteps: 25, accumulation: 8 })).toBe('预计 60 步 · 将保存 3 个 checkpoint · 参数更新 8 次')
+  })
+
+  it('shows a dash instead of NaN while a field is blank', () => {
+    expect(stepsSummary({ ...inputs, repeat: NaN })).toBe('预计 — 步')
+    expect(stepsSummary({ ...inputs, saveSteps: NaN })).toBe('预计 — 步')
+    expect(stepsSummary({ ...inputs, accumulation: NaN })).toBe('预计 — 步')
+    expect(stepsSummary({ ...inputs, epochs: 0 })).toBe('预计 — 步')
   })
 })

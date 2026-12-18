@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { checkpointLabel, isNotice, sampleName, samplesStatus } from './samples'
+import { cellIndex, cellReady, checkpointLabel, isNotice, sampleName, samplesStatus } from './samples'
 
 describe('sample names', () => {
   it('names base and checkpoint cells like the backend files', () => {
@@ -26,5 +26,26 @@ describe('samplesStatus', () => {
     expect(samplesStatus({ ...base, status: 'completed' })).toBe('已完成')
     expect(samplesStatus({ ...base, status: 'failed', error: '没有显存' })).toBe('失败:没有显存')
     expect(samplesStatus({ ...base, status: 'failed' })).toBe('失败')
+  })
+})
+
+describe('cellIndex', () => {
+  it('counts every base image first, then checkpoint by checkpoint', () => {
+    expect(cellIndex(null, 0, 3)).toBe(0)
+    expect(cellIndex(null, 2, 3)).toBe(2)
+    expect(cellIndex(0, 0, 3)).toBe(3)
+    expect(cellIndex(0, 2, 3)).toBe(5)
+    expect(cellIndex(1, 1, 3)).toBe(7)
+  })
+})
+
+describe('cellReady', () => {
+  it('requests only images already written unless the run completed', () => {
+    expect(cellReady({ status: 'running', step: 4 }, 3)).toBe(true)
+    expect(cellReady({ status: 'running', step: 4 }, 4)).toBe(false)
+    expect(cellReady({ status: 'queued', step: 0 }, 0)).toBe(false)
+    expect(cellReady({ status: 'failed', step: 2 }, 1)).toBe(true)
+    expect(cellReady({ status: 'cancelled', step: 2 }, 2)).toBe(false)
+    expect(cellReady({ status: 'completed', step: 0 }, 9)).toBe(true)
   })
 })

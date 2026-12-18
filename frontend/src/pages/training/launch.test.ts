@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import type { GroupRow } from './dataset/groups'
 import {
-  ADVANCED_DEFAULTS, SAMPLE_DEFAULTS, launchBlocked, launchDisabledReason, paramsProblem, rejectedGroups, resolutionProblem,
-  runBody, sampleProblem,
+  ADVANCED_DEFAULTS, SAMPLE_DEFAULTS, launchBlocked, launchDisabledReason, numbersProblem, paramsProblem, rejectedGroups,
+  resolutionProblem, runBody, sampleProblem,
 } from './launch'
 import { NousApiError } from '../../api/errors'
 
@@ -147,6 +147,13 @@ describe('resolutionProblem', () => {
   it('ignores blank height and width on dynamic, and checks min against max pixels', () => {
     expect(resolutionProblem({ ...ADVANCED_DEFAULTS, height: null }, 1048576)).toBe('')
     expect(resolutionProblem({ ...ADVANCED_DEFAULTS, min_pixels: 2000000 }, 1048576)).toBe('最小像素数不能大于最大像素数')
+    expect(resolutionProblem({ ...ADVANCED_DEFAULTS, min_pixels: 1000 }, 1048576)).toBe('最小像素数须为不小于 65536 的整数')
+  })
+
+  it('refuses NaN and fractional sizes instead of letting them through', () => {
+    expect(resolutionProblem({ ...fixed, width: NaN }, 1048576)).toBe('固定分辨率需要同时填写宽和高')
+    expect(resolutionProblem({ ...fixed, width: 768.5 }, 1048576)).toBe('固定分辨率的宽和高必须是 32 的倍数')
+    expect(resolutionProblem({ ...ADVANCED_DEFAULTS, min_pixels: NaN }, 1048576)).toBe('最小像素数须为不小于 65536 的整数')
   })
 })
 
@@ -158,12 +165,42 @@ describe('launch settings reasons', () => {
   })
 
   it('asks for the checkpoint of a chosen resume run', () => {
-    expect(paramsProblem(ADVANCED_DEFAULTS, 1048576, { run: 'r', checkpoint: '' }, SAMPLE_DEFAULTS)).toBe('选择续训的 checkpoint')
+    expect(paramsProblem(PARAMS, ADVANCED_DEFAULTS, { run: 'r', checkpoint: '' }, SAMPLE_DEFAULTS)).toBe('选择续训的 checkpoint')
   })
 
   it('keeps 开始训练 disabled with that reason, after the name', () => {
     const ready = { canQueue: true, loading: false, count: 2, name: 'job', edit: false, blocked: [] }
     expect(launchDisabledReason({ ...ready, problem: '固定分辨率需要同时填写宽和高' })).toBe('固定分辨率需要同时填写宽和高')
     expect(launchDisabledReason({ ...ready, name: '', problem: 'x' })).toBe('填写任务名称')
+  })
+})
+
+describe('numbersProblem', () => {
+  it('is empty for the defaults', () => {
+    expect(numbersProblem(PARAMS, ADVANCED_DEFAULTS)).toBe('')
+    expect(numbersProblem(PARAMS, { ...ADVANCED_DEFAULTS, weight_decay: 0.0005 })).toBe('')
+  })
+
+  it('names a blank field, including the ones folded into 高级参数', () => {
+    expect(numbersProblem({ ...PARAMS, learning_rate: NaN }, ADVANCED_DEFAULTS)).toBe('学习率未填写')
+    expect(numbersProblem({ ...PARAMS, save_steps: NaN }, ADVANCED_DEFAULTS)).toBe('每几步保存未填写')
+    expect(numbersProblem({ ...PARAMS, max_pixels: NaN }, ADVANCED_DEFAULTS)).toBe('最大像素数未填写')
+    expect(numbersProblem({ ...PARAMS, epochs: NaN }, ADVANCED_DEFAULTS)).toBe('训练轮数未填写')
+    expect(numbersProblem(PARAMS, { ...ADVANCED_DEFAULTS, gradient_accumulation_steps: NaN })).toBe('梯度累积未填写')
+    expect(numbersProblem(PARAMS, { ...ADVANCED_DEFAULTS, warm_up_steps: NaN })).toBe('预热步数未填写')
+    expect(numbersProblem(PARAMS, { ...ADVANCED_DEFAULTS, weight_decay: NaN })).toBe('权重衰减未填写')
+  })
+
+  it('names fractional and out-of-range values with the server range', () => {
+    expect(numbersProblem({ ...PARAMS, save_steps: 2.5 }, ADVANCED_DEFAULTS)).toBe('每几步保存须为整数')
+    expect(numbersProblem({ ...PARAMS, learning_rate: 0 }, ADVANCED_DEFAULTS)).toBe('学习率须大于 0 且不超过 0.01')
+    expect(numbersProblem({ ...PARAMS, max_pixels: 1000 }, ADVANCED_DEFAULTS)).toBe('最大像素数须在 65536–4194304 之间')
+    expect(numbersProblem(PARAMS, { ...ADVANCED_DEFAULTS, weight_decay: 0.2 })).toBe('权重衰减须在 0–0.1 之间')
+  })
+
+  it('becomes the disabled reason of 开始训练', () => {
+    const problem = paramsProblem({ ...PARAMS, learning_rate: NaN }, ADVANCED_DEFAULTS, null, SAMPLE_DEFAULTS)
+    const ready = { canQueue: true, loading: false, count: 2, name: 'job', edit: false, blocked: [] }
+    expect(launchDisabledReason({ ...ready, problem })).toBe('学习率未填写')
   })
 })

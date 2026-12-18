@@ -335,7 +335,8 @@ async def get_run(run_id: str, session: AsyncSession = Depends(get_async_session
         metrics["step"] = _total_steps(run.spec)
     if kind == "preview" and run.status == "running":
         metrics["step"] = int((directory / "base.png").is_file())
-    if kind == "samples" and run.status == "running":
+    if kind == "samples" and run.status != "completed":
+        # 运行中与中途停下的样图任务都按已出的图计数:界面只请求序号小于 step 的格子
         metrics["step"] = await to_thread.run_sync(_count_samples, directory)
     if run.status in studio.ACTIVE:
         metrics["artifacts"] = []

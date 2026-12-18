@@ -5,7 +5,7 @@ import EditLaunchGroups from './EditLaunchGroups'
 import EnvironmentPanel from './EnvironmentPanel'
 import AdvancedParams from './launch/AdvancedParams'
 import SampleSettings from './launch/SampleSettings'
-import { checkpointCount, estimateSteps, optimizerUpdates } from './launch/steps'
+import { stepsSummary } from './launch/steps'
 import { ROOT, request, useDatasetDetail, useEnvironment, useReportError, type Run, type RunDetail, type Tab } from './api'
 import { groupRows } from './dataset/groups'
 import {
@@ -92,16 +92,16 @@ export default function LaunchTab({ active, envActive, datasetId, picked, setTab
   const reason = launchDisabledReason({
     canQueue: Boolean(check.data?.can_queue), loading: Boolean(datasetId) && !dataset.data,
     count: picked.length, name: jobName, edit, blocked,
-    problem: paramsProblem(advanced, params.max_pixels, resume, samples),
+    problem: paramsProblem(effective, advanced, resume, samples),
   })
-  const steps = estimateSteps(picked.length, params.repeat, params.epochs)
-  const updates = optimizerUpdates(steps, advanced.gradient_accumulation_steps)
   const freeGib = check.data?.gpu ? check.data.gpu.free_mib / 1024 : null
 
   return (
     <>
       <EnvironmentPanel check={check} />
-      <form className="training-panel" onSubmit={e => { e.preventDefault(); submit.mutate() }}>
+      {/* noValidate: the browser's own check would silently block on a field folded inside 高级参数;
+          `reason` names the field instead, and nothing is sent while it is set. */}
+      <form className="training-panel" noValidate onSubmit={e => { e.preventDefault(); if (!reason) submit.mutate() }}>
         <h2>Qwen-Image-2.1 · {edit ? '编辑 LoRA' : '文生图 LoRA'}</h2>
         <p>{dataset.data?.name ?? '尚未选择数据集'} · {picked.length} {edit ? '组' : '张'}已选</p>
         {active && picked.length > 0 && (edit
@@ -121,8 +121,8 @@ export default function LaunchTab({ active, envActive, datasetId, picked, setTab
                 setParams(previous => ({ ...previous, [field.key]: e.target.valueAsNumber }))} /></label>
           ))}
         </div>
-        <p>预计 {steps} 步 · 将保存 {checkpointCount(steps, params.save_steps, params.epochs)} 个 checkpoint
-          {advanced.gradient_accumulation_steps > 1 && ` · 参数更新 ${updates} 次`}</p>
+        <p>{stepsSummary({ count: picked.length, repeat: params.repeat, epochs: params.epochs,
+          saveSteps: params.save_steps, accumulation: advanced.gradient_accumulation_steps })}</p>
         <AdvancedParams params={params} setParams={setParams} advanced={advanced} setAdvanced={setAdvanced}
           resolutionProblem={resolutionProblem(advanced, params.max_pixels)} />
         {freeGib !== null && (

@@ -10,6 +10,8 @@ export const RUN_STATUS: Record<string, string> = {
   failed: '失败', interrupted: '已中断', cancelling: '正在取消', cancelled: '已取消',
 }
 export const ACTIVE = ['queued', 'preparing', 'running', 'cancelling']
+/** Stopped runs that `POST /runs/{id}/retry` accepts. */
+export const RETRYABLE = ['failed', 'interrupted', 'cancelled']
 
 export type DatasetMode = 'image' | 'edit'
 export type Dataset = { id: string; name: string; count: number; mode: DatasetMode; slots: string[] | null }

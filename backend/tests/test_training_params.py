@@ -569,6 +569,18 @@ async def test_running_samples_step_counts_images(db_client, db_session, tmp_pat
     assert job["step"] == 2 and job["total_steps"] == 2
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["cancelling", "failed", "cancelled", "interrupted"])
+async def test_stopped_samples_step_counts_images(db_client, db_session, tmp_path, monkeypatch, status):
+    config = setup_trainer(tmp_path, monkeypatch)
+    dataset_id, _ = await create_sample(db_client)
+    sid = await seed_samples_run(db_session, dataset_id, status=status)
+    directory = config.data / "runs" / sid
+    directory.mkdir(parents=True)
+    (directory / "base-p0.png").write_bytes(b"x")
+    assert (await db_client.get(f"{RUNS}/{sid}")).json()["step"] == 1
+
+
 class FakeTensor:
     def __init__(self, value, shape):
         self.value, self.shape = value, shape
