@@ -41,8 +41,14 @@ WorkingDirectory=/media/heygo/program/apps/nous-engine/runtimes/comfyui/current
 # **没有 `-` 前缀是故意的**:文件缺失时 systemd 直接让本单元启动失败(fail-closed)。
 # 若写成 `-` 容错,NOUS_COMFY_LISTEN 会展开成空串 → `--listen ` 空地址 →
 # ComfyUI 可能当通配符绑全网卡,而它零鉴权。宁可起不来,也不能悄悄全开。
+# Drama 3 节点(comfy_nodes/nous_drama3,由 infra/install-drama3-comfy-node.sh 安装)读这两个目录;
+# 没装节点时它们不起作用。
+Environment=NOUS_FISH_SPEECH_DIR=/media/heygo/program/apps/nous-engine/runtimes/fish-speech/current
+Environment=NOUS_DRAMA3_MODEL_DIR=/media/heygo/storage/models/nous/speech/fishaudio-drama-3
 EnvironmentFile=/media/heygo/program/apps/nous-engine/server/infra/network.env
-ExecStart=/usr/bin/flock --no-fork --shared --nonblock /media/heygo/program/apps/nous-engine/runtimes/comfyui/.runtime.lock /media/heygo/program/apps/nous-engine/runtimes/comfyui/current/.venv/bin/python main.py --input-directory /media/heygo/storage/nous/comfyui/input --user-directory /media/heygo/storage/nous/comfyui/user --output-directory /media/heygo/storage/output/comfyui --listen ${NOUS_COMFY_LISTEN} --port 8888
+# --disable-cuda-malloc:Drama 3 的 FP8 Triton 内核读不了 cudaMallocAsync 分出来的显存指针,带着默认
+# 分配器预热时整个 ComfyUI 进程会 abort。2026-12-18 实测换掉后 Qwen 文生图热态仍是 11.0 秒、显存峰值不变。
+ExecStart=/usr/bin/flock --no-fork --shared --nonblock /media/heygo/program/apps/nous-engine/runtimes/comfyui/.runtime.lock /media/heygo/program/apps/nous-engine/runtimes/comfyui/current/.venv/bin/python main.py --input-directory /media/heygo/storage/nous/comfyui/input --user-directory /media/heygo/storage/nous/comfyui/user --output-directory /media/heygo/storage/output/comfyui --listen ${NOUS_COMFY_LISTEN} --port 8888 --disable-cuda-malloc
 # 开机时 Tailscale 可能比本单元晚拿到地址,bind 失败 → 这里重试到网卡就绪。
 Restart=on-failure
 RestartSec=5
