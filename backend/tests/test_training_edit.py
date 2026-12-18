@@ -1021,3 +1021,22 @@ def test_preview_script_passes_edit_images_to_both_calls(tmp_path, monkeypatch):
             assert passed is second[1]["edit_image"]
             assert [image.mode for image in passed] == ["RGB", "RGB"]  # RGBA 输入也转成 RGB
             assert [image.size for image in passed] == sizes
+
+
+def test_preview_inputs_flatten_transparency_onto_white(tmp_path):
+    """透明像素里残留的颜色不能进模型:铺白底后再转 RGB;不透明的图原样。"""
+    clear = tmp_path / "clear.png"
+    image = Image.new("RGBA", (4, 2), (255, 0, 0, 0))
+    image.putpixel((0, 0), (0, 0, 255, 255))
+    image.putpixel((1, 0), (0, 0, 0, 128))
+    image.save(clear)
+    flat = training_preview.flatten_rgb(clear)
+    assert flat.mode == "RGB" and flat.size == (4, 2)
+    assert flat.getpixel((3, 1)) == (255, 255, 255) and flat.getpixel((0, 0)) == (0, 0, 255)
+    assert all(126 <= value <= 128 for value in flat.getpixel((1, 0)))
+    palette = tmp_path / "palette.png"
+    Image.new("P", (2, 2), 0).save(palette, transparency=0)
+    assert training_preview.flatten_rgb(palette).getpixel((0, 0)) == (255, 255, 255)
+    solid = tmp_path / "solid.jpg"
+    Image.new("RGB", (3, 3), (10, 20, 30)).save(solid, quality=100)
+    assert training_preview.flatten_rgb(solid).mode == "RGB"
