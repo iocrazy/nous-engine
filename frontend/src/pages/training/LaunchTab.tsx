@@ -1,19 +1,23 @@
 import { useEffect, useMemo, useState } from 'react'
-import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { apiFetch } from '../../api/client'
 import EditLaunchGroups from './EditLaunchGroups'
 import EnvironmentPanel from './EnvironmentPanel'
-import { ROOT, request, useDatasetDetail, useEnvironment, useReportError, type Run, type Tab } from './api'
+import AdvancedParams from './launch/AdvancedParams'
+import SampleSettings from './launch/SampleSettings'
+import { stepsSummary } from './launch/steps'
+import { ROOT, request, useDatasetDetail, useEnvironment, useReportError, type Run, type RunDetail, type Tab } from './api'
 import { groupRows } from './dataset/groups'
-import { launchBlocked, launchDisabledReason, rejectedGroups, runBody } from './launch'
+import {
+  ADVANCED_DEFAULTS, CHECKPOINT_FILE, MIN_FREE_GIB, SAMPLE_DEFAULTS, launchBlocked, launchDisabledReason, paramsProblem,
+  rejectedGroups, resolutionProblem, runBody, type AdvancedState, type LaunchParams, type SampleState,
+} from './launch'
 
-const DEFAULTS = { epochs: 3, repeat: 1, rank: 32, learning_rate: 0.0001, max_pixels: 1048576, save_steps: 0 }
-const SETTINGS: { key: keyof typeof DEFAULTS; label: string; min: number; max: number; step: number }[] = [
+const DEFAULTS: LaunchParams = { epochs: 3, repeat: 1, rank: 32, learning_rate: 0.0001, max_pixels: 1048576, save_steps: 0 }
+const SETTINGS: { key: keyof LaunchParams; label: string; min: number; max: number; step: number }[] = [
   { key: 'epochs', label: '训练轮数', min: 1, max: 100, step: 1 },
   { key: 'repeat', label: '数据重复次数', min: 1, max: 100, step: 1 },
   { key: 'rank', label: 'LoRA Rank', min: 1, max: 128, step: 1 },
-  { key: 'learning_rate', label: '学习率', min: 0.00000001, max: 0.01, step: 0.00000001 },
-  { key: 'max_pixels', label: '最大像素数', min: 65536, max: 4194304, step: 1 },
-  { key: 'save_steps', label: '每几步保存（0 为每轮）', min: 0, max: 10000, step: 1 },
 ]
 
 type Props = {
@@ -32,6 +36,10 @@ export default function LaunchTab({ active, envActive, datasetId, picked, setTab
   const [jobName, setJobName] = useState('')
   const [params, setParams] = useState(DEFAULTS)
   const [allowBlank, setAllowBlank] = useState(false)
+  const [advanced, setAdvanced] = useState<AdvancedState>(ADVANCED_DEFAULTS)
+  const [samples, setSamples] = useState<SampleState>(SAMPLE_DEFAULTS)
+  const [resumeRunId, setResumeRunId] = useState('')
+  const [resumeFile, setResumeFile] = useState('')
   const check = useEnvironment(envActive)
   const dataset = useDatasetDetail(datasetId)
   const edit = dataset.data?.mode === 'edit'
@@ -46,8 +54,26 @@ export default function LaunchTab({ active, envActive, datasetId, picked, setTab
   }, [edit, dataset.data, slots.length, picked])
   const blocked = edit ? launchBlocked(rows, picked, allowBlank) : []
 
+  // 从已有 LoRA 继续: finished trainings of the same mode; the source's Rank is the only one that fits.
+  const runs = useQuery({
+    queryKey: ['training', 'runs'], enabled: active,
+    queryFn: ({ signal }) => apiFetch<Run[]>(ROOT + '/runs', { signal }),
+  })
+  const sources = (runs.data ?? []).filter(run => run.kind === 'training' && run.status === 'completed'
+    && run.mode === (edit ? 'edit' : 'image') && run.rank !== null)
+  const source = sources.find(run => run.id === resumeRunId)
+  const sourceDetail = useQuery({
+    queryKey: ['training', 'run', resumeRunId], enabled: active && Boolean(source),
+    queryFn: ({ signal }) => apiFetch<RunDetail>(ROOT + '/runs/' + resumeRunId, { signal }),
+  })
+  const checkpoints = (sourceDetail.data?.artifacts ?? []).filter(name => CHECKPOINT_FILE.test(name))
+  const checkpoint = checkpoints.includes(resumeFile) ? resumeFile : ''
+  const effective = source?.rank != null ? { ...params, rank: source.rank } : params
+  const resume = source ? { run: source.id, checkpoint } : null
+
   const submit = useMutation({
-    mutationFn: () => request<Run>('/runs', 'POST', runBody(edit, params, jobName, datasetId, picked, allowBlank)),
+    mutationFn: () => request<Run>('/runs', 'POST', runBody(edit, effective, jobName, datasetId, picked, allowBlank,
+      advanced, resume && checkpoint ? { ...resume, rank: effective.rank } : null, samples)),
     onSuccess: async (result) => {
       setJobId(result.id)
       setTab('训练记录')
@@ -66,12 +92,16 @@ export default function LaunchTab({ active, envActive, datasetId, picked, setTab
   const reason = launchDisabledReason({
     canQueue: Boolean(check.data?.can_queue), loading: Boolean(datasetId) && !dataset.data,
     count: picked.length, name: jobName, edit, blocked,
+    problem: paramsProblem(effective, advanced, resume, samples),
   })
+  const freeGib = check.data?.gpu ? check.data.gpu.free_mib / 1024 : null
 
   return (
     <>
       <EnvironmentPanel check={check} />
-      <form className="training-panel" onSubmit={e => { e.preventDefault(); submit.mutate() }}>
+      {/* noValidate: the browser's own check would silently block on a field folded inside 高级参数;
+          `reason` names the field instead, and nothing is sent while it is set. */}
+      <form className="training-panel" noValidate onSubmit={e => { e.preventDefault(); if (!reason) submit.mutate() }}>
         <h2>Qwen-Image-2.1 · {edit ? '编辑 LoRA' : '文生图 LoRA'}</h2>
         <p>{dataset.data?.name ?? '尚未选择数据集'} · {picked.length} {edit ? '组' : '张'}已选</p>
         {active && picked.length > 0 && (edit
@@ -83,22 +113,41 @@ export default function LaunchTab({ active, envActive, datasetId, picked, setTab
             </div>
           ))}
         <label>任务名称<input value={jobName} maxLength={120} required onChange={e => setJobName(e.target.value)} /></label>
-        <details>
-          <summary>高级参数</summary>
-          <div className="training-params">
-            {SETTINGS.map(field => (
-              <label key={field.key}>{field.label}<input type="number" required value={params[field.key]}
-                min={field.min} max={field.max} step={field.step} onChange={e =>
-                  setParams(previous => ({ ...previous, [field.key]: e.target.valueAsNumber }))} /></label>
-            ))}
-          </div>
-        </details>
+        <div className="training-params">
+          {SETTINGS.map(field => (
+            <label key={field.key}>{field.label}<input type="number" required value={effective[field.key]}
+              min={field.min} max={field.max} step={field.step}
+              disabled={field.key === 'rank' && Boolean(source)} onChange={e =>
+                setParams(previous => ({ ...previous, [field.key]: e.target.valueAsNumber }))} /></label>
+          ))}
+        </div>
+        <p>{stepsSummary({ count: picked.length, repeat: params.repeat, epochs: params.epochs,
+          saveSteps: params.save_steps, accumulation: advanced.gradient_accumulation_steps })}</p>
+        <AdvancedParams params={params} setParams={setParams} advanced={advanced} setAdvanced={setAdvanced}
+          resolutionProblem={resolutionProblem(advanced, params.max_pixels)} />
+        {freeGib !== null && (
+          <p>训练卡空闲 {freeGib.toFixed(1)} GiB / 配方下限 {MIN_FREE_GIB} GiB
+            {freeGib < MIN_FREE_GIB && <><br />可开启模型 CPU 卸载，或等待设备空闲；任务会排队等待</>}</p>
+        )}
+        <div className="training-params">
+          <label>从已有 LoRA 继续<select value={source?.id ?? ''} onChange={e => { setResumeRunId(e.target.value); setResumeFile('') }}>
+            <option value="">不继续（从头训练）</option>
+            {sources.map(run => <option key={run.id} value={run.id}>{run.name} · Rank {run.rank}</option>)}
+          </select></label>
+          {source && (
+            <label>Checkpoint<select value={checkpoint} onChange={e => setResumeFile(e.target.value)}>
+              <option value="">选择 checkpoint</option>
+              {checkpoints.map(name => <option key={name} value={name}>{name}</option>)}
+            </select></label>
+          )}
+        </div>
+        <SampleSettings value={samples} setValue={setSamples} groups={edit ? picked : null} />
+        {check.data && <p>训练器 · {check.data.trainer === 'diffsynth' ? 'DiffSynth-Studio' : check.data.trainer}</p>}
         <label className="training-check"><input type="checkbox" checked={allowBlank} onChange={e => {
           setAllowBlank(e.target.checked)
           submit.reset()
         }} />
           {edit ? '允许空描述（目标图没有编辑指令的组也参与训练）' : '允许选中素材使用空描述'}</label>
-        <p>预计 {picked.length * params.epochs * params.repeat} 步</p>
         {rejected.length > 0 && (
           <ul aria-label="不能训练的样本组" className="training-error">
             {rejected.map(item => <li key={item.key}>组 {item.key}：{item.problems.join('、')}</li>)}

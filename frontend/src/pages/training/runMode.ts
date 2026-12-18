@@ -12,6 +12,7 @@ export function sourceMode(run: Run, runs: Run[]): DatasetMode | null {
 
 /** Badge text for a run row; null rather than a guess when a preview's source is unknown. */
 export function runModeBadge(run: Run, runs: Run[]): string | null {
+  if (run.kind === 'samples') return '样图'
   const mode = sourceMode(run, runs)
   return mode === null ? null : mode === 'edit' ? '编辑' : '文生图'
 }

@@ -3,6 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 import { apiFetch } from '../../api/client'
 import { ACTIVE, ROOT, RUN_STATUS, useReportError, type Run, type RunDetail } from './api'
 import { runModeBadge } from './runMode'
+import { isNotice } from './samples'
 
 type Props = {
   active: boolean
@@ -54,9 +55,10 @@ export default function JobShell({
       {run && (
         <section className="training-panel">
           <h2>{run.name}</h2>
-          <p>{RUN_STATUS[run.status] ?? run.status} · {run.step} / {run.total_steps} 步</p>
+          <p>{RUN_STATUS[run.status] ?? run.status} · {run.step} / {run.total_steps} {run.kind === 'samples' ? '张' : '步'}</p>
           <progress aria-label="训练进度" max={run.total_steps} value={Math.min(run.step, run.total_steps)} />
-          {run.error && <p role="alert">{run.error}</p>}
+          {run.error && (isNotice(run.error) && run.kind === 'training'
+            ? null : <p role="alert">{run.error}</p>)}
           {run.started_at && <p>开始于 {new Date(run.started_at).toLocaleString()}</p>}
           {children(run, jobs.data ?? [])}
         </section>
