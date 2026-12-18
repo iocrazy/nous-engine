@@ -40,6 +40,26 @@ class RunInput(Named):
     learning_rate: float = Field(default=0.0001, gt=0, le=0.01)
     max_pixels: int = Field(default=1048576, ge=65536, le=4194304)
     save_steps: int = Field(default=0, ge=0, le=10000)
+    gradient_accumulation_steps: int = Field(default=1, ge=1, le=16)
+    height: int | None = Field(default=None, ge=256, le=2048)
+    width: int | None = Field(default=None, ge=256, le=2048)
+    min_pixels: int | None = Field(default=None, ge=65536)
+    warm_up_steps: int = Field(default=5, ge=0, le=1000)
+    weight_decay: float = Field(default=0.01, ge=0, le=0.1)
+    gradient_checkpointing_offload: bool = False
+    model_cpu_offload: bool = False
+
+
+def _check_resolution(body: RunInput) -> None:
+    if (body.height is None) != (body.width is None):
+        raise HTTPException(422, "固定分辨率需要同时填写宽和高")
+    if body.height is not None and (body.height % 32 or body.width % 32):
+        raise HTTPException(422, "固定分辨率的宽和高必须是 32 的倍数")
+    if body.min_pixels is not None:
+        if body.height is not None:
+            raise HTTPException(422, "固定分辨率时不能设置最小像素数")
+        if body.min_pixels > body.max_pixels:
+            raise HTTPException(422, "最小像素数不能大于最大像素数")
 
 
 class PreviewInput(BaseModel):
@@ -68,8 +88,7 @@ def _run_view(run: TrainingRun) -> dict:
         "id": run.id, "dataset_id": run.dataset_id, "name": run.name, "status": run.status,
         "created_at": run.created_at, "started_at": run.started_at, "finished_at": run.finished_at,
         "error": run.error, "kind": run.spec.get("kind", "training"),
-        "total_steps": 2 if run.spec.get("kind") == "preview"
-        else len(run.spec["samples"]) * run.spec["repeat"] * run.spec["epochs"],
+        "total_steps": 2 if run.spec.get("kind") == "preview" else studio.total_steps(run.spec),
         "source_run": run.spec.get("source_run"),
         "checkpoint": run.spec.get("checkpoint"), "prompt": run.spec.get("prompt"), "seed": run.spec.get("seed"),
         "published": run.spec.get("published"),
@@ -155,7 +174,8 @@ async def _enqueue(session: AsyncSession, dataset_id: str, name: str, spec: dict
                    environment: dict | None = None) -> dict:
     environment = environment or await _environment()
     run = TrainingRun(id=uuid4().hex, dataset_id=dataset_id, name=name, status="queued", spec={
-        **spec, "recipe_revision": studio.TRAINER_REVISION, "gpu": environment["gpu"]["uuid"],
+        **spec, **({} if spec.get("kind") == "preview" else {"trainer": studio.RECIPE["trainer"]}),
+        "recipe_revision": studio.TRAINER_REVISION, "gpu": environment["gpu"]["uuid"],
         "model_path": environment["model_path"],
     })
     session.add(run)
@@ -191,6 +211,7 @@ def _edit_snapshot(body: RunInput, rows: list, slot_count: int) -> list[dict] | 
 
 @router.post("/runs", status_code=202)
 async def create_run(body: RunInput, session: AsyncSession = Depends(get_async_session)):
+    _check_resolution(body)
     found = await _dataset(session, body.dataset_id)  # 先 404(普通读,不持锁);模式建后不可改
     edit = found.mode == "edit"
     if edit and (body.group_keys is None or body.sample_ids is not None):

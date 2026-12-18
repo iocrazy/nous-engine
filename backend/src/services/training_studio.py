@@ -23,6 +23,7 @@ from src.models.training import TrainingRun
 from src.services.training_models import MODEL_ID, WEIGHTS, model_components
 
 logger = logging.getLogger(__name__)
+RECIPE = {"id": MODEL_ID, "trainer": "diffsynth", "modes": ("image", "edit")}
 TRAINER_REVISION = "4f67cdf053341ee19a1995b99f3edce76ec11d1c"
 TRAINER_SCRIPT = "examples/qwen_image_21/model_training/train.py"
 PREVIEW_SCRIPT = Path(__file__).with_name("training_preview.py")
@@ -139,7 +140,7 @@ async def preflight(config: TrainingConfig, *, probe_trainer: bool = False) -> d
     can_queue = bool(model) and not any((trainer_error, gpu_error and not gpu_busy, storage_error))
     return {
         "ready": can_queue and not gpu_busy, "can_queue": can_queue, "gpu_busy": gpu_busy,
-        "recipe": MODEL_ID, "revision": TRAINER_REVISION, "model_path": str(model) if model else None,
+        "recipe": MODEL_ID, "trainer": RECIPE["trainer"], "revision": TRAINER_REVISION, "model_path": str(model) if model else None,
         "missing": missing, "trainer_path": str(config.trainer) if config.trainer else None,
         "trainer_error": trainer_error, "gpu": gpu_info, "gpu_error": gpu_error,
         "storage_error": storage_error, "free_bytes": free_bytes,
@@ -225,6 +226,11 @@ def metadata_rows(spec: dict) -> list[dict]:
     return [{"image": sample["file"], "prompt": sample["caption"]} for sample in spec["samples"]]
 
 
+def total_steps(spec: dict) -> int:
+    """训练器每个 dataloader 迭代算一步,梯度累积不减少步数。"""
+    return len(spec["samples"]) * spec["repeat"] * spec["epochs"]
+
+
 def training_command(config: TrainingConfig, model: Path, dataset: Path, directory: Path, spec: dict) -> list[str]:
     assert config.trainer is not None
     edit = spec.get("mode") == "edit"
@@ -233,13 +239,22 @@ def training_command(config: TrainingConfig, model: Path, dataset: Path, directo
         "--dataset_base_path", str(dataset), "--dataset_metadata_path", str(directory / "metadata.json"),
         "--data_file_keys", "image,edit_image" if edit else "image", "--model_paths", json.dumps(weight_paths(model)),
         "--processor_path", str(model / "processor"), "--output_path", str(directory),
-        "--max_pixels", str(spec["max_pixels"]), "--dataset_repeat", str(spec["repeat"]),
+        *(["--height", str(spec["height"]), "--width", str(spec["width"])]
+          if spec.get("height") and spec.get("width") else ["--max_pixels", str(spec["max_pixels"])]),
+        "--dataset_repeat", str(spec["repeat"]),
         "--num_epochs", str(spec["epochs"]), "--learning_rate", str(spec["learning_rate"]),
         "--lora_rank", str(spec["rank"]), "--remove_prefix_in_ckpt", "pipe.dit.",
         "--lora_base_model", "dit", "--lora_target_modules", "",
         "--use_gradient_checkpointing", "--enable_csv_log",
         *(["--save_steps", str(spec["save_steps"])] if spec["save_steps"] else []),
         *(["--extra_inputs", "edit_image"] if edit else []),
+        *(["--min_pixels", str(spec["min_pixels"])] if spec.get("min_pixels") else []),
+        *(["--gradient_accumulation_steps", str(spec["gradient_accumulation_steps"])]
+          if spec.get("gradient_accumulation_steps", 1) != 1 else []),
+        *(["--warm_up_steps", str(spec["warm_up_steps"])] if spec.get("warm_up_steps", 5) != 5 else []),
+        *(["--weight_decay", str(spec["weight_decay"])] if spec.get("weight_decay", 0.01) != 0.01 else []),
+        *(["--use_gradient_checkpointing_offload"] if spec.get("gradient_checkpointing_offload") else []),
+        *(["--enable_model_cpu_offload"] if spec.get("model_cpu_offload") else []),
     ]
 
 
