@@ -59,6 +59,14 @@ describe('runBody', () => {
     expect(edit.auto_samples).toMatchObject({ group: '2' }) // 9 is no longer picked: falls back to the first
   })
 
+  it('sends when the samples are rendered: after training by default, or during it', () => {
+    const samples = { ...SAMPLE_DEFAULTS, enabled: true, prompts: ['a cat'] }
+    expect(runBody(false, PARAMS, 'job', 'd1', ['a'], false, ADVANCED_DEFAULTS, null, samples).auto_samples)
+      .toMatchObject({ when: 'after' })
+    expect(runBody(false, PARAMS, 'job', 'd1', ['a'], false, ADVANCED_DEFAULTS, null, { ...samples, when: 'during' })
+      .auto_samples).toMatchObject({ when: 'during' })
+  })
+
   it('sends group keys and no sample ids for an edit dataset', () => {
     const body = runBody(true, PARAMS, 'job', 'd1', ['2', '10'], true)
     expect(body).toEqual({ ...PARAMS, ...NEW_DEFAULTS, name: 'job', dataset_id: 'd1', group_keys: ['2', '10'], allow_blank: true })

@@ -81,6 +81,52 @@ describe('RunsTab with a test run', () => {
   })
 })
 
+describe('RunsTab with samples rendered during training', () => {
+  function mount(live: NonNullable<Run['live_samples']>, onOpenSample = vi.fn()) {
+    const detail: RunDetail = { ...training, status: 'running', live_samples: live, step: 3, log: '', artifacts: [], loss: [] }
+    apiFetchMock.mockImplementation(async (url: string) => {
+      if (url.endsWith('/runs')) return [detail]
+      if (url.endsWith(`/runs/${TRAINING}`)) return detail
+      if (url.endsWith(`/runs/${TRAINING}/config`)) return { spec: {}, arguments: null }
+      if (url.endsWith('/hardware')) return { gpu: null, cpu: { load_1m: 0.5, cores: 8 }, memory: null }
+      throw new Error('unexpected ' + url)
+    })
+    render(wrap(<RunsTab active viewing jobId={TRAINING} setJobId={() => {}} setTab={() => {}} setStatus={() => {}}
+      onPick={() => {}} onOpenSample={onOpenSample} onError={() => {}} />))
+    return onOpenSample
+  }
+
+  it('requests the images written so far and marks a failed column 未生成 once a later one loaded', async () => {
+    // base and step-2 are written, step-1's render failed: done = 2.
+    const onOpen = mount({ prompts: ['a cat'], stems: ['base', 'step-1', 'step-2', 'step-3'], done: 2 })
+    const failed = await screen.findByAltText('step-1 1')
+    expect(screen.getByAltText('底模 1').getAttribute('src')).toBe(`/api/v1/training/runs/${TRAINING}/samples/base-p0.png`)
+    expect(screen.getByLabelText('step-2 1(等待生成)')).toBeTruthy()
+    fireEvent.error(failed)
+    // The gap moves the frontier on: step-2 is requested, step-1 waits for proof that it never comes.
+    const later = await screen.findByAltText('step-2 1')
+    expect(screen.getByLabelText('step-1 1(等待生成)')).toBeTruthy()
+    fireEvent.load(later)
+    expect(await screen.findByLabelText('step-1 1(未生成)')).toBeTruthy()
+    expect(screen.getByLabelText('step-3 1(等待生成)')).toBeTruthy()
+    fireEvent.click(later)
+    expect(onOpen).toHaveBeenCalledWith({
+      samplesRun: TRAINING, source: TRAINING, checkpoint: 'step-2.safetensors', index: 0, prompt: 'a cat',
+    })
+  })
+
+  it('shows no base column for a resumed run and offers no comparison', async () => {
+    const onOpen = mount({ prompts: ['a cat'], stems: ['step-1', 'step-2'], done: 1 })
+    const image = await screen.findByAltText('step-1 1')
+    expect(image.getAttribute('src')).toBe(`/api/v1/training/runs/${TRAINING}/samples/step-1-p0.png`)
+    expect(screen.queryByText('底模')).toBeNull()
+    expect(screen.getByText('续训任务没有底模样图,不能对比')).toBeTruthy()
+    expect(screen.getByLabelText('step-2 1(等待生成)')).toBeTruthy()
+    fireEvent.click(image)
+    expect(onOpen).not.toHaveBeenCalled()
+  })
+})
+
 describe('HardwarePanel', () => {
   it('keeps the last GPU reading while a later read reports none', async () => {
     const readings: Hardware[] = [

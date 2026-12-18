@@ -1,8 +1,11 @@
 import type { Dispatch, SetStateAction } from 'react'
-import { sampleGroup, type SampleState } from '../launch'
+import { sampleGroup, type SampleState, type SampleWhen } from '../launch'
 
 const MAX_PROMPTS = 4
 const SIZES = [512, 768, 1024]
+const WHEN: { value: SampleWhen; label: string }[] = [
+  { value: 'during', label: '训练中(每次保存 checkpoint 后)' }, { value: 'after', label: '训练完成后' },
+]
 
 type Props = {
   value: SampleState
@@ -11,7 +14,10 @@ type Props = {
   groups: string[] | null
 }
 
-/** 训练完成后自动生成样图: 1–4 prompts, seed, size and steps (and, for edit datasets, which group feeds the inputs). */
+/**
+ * 自动生成样图: when (during training, after each checkpoint, or after it), 1–4 prompts, seed, size and steps (and, for
+ * edit datasets, which group feeds the inputs).
+ */
 export default function SampleSettings({ value, setValue, groups }: Props) {
   const patch = (change: Partial<SampleState>) => setValue(previous => ({ ...previous, ...change }))
   const setPrompt = (index: number, text: string) =>
@@ -19,9 +25,16 @@ export default function SampleSettings({ value, setValue, groups }: Props) {
   return (
     <fieldset className="training-samples">
       <label className="training-check"><input type="checkbox" checked={value.enabled}
-        onChange={e => patch({ enabled: e.target.checked })} />训练完成后自动生成样图</label>
+        onChange={e => patch({ enabled: e.target.checked })} />自动生成样图</label>
       {value.enabled && (
         <>
+          <div className="training-toolbar" role="radiogroup" aria-label="出图时机">
+            出图时机
+            {WHEN.map(({ value: when, label }) => (
+              <label className="training-check" key={when}><input type="radio" name="training-sample-when" value={when}
+                checked={value.when === when} onChange={() => patch({ when })} />{label}</label>
+            ))}
+          </div>
           {value.prompts.map((prompt, index) => (
             <div className="training-toolbar" key={index}>
               <label>提示词 {index + 1}<input value={prompt} maxLength={2000} onChange={e => setPrompt(index, e.target.value)} /></label>

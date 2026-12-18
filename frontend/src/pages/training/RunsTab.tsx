@@ -3,7 +3,7 @@ import HardwarePanel from './HardwarePanel'
 import JobShell from './JobShell'
 import LossChart from './LossChart'
 import RunConfig from './RunConfig'
-import SamplesGrid from './SamplesGrid'
+import SamplesGrid, { LiveSamplesGrid } from './SamplesGrid'
 import { ACTIVE, RETRYABLE, request, type Run, type Tab } from './api'
 import { isNotice, type SamplePair } from './samples'
 
@@ -51,6 +51,8 @@ export default function RunsTab({ active, viewing, jobId, setJobId, setTab, setS
               onClick={() => manageRun.mutate('retry')}>{run.kind === 'test' ? '重新测试' : '使用原快照重试'}</button>}
             {run.kind === 'training' && notice && <p role="status" className="training-notice">{notice}</p>}
             {samplesRun && <SamplesGrid key={samplesRun} samplesRun={samplesRun} viewing={viewing} onOpen={onOpenSample} />}
+            {run.kind === 'training' && run.live_samples && <LiveSamplesGrid key={run.id} run={run} live={run.live_samples}
+              onOpen={onOpenSample} />}
             {run.kind === 'test'
               ? <button disabled={run.status !== 'completed'} onClick={() => setTab('效果预览')}>查看对比</button>
               : <button disabled={!run.artifacts.length && run.kind !== 'preview'} onClick={() => setTab('效果预览')}>查看产物</button>}

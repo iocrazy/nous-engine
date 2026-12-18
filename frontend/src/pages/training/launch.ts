@@ -32,8 +32,14 @@ export const ADVANCED_DEFAULTS: AdvancedState = {
 }
 export const TRIGGER_MAX = 100
 export type ResumeChoice = { run: string; checkpoint: string; rank: number } | null
-export type SampleState = { enabled: boolean; prompts: string[]; seed: number; size: number; steps: number; group: string }
-export const SAMPLE_DEFAULTS: SampleState = { enabled: false, prompts: [''], seed: 42, size: 768, steps: 25, group: '' }
+/** `during`: the training process renders after each checkpoint it saves; `after`: a samples run once training ends. */
+export type SampleWhen = 'during' | 'after'
+export type SampleState = {
+  enabled: boolean; prompts: string[]; seed: number; size: number; steps: number; group: string; when: SampleWhen
+}
+export const SAMPLE_DEFAULTS: SampleState = {
+  enabled: false, prompts: [''], seed: 42, size: 768, steps: 25, group: '', when: 'after',
+}
 
 /** The group an edit dataset's auto samples take their inputs from: the choice if still picked, else the first. */
 export function sampleGroup(state: SampleState, picked: string[]): string {
@@ -137,7 +143,7 @@ export function runBody(edit: boolean, params: LaunchParams, name: string, datas
     ...(resume ? { resume_run: resume.run, resume_checkpoint: resume.checkpoint } : {}),
     ...(samples.enabled ? { auto_samples: {
       prompts: samples.prompts.map(prompt => prompt.trim()), seed: samples.seed, size: samples.size,
-      steps: samples.steps, ...(edit ? { group: sampleGroup(samples, picked) } : {}),
+      steps: samples.steps, when: samples.when, ...(edit ? { group: sampleGroup(samples, picked) } : {}),
     } } : {}),
     name, dataset_id: datasetId, ...(edit ? { group_keys: picked } : { sample_ids: picked }), allow_blank: allowBlank,
   }

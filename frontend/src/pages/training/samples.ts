@@ -49,3 +49,47 @@ export function cellIndex(checkpoint: number | null, prompt: number, promptCount
 export function cellReady(run: { status: string; step: number }, index: number): boolean {
   return run.status === 'completed' || index < run.step
 }
+
+/**
+ * 训练中样图 checkpoint columns: the run's `live_samples.stems` without `base`, named like checkpoint files
+ * (`step-500.safetensors`). A resumed run has no `base` stem at all (its starting model is already a LoRA).
+ */
+export function liveCheckpoints(stems: string[]): string[] {
+  return stems.filter(stem => stem !== 'base').map(stem => `${stem}.safetensors`)
+}
+
+/**
+ * Position of a 训练中样图 cell in the order the training process writes them: column by column in `stems` order,
+ * prompts in order. `null` checkpoint is the base column (only present when `stems` has `base`).
+ */
+export function liveCellIndex(stems: string[], checkpoint: string | null, prompt: number, promptCount: number): number {
+  return stems.indexOf(checkpoint === null ? 'base' : checkpointLabel(checkpoint)) * promptCount + prompt
+}
+
+/**
+ * How far (by `cellIndex`) the training run has written its live samples. Images are written strictly in order and
+ * `done` counts the files that exist, so every gap below the frontier (a cell whose image failed to load — a render
+ * that failed for good) pushes it one further.
+ */
+export function liveFrontier(done: number, failed: number[]): number {
+  let frontier = done
+  for (const index of [...failed].sort((a, b) => a - b)) if (index < frontier) frontier++
+  return frontier
+}
+
+export type LiveCell = 'image' | 'pending' | 'missing'
+
+/**
+ * One 训练中样图 cell: `image` = request it, `pending` = the loading placeholder, `missing` = 未生成.
+ * `failedAt` is the `done` count at which its image failed to load (absent when it has not failed); `maxLoaded` the
+ * highest cell index whose image loaded (-1 for none); `finished` = the run is no longer active.
+ */
+export function liveCellState(index: number, { done, finished, frontier, maxLoaded, failedAt }: {
+  done: number; finished: boolean; frontier: number; maxLoaded: number; failedAt?: number
+}): LiveCell {
+  if (failedAt !== undefined) {
+    if (maxLoaded > index) return 'missing' // a later image exists: this render failed and never comes back
+    if (failedAt === done) return finished ? 'missing' : 'pending'
+  }
+  return finished || index < frontier ? 'image' : 'pending'
+}
