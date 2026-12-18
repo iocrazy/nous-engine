@@ -7,6 +7,7 @@ const save = vi.fn()
 const removeVoice = vi.fn()
 let engineStatus = 'loaded'
 let comfy: Record<string, unknown> = { running_render: null, queue_depth: 0 }
+let comfyHosted = false
 let voices = [
   { id: '1', name: '主播', description: '', tags: [], clips: [{ id: 'c1', text: '参考句', mime: 'audio/wav', size_bytes: 9, seconds: 4 }] },
   { id: '2', name: '空的', description: '', tags: [], clips: [] },
@@ -22,6 +23,7 @@ vi.mock('../../api/voiceLibrary', () => ({
   MAX_CLIPS_PER_VOICE: 4,
   clipAudioUrl: (v: string, c: string) => `/clip/${v}/${c}`,
   useVoiceLibrary: () => ({ data: voices, isError: false }),
+  useTtsComfyHosting: () => ({ data: { fishaudio_drama3: comfyHosted } }),
   useSaveClip: () => ({ mutate: save, isPending: false, isError: false }),
   useDeleteVoice: () => ({ mutate: removeVoice, isError: false }),
   useDeleteClip: () => ({ mutate: vi.fn(), isError: false }),
@@ -30,6 +32,7 @@ vi.mock('../../api/voiceLibrary', () => ({
 beforeEach(() => {
   engineStatus = 'loaded'
   comfy = { running_render: null, queue_depth: 0 }
+  comfyHosted = false
   vi.clearAllMocks()
 })
 
@@ -97,6 +100,28 @@ it('warns that an unloaded model will fail and lets the user load it', () => {
   expect(screen.getByText(/模型还没加载/)).toBeInTheDocument()
   fireEvent.click(screen.getByRole('button', { name: '加载模型' }))
   expect(load).toHaveBeenCalledWith('fishaudio_drama3')
+})
+
+it('says ComfyUI takes the request when the engine copy is not loaded but the node is installed', () => {
+  engineStatus = 'unloaded'
+  comfyHosted = true
+  const onRun = show()
+  expect(screen.getByText('由 ComfyUI 托管')).toBeInTheDocument()
+  expect(screen.getByText(/请求交给 ComfyUI/)).toBeInTheDocument()
+  fireEvent.change(screen.getByRole('textbox', { name: '文本' }), { target: { value: '你好' } })
+  expect(screen.queryByText(/模型还没加载/)).not.toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: /生成语音/ }))
+  expect(onRun).toHaveBeenCalled()
+  // 仍然可以改成引擎独占加载。
+  fireEvent.click(screen.getByRole('button', { name: '改由引擎加载' }))
+  expect(load).toHaveBeenCalledWith('fishaudio_drama3')
+})
+
+it('shows the engine copy as loaded even when ComfyUI could also take it', () => {
+  comfyHosted = true
+  show()
+  expect(screen.getByText('已加载')).toBeInTheDocument()
+  expect(screen.queryByText('由 ComfyUI 托管')).not.toBeInTheDocument()
 })
 
 it('blocks loading while ComfyUI is rendering', () => {

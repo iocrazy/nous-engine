@@ -139,6 +139,10 @@
   跑无 `--workers`(生产就是这样)。上了多 worker/多进程部署,每个进程各有自己的
   `_SEM`,互不认识,这条不变式就破了——需要先换成跨进程锁(Postgres advisory lock
   之类)才能加 `--workers`。
+  **提交 + 等待只有一份实现:`comfy_bridge.render_serialized(client, graph, task_id)`**(信号量、
+  取消探测、进度、`running_render` 都在里面)。模板渲染和 `nous-tts-all-in-one` 的 ComfyUI 路径
+  (`services/tts_comfy.py`)都从它走;再有别的东西要往 ComfyUI 提交任务,也走它,别自己调
+  `client.submit` —— 绕过去的任务不排队、取消不了、自动上线的闸门也看不见它。
 - sidecar 是独立 systemd 单元 `nous-engine-comfyui`,**首装** disabled(装机时模板
   路径 `/opt/comfyui` 多半还没铺,`enginectl restart` 不会强启一个禁用单元——2026-08-10
   设计修正,见 `infra/systemd/enginectl`)。启用前置只剩一条:核对单元里的
