@@ -1,3 +1,5 @@
+import { useModelMetrics } from '../../api/modelMetrics'
+import { MetricHeaders, ModelMetricsView } from '../models/ModelMetrics'
 import { useState } from 'react'
 import { Activity, AlertTriangle, BarChart3, Cpu, X } from 'lucide-react'
 import {
@@ -224,6 +226,7 @@ type DashboardModelsProps =
 
 function DashboardModels(props: DashboardModelsProps) {
   const engines = useEngines()
+  const metrics = useModelMetrics(!!engines.data?.some(model => model.status === 'loaded'))
   const adapters = useLoadedAdapters()
   const services = useServices()
   const serviceNames = new Map<string, Set<string>>()
@@ -241,6 +244,8 @@ function DashboardModels(props: DashboardModelsProps) {
       id: `engine-${model.name}`,
       name: model.display_name || model.name,
       searchName: model.name,
+      metrics: model.status === 'loaded' ? metrics?.[model.name] : undefined,
+      runtime: model.runtime_name,
       type: model.type,
       status: model.status,
       detail: model.status_detail,
@@ -254,6 +259,8 @@ function DashboardModels(props: DashboardModelsProps) {
       id: `adapter-${model.group_id}-${model.model_id}`,
       name: model.display_name,
       searchName: model.model_id,
+      metrics: undefined,
+      runtime: undefined,
       type: model.model_type,
       status: 'loaded' as const,
       detail: null,
@@ -301,14 +308,18 @@ function DashboardModels(props: DashboardModelsProps) {
           <div className="overflow-x-auto">
             <table className="console-table" aria-label="模型运行状态">
               <thead style={{ color: 'var(--muted)' }}>
-                <tr>{['模型', '状态', '服务', 'GPU', '加载策略'].map((label) => <th key={label} scope="col" className="px-2 py-2 font-medium">{label}</th>)}</tr>
+                <tr>
+                  {['模型', '状态', '服务', 'GPU'].map((label) => <th key={label} scope="col" className="px-2 py-2 font-medium">{label}</th>)}
+                  <MetricHeaders />
+                  <th scope="col" className="whitespace-nowrap px-2 py-2 font-medium">加载策略</th>
+                </tr>
               </thead>
               <tbody>
                 {visible.map((model) => (
                   <tr key={model.id} className="border-t" style={{ borderColor: 'var(--border)' }}>
                     <td className="px-2 py-2.5">
-                      <strong className="block font-medium">{model.name}</strong>
-                      <span style={{ color: 'var(--muted)' }}>{model.type}</span>
+                      <strong className="block font-medium min-w-40 wrap-anywhere">{model.name}</strong>
+                      <span style={{ color: 'var(--muted)' }}>{model.type}{model.runtime && ` · ${model.runtime}`}</span>
                     </td>
                     <td className="px-2 py-2.5">
                       <span className="whitespace-nowrap" style={{ color: MODEL_STATUS[model.status].color }}>{MODEL_STATUS[model.status].label}</span>
@@ -317,8 +328,9 @@ function DashboardModels(props: DashboardModelsProps) {
                         <p className="max-w-xs whitespace-pre-wrap break-words">{model.detail}</p>
                       </details>}
                     </td>
-                    <td className="px-2 py-2.5">{model.service || '—'}</td>
+                    <td className="px-2 py-2.5 min-w-40 wrap-anywhere">{model.service || '—'}</td>
                     <td className="whitespace-nowrap px-2 py-2.5">{model.gpu != null ? `GPU ${model.gpu}` : '—'}</td>
+                    <ModelMetricsView metrics={model.metrics} />
                     <td className="whitespace-nowrap px-2 py-2.5">{model.policy}</td>
                   </tr>
                 ))}

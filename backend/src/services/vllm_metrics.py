@@ -36,6 +36,7 @@ _CONFIG_LABELS = {
     "enable_prefix_caching",
     "gpu_memory_utilization",
     "num_gpu_blocks",
+    "kv_cache_size_tokens",
 }
 
 _GAUGE_LINE = re.compile(

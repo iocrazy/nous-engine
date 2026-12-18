@@ -566,6 +566,7 @@ class VLLMAdapter(InferenceAdapter):
         quantization = self._quantization or auto["quantization"]
         dtype = self._dtype or auto["dtype"]
         max_num_seqs = self._max_num_seqs or auto["max_num_seqs"]
+        self.max_num_seqs = max_num_seqs
 
         # Update base_url now that port is resolved
         self._port = port

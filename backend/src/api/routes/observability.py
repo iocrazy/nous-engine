@@ -10,9 +10,15 @@ process restart（不持久化），m04 dashboard 用这个画"运行时观测"�
 
 from __future__ import annotations
 
+import asyncio
+
+import httpx
 from fastapi import APIRouter, Depends, Request
 
 from src.api.deps_admin import require_admin
+from src.api.response_cache import cached
+from src.api.routes.monitor import _gpu_processes
+from src.services.model_metrics import gpu_usage, read_model
 from src.services.runtime_metrics import RuntimeSnapshot, snapshot
 from src.services.vllm_metrics import snapshot_all as vllm_snapshot_all
 
@@ -51,3 +57,28 @@ async def vllm_metrics(request: Request):
             targets.append((mid, int(port)))
 
     return {"instances": await vllm_snapshot_all(targets)}
+
+
+@router.get("/models", dependencies=[Depends(require_admin)])
+@cached("model-metrics", ttl=2)
+async def model_metrics(request: Request):
+    manager = getattr(request.app.state, "model_manager", None)
+    if manager is None:
+        return {}
+    adapters = {key: manager.get_adapter(key, touch=False) for key in manager.loaded_model_ids}
+    if not adapters:
+        return {}
+    units = {f"nous-engine-basalt@{a._instance}.service": key for key, a in adapters.items()
+             if getattr(a, "runtime_id", None) == "basalt"}
+    pids = manager.get_pid_map()
+
+    def memory():
+        return gpu_usage(_gpu_processes(pids), units)
+
+    async with httpx.AsyncClient(timeout=1, trust_env=False) as client:
+        usage, *metrics = await asyncio.gather(
+            asyncio.to_thread(memory),
+            *(read_model(key, adapter, client) for key, adapter in adapters.items()),
+        )
+    return {key: {**values, "vram_mib": usage.get(key)}
+            for key, values in zip(adapters, metrics, strict=True)}
