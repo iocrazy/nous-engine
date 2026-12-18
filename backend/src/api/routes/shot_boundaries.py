@@ -143,6 +143,7 @@ async def shot_boundaries(
     endpoint = await resolve_chat_endpoint(
         session, model_mgr=model_mgr, instance=instance, api_key=api_key, requested_model=model,
     )
+    await session.close()
     body = await _read_exactly(request, n * FRAME_BYTES)
 
     url = f"{endpoint.base_url.rstrip('/')}/v1/probabilities"

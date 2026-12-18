@@ -5,15 +5,20 @@
 """
 from __future__ import annotations
 
+import asyncio
 from unittest.mock import MagicMock
 
+import bcrypt
 import httpx
 import numpy as np
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from src.models import database
 from src.models.api_gateway import ApiKeyGrant, ResourcePack
 from src.models.instance_api_key import InstanceApiKey
+from src.models.llm_usage import LLMUsage
 from src.models.service_instance import ServiceInstance
 from src.services.shot_boundary.windows import FRAME_BYTES
 
@@ -256,3 +261,89 @@ async def test_admin_session_without_a_key_works_and_is_not_charged(
     r = await _call(api_client, None, 1)
     assert r.status_code == 200, r.text
     assert upstream["consumed"] == []
+
+
+@pytest.fixture
+async def limited_pool(api_client, monkeypatch):
+    app = api_client.app
+    url = app.state.async_session_factory.kw["bind"].url
+    engine = create_async_engine(url, pool_size=4, max_overflow=0)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(database, "_session_factory", factory)
+    monkeypatch.delitem(app.dependency_overrides, database.get_async_session)
+    try:
+        yield engine, factory
+    finally:
+        await engine.dispose()
+
+
+async def test_busy_auth_pool_returns_retryable_503(
+    api_client, bearer_headers, limited_pool, upstream,
+):
+    from contextlib import AsyncExitStack
+
+    engine, _ = limited_pool
+    async with AsyncExitStack() as stack:
+        for _ in range(engine.pool.size()):
+            await stack.enter_async_context(engine.connect())
+        result = await asyncio.wait_for(_call(api_client, bearer_headers, 1), timeout=8)
+    assert result.status_code == 503
+    assert result.json()["error"]["code"] == "auth_db_busy"
+    assert result.headers["Retry-After"] == "3"
+    assert not upstream["calls"]
+
+
+@pytest.mark.parametrize("concurrency", [32, 64, 128])
+async def test_slow_inference_leaves_pool_available_for_shots(
+    api_client, bearer_headers, sb_service, monkeypatch, concurrency, limited_pool,
+):
+    engine, factory = limited_pool
+    async with factory() as session:
+        key = (await session.scalars(select(InstanceApiKey))).one()
+        grant = await session.scalar(select(ApiKeyGrant).where(ApiKeyGrant.service_id == sb_service.id))
+        session.add(ResourcePack(grant_id=grant.id, name="shots", total_units=5, used_units=0))
+        key.key_hash = bcrypt.hashpw(api_client.raw_key.encode(), bcrypt.gensalt(4)).decode()
+        await session.commit()
+
+    waiting = asyncio.Event()
+    release = asyncio.Event()
+    entered = 0
+    real_post = httpx.AsyncClient.post
+
+    async def post(client, url, **kwargs):
+        nonlocal entered
+        if "test-vllm.invalid" not in url:
+            return await real_post(client, url, **kwargs)
+        if url.endswith("/probabilities"):
+            assert engine.pool.checkedout() == 0
+            return httpx.Response(200, content=_floats([0.25]))
+        entered += 1
+        if entered == concurrency:
+            waiting.set()
+        await release.wait()
+        return httpx.Response(200, json={"usage": {"total_tokens": 1}, "data": [], "choices": []})
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+
+    async def infer(i):
+        if i % 2:
+            return await api_client.post("/v1/embeddings", headers=bearer_headers,
+                                         json={"model": "qwen3.5", "input": "test"})
+        return await api_client.post("/v1/chat/completions", headers=bearer_headers,
+                                     json={"model": "qwen3.5", "messages": []})
+
+    tasks = [asyncio.create_task(infer(i)) for i in range(concurrency)]
+    try:
+        await asyncio.wait_for(waiting.wait(), timeout=20)
+        assert engine.pool.checkedout() == 0
+        shot = await _call(api_client, bearer_headers, 1)
+        assert shot.status_code == 200, shot.text
+    finally:
+        release.set()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+    for result in results:
+        assert isinstance(result, httpx.Response), repr(result)
+        assert result.status_code == 200, result.text
+    async with factory() as session:
+        assert await session.scalar(select(func.count()).select_from(LLMUsage)) == concurrency
+        assert await session.scalar(select(ResourcePack.used_units)) == 1

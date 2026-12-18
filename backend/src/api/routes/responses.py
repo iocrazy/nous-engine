@@ -415,6 +415,8 @@ async def create_response(
             )
             cached_messages = None
 
+    await session.close()
+
     # Normalize new input
     new_input_messages = transform_inputs_to_chat_messages(
         normalize_input(req.input)
@@ -493,6 +495,7 @@ async def create_response(
             agent_id=effective_agent,
             context_cache_id=req.context_id,
         )
+        await session.close()
 
     # Build vLLM body
     vllm_body: dict = {

@@ -117,6 +117,7 @@ async def rerank(
         session, model_mgr=model_mgr, instance=instance, api_key=api_key,
         requested_model=body.model,
     )
+    await session.close()
     result = await invoke_chat_nonstream(
         model_mgr=model_mgr, endpoint=endpoint, body=body.upstream_body(),
         instance=instance, api_key=api_key, path="/v1/rerank",
