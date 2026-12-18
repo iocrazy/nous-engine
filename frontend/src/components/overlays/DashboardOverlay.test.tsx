@@ -69,6 +69,10 @@ const LLM_TP: GpuGroup = {
 
 vi.mock('../../api/client', () => ({
   apiFetch: vi.fn(async (path: string) => {
+    if (path === '/api/v1/observability/models') {
+      return { sample: { running: 0, limit: 4, waiting: 2, context: 131072, vram_mib: 36106,
+        kv_tokens: 524288, kv_fraction: 0.25 } }
+    }
     if (path === '/api/v1/runtimes') {
       return [
         { id: 'basalt', name: 'Basalt', installed_version: 'v0.7.3', path: '/runtimes/basalt', provisioning: 'release' },
@@ -168,6 +172,18 @@ beforeEach(() => {
 })
 
 describe('DashboardOverlay tabs', () => {
+  it('shows live model metrics in the summary and the full list', async () => {
+    box.engines = [{ name: 'sample', status: 'loaded', type: 'llm', runtime_name: 'Basalt' }]
+    renderDashboard()
+    expect(await screen.findByText('35.26 GiB')).toBeVisible()
+    fireEvent.click(screen.getByRole('tab', { name: '模型' }))
+    const row = within(await screen.findByRole('row', { name: /sample/ }))
+    expect(await row.findByText('512K · 25%')).toBeVisible()
+    expect(row.getByText('0 / 4')).toBeVisible()
+    expect(row.getByText('排队 2')).toBeVisible()
+    expect(row.getByText('128K')).toBeVisible()
+  })
+
   it('shows installed engines and protects an in-use engine from upgrades', async () => {
     box.engines = [{ runtime_id: 'basalt', status: 'loaded' }]
     renderDashboard()

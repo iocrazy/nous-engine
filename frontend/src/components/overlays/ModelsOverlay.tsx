@@ -1,3 +1,5 @@
+import { useModelMetrics, type ModelMetrics } from '../../api/modelMetrics'
+import { ModelMetricsView } from '../models/ModelMetrics'
 import { useState, useCallback, useEffect } from 'react'
 import { Copy, Check, X, Search, Pin, PinOff } from 'lucide-react'
 import {
@@ -73,6 +75,7 @@ interface ContextMenuState {
 
 export default function ModelsOverlay() {
   const { data: engines, isLoading, isError } = useEngines()
+  const metrics = useModelMetrics(!!engines?.some(model => model.status === 'loaded'))
   const { data: loadedAdaptersData } = useLoadedAdapters()
   const loadEngine = useLoadEngine()
   const unloadEngine = useUnloadEngine()
@@ -509,6 +512,7 @@ export default function ModelsOverlay() {
             <ModelCard
               key={model.name}
               model={model}
+              metrics={metrics?.[model.name]}
               onContextMenu={(e) => handleContextMenu(e, model)}
               onToggleResident={handleToggleResident}
             />
@@ -814,10 +818,12 @@ function AdapterCard({ adapter }: { adapter: LoadedAdapter }) {
 
 function ModelCard({
   model,
+  metrics,
   onContextMenu,
   onToggleResident,
 }: {
   model: EngineInfo
+  metrics?: ModelMetrics
   onContextMenu: (e: React.MouseEvent) => void
   onToggleResident: (engine: EngineInfo) => void
 }) {
@@ -930,7 +936,7 @@ function ModelCard({
       {/* Row 3: Local info (read-only) */}
       {/* Row 3a: chips (VRAM / GPU / resident toggle) — m11 style */}
       <div className="flex items-center gap-3 mt-1" style={{ fontSize: 9, color: 'var(--muted)' }}>
-        <span>{model.vram_gb}GB VRAM</span>
+        {!isLoaded && model.vram_gb > 0 && <span>预估显存 {model.vram_gb} GiB</span>}
         {/* 已加载 → 显示实际落卡(loaded_gpus,物理 index,与 Dashboard 一致);
          未加载 → 显示配置槽位并标注「配置」,避免与 Dashboard 的实际卡名读成矛盾。 */}
         {model.loaded_gpus && model.loaded_gpus.length > 0 ? (
@@ -966,6 +972,7 @@ function ModelCard({
         </button>
       </div>
 
+      {isLoaded && <ModelMetricsView metrics={metrics} card />}
       {/* Row 3b: path on its own line, full width — m11 has `.src { flex: 1 1 100% }` */}
       {model.local_path && (
         <div
