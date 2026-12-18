@@ -109,7 +109,35 @@ async def test_test_rejects_bad_lora(db_client, tmp_path, monkeypatch, lora):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("loras", [[], [{"file": "qwen2.1/a.safetensors"}] * 4])
+@pytest.mark.parametrize("name", [
+    "qwen2.1/../x.safetensors", "qwen2.1/a/b.safetensors", "qwen2.1/.hidden.safetensors", "qwen2.1/a\\b.safetensors",
+    "qwen2.1/a\nb.safetensors", "/etc/passwd", "other/a.safetensors", "qwen2.1/a.txt",
+])
+async def test_test_rejects_library_names_that_are_not_one_component(db_client, tmp_path, monkeypatch, name):
+    setup_trainer(tmp_path, monkeypatch)
+    root = lora_root(tmp_path, monkeypatch)
+    (root / "qwen2.1" / "a").mkdir()
+    (root / "qwen2.1" / "a" / "b.safetensors").write_bytes(b"x")
+    (root / "qwen2.1" / ".hidden.safetensors").write_bytes(b"x")
+    (root / "x.safetensors").write_bytes(b"x")
+    response = await db_client.post(f"{BASE}/tests", json=body_for([{"file": name}]))
+    assert response.status_code == 422, response.text
+    assert (await db_client.get(RUNS)).json() == []
+
+
+@pytest.mark.asyncio
+async def test_library_accepts_punctuation_in_file_names(db_client, tmp_path, monkeypatch):
+    setup_trainer(tmp_path, monkeypatch)
+    root = lora_root(tmp_path, monkeypatch)
+    name = "qwen2.1/Qwen2.1_换脸换头(2合1)_GH_v1.0.safetensors"
+    (root / name).write_bytes(b"x")
+    assert [item["file"] for item in (await db_client.get(f"{BASE}/loras")).json()["items"]] == [name]
+    response = await db_client.post(f"{BASE}/tests", json=body_for([{"file": name}]))
+    assert response.status_code == 202, response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("loras", [[],[{"file": "qwen2.1/a.safetensors"}] * 4])
 async def test_test_requires_one_to_three_loras(db_client, tmp_path, monkeypatch, loras):
     setup_trainer(tmp_path, monkeypatch)
     root = lora_root(tmp_path, monkeypatch)

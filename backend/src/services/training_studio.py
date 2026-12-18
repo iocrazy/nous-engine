@@ -45,8 +45,9 @@ RUN_ID = re.compile(r"[0-9a-f]{32}")
 # 非默认优化器 → 训练器 --customized_optimizer 的类路径(构造参数 lr、weight_decay);adamw 是训练器默认,不加 flag
 OPTIMIZERS = {"adam": "torch.optim.Adam", "sgd": "torch.optim.SGD"}
 LORA_LIBRARY = "qwen2.1"
-# LoRA 库里可被测试器引用的文件名(相对 NOUS_TRAINING_LORA_ROOT):只认 qwen2.1/ 下一层
-LORA_FILE = re.compile(r"qwen2\.1/[\w.\- \u4e00-\u9fff]+\.safetensors")
+# LoRA 库里可被测试器引用的文件名(相对 NOUS_TRAINING_LORA_ROOT):只认 qwen2.1/ 下一层。文件名只要是单个路径分量
+# (不含 / 与 \、不含控制字符、不以 . 开头)即可 —— 括号等标点也行;名字只写进 JSON 配置,不进命令行
+LORA_FILE = re.compile(r"qwen2\.1/[^./\\\x00-\x1f\x7f][^/\\\x00-\x1f\x7f]*\.safetensors")
 
 
 @dataclass(frozen=True)
