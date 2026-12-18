@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.config import get_settings
 from src.models.database import get_session_factory
 from src.models.training import TrainingDataset, TrainingRun, TrainingSample
-from src.services.training_groups import build_groups, trainable
+from src.services.training_groups import MISSING_CAPTION, build_groups, trainable
 
 logger = logging.getLogger(__name__)
 NAME_LIMIT = 255
@@ -108,9 +108,31 @@ def edit_caption(caption: str, *, prefix: str = "", suffix: str = "", find: str 
 
 
 async def referenced_files(session: AsyncSession, dataset_id: str) -> set[str]:
-    """该数据集所有 run(任何状态)快照里引用的磁盘文件。预览 run 没有 samples。"""
+    """该数据集所有 run(任何状态)快照里引用的磁盘文件,编辑 run 的输入图(edit_files)也算。
+    预览 run 没有 samples。"""
     specs = await session.scalars(select(TrainingRun.spec).where(TrainingRun.dataset_id == dataset_id))
-    return {item["file"] for spec in specs for item in spec.get("samples", [])}
+    return {path for spec in specs for item in spec.get("samples", [])
+            for path in (item["file"], *item.get("edit_files", []))}
+
+
+def edit_snapshot(views: list[dict], slot_count: int, keys: list[str], *,
+                  allow_blank: bool) -> tuple[list[dict], list[dict]]:
+    """编辑 run 的训练快照:按 keys 顺序,每组取输出图的视图,加 group 与按分类顺序的 edit_files。
+
+    返回 (快照, 不能训练的组)。后者每项 {"key", "problems"},problems 只列挡住训练的问题;
+    不存在的组键记为「样本组不存在」。后者非空时调用方必须拒绝提交。"""
+    groups = {group.key: group for group in build_groups(views, slot_count)}
+    samples, rejected = [], []
+    for key in keys:
+        group = groups.get(key)
+        if group is None:
+            rejected.append({"key": key, "problems": ["样本组不存在"]})
+        elif not trainable(group, allow_blank=allow_blank):
+            rejected.append({"key": key, "problems": [
+                p for p in group.problems if not (allow_blank and p == MISSING_CAPTION)]})
+        else:
+            samples.append({**group.output, "group": key, "edit_files": [item["file"] for item in group.inputs]})
+    return samples, rejected
 
 
 async def ensure_fingerprints(session: AsyncSession, dataset_id: str, root: Path) -> None:

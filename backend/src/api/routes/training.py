@@ -11,7 +11,7 @@ from uuid import uuid4
 import httpx
 from anyio import to_thread
 from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -31,7 +31,8 @@ router = APIRouter(prefix="/api/v1/training", dependencies=[Depends(require_admi
 
 class RunInput(Named):
     dataset_id: str = Field(pattern=r"^[0-9a-f]{32}$")
-    sample_ids: list[str] = Field(min_length=1, max_length=2000)
+    sample_ids: list[str] | None = Field(default=None, min_length=1, max_length=2000)  # 普通数据集
+    group_keys: list[str] | None = Field(default=None, min_length=1, max_length=2000)  # 编辑数据集
     allow_blank: bool = False
     epochs: int = Field(default=3, ge=1, le=100)
     repeat: int = Field(default=1, ge=1, le=100)
@@ -157,20 +158,54 @@ async def _enqueue(session: AsyncSession, dataset_id: str, name: str, spec: dict
     return _run_view(run)
 
 
-@router.post("/runs", status_code=202)
-async def create_run(body: RunInput, session: AsyncSession = Depends(get_async_session)):
-    await _dataset(session, body.dataset_id)  # 先 404(普通读,不持锁)
-    environment = await _environment()  # 探测在任何锁之前
-    # 锁序:数据集行 → 素材行(与上传、批量接口一致)。数据集行锁把提交训练与批量删除串行化:
-    # 删除在锁内检查引用,所以要么看到这个 run 而保留文件,要么先删完、我们这里找不到 id 而 422。
-    data = await _dataset(session, body.dataset_id, lock=True)
-    by_id = {row.id: row for row in await ds.load_samples(session, data.id)}
+def _image_snapshot(body: RunInput, rows: list) -> list[dict]:
+    by_id = {row.id: row for row in rows}
     if len(set(body.sample_ids)) != len(body.sample_ids) or any(item not in by_id for item in body.sample_ids):
         raise HTTPException(422, "素材选择有重复或不属于当前数据集")
     samples = [ds.sample_view(by_id[item]) for item in body.sample_ids]
     if not body.allow_blank and any(not item["caption"] for item in samples):
         raise HTTPException(422, "请填写描述或明确允许空描述")
-    spec = body.model_dump(exclude={"name", "dataset_id", "sample_ids", "allow_blank"})
+    return samples
+
+
+def _edit_snapshot(body: RunInput, rows: list, slot_count: int) -> list[dict] | JSONResponse:
+    if len(set(body.group_keys)) != len(body.group_keys):
+        raise HTTPException(422, "样本组选择有重复")
+    samples, rejected = ds.edit_snapshot([ds.sample_view(row) for row in rows], slot_count, body.group_keys,
+                                         allow_blank=body.allow_blank)
+    if rejected:
+        # 全局 HTTPException 处理器会把 detail 压成一句话;这里要保留逐组的问题清单,
+        # 同时带上标准 error 信封(同上传查重的 409)。
+        message = "有样本组不能训练"
+        return JSONResponse(status_code=422, content={
+            "detail": {"message": message, "groups": rejected},
+            "error": {"message": message, "type": "invalid_request_error", "code": "untrainable_groups"},
+        })
+    return samples
+
+
+@router.post("/runs", status_code=202)
+async def create_run(body: RunInput, session: AsyncSession = Depends(get_async_session)):
+    found = await _dataset(session, body.dataset_id)  # 先 404(普通读,不持锁);模式建后不可改
+    edit = found.mode == "edit"
+    if edit and (body.group_keys is None or body.sample_ids is not None):
+        raise HTTPException(422, "编辑数据集请按样本组(group_keys)提交训练")
+    if not edit and (body.sample_ids is None or body.group_keys is not None):
+        raise HTTPException(422, "普通数据集请按素材(sample_ids)提交训练")
+    environment = await _environment()  # 探测在任何锁之前
+    # 锁序:数据集行 → 素材行(与上传、批量接口一致)。数据集行锁把提交训练与批量删除串行化:
+    # 删除在锁内检查引用,所以要么看到这个 run 而保留文件,要么先删完、我们这里找不到 id / 组而 422。
+    data = await _dataset(session, body.dataset_id, lock=True)
+    rows = await ds.load_samples(session, data.id)
+    spec = body.model_dump(exclude={"name", "dataset_id", "sample_ids", "group_keys", "allow_blank"})
+    if edit:
+        samples = _edit_snapshot(body, rows, len(data.slots or []))
+        if isinstance(samples, JSONResponse):
+            await session.rollback()  # 释放数据集行锁
+            return samples
+        spec["mode"] = "edit"
+    else:
+        samples = _image_snapshot(body, rows)
     return await _enqueue(session, data.id, body.name.strip(), {**spec, "samples": samples}, environment)
 
 

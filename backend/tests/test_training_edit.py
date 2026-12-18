@@ -7,14 +7,16 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from src.api.routes import training_datasets as routes
-from src.models.training import TrainingSample
+from src.models.training import TrainingRun, TrainingSample
 from src.services import training_datasets as ds
 from src.services import training_groups as g
+from src.services import training_studio as studio
 
 from .test_training_datasets import BASE, png
-from .test_training_studio import setup_trainer
+from .test_training_studio import run_worker, setup_trainer
 
 _position = count()
 
@@ -471,3 +473,160 @@ def test_write_edit_export_skips_unsafe_and_missing(tmp_path):
     assert sorted(z.namelist()) == ["input_1/1_in.png", "metadata.json", "output/1_end.png", "output/2_end.png"]
     # 组 1 的第二张输入名字不安全被跳过,但它仍让组 1 「输入 1 多于一张」→ 不进 metadata;组 2 输入文件缺失 → 不进
     assert json.loads(z.read("metadata.json")) == []
+
+
+# ---- Task 3: 按组提交训练 ----
+
+RUNS = "/api/v1/training/runs"
+
+
+async def two_slot_group(client, tmp_path, monkeypatch, key="1"):
+    """2 路编辑数据集 + 一个完整组;返回 (config, dataset_id, 输出, 输入 1, 输入 2)。"""
+    config = setup_trainer(tmp_path, monkeypatch)
+    response = await client.post(BASE, json={"name": "编辑", "mode": "edit", "slots": ["人物", "背景"]})
+    dataset_id = response.json()["id"]
+    in2 = await add(client, dataset_id, f"{key}_b.png", 2)
+    in1 = await add(client, dataset_id, f"{key}_a.png", 1)
+    out = await add(client, dataset_id, f"{key}_end.png", 0, caption="指令")
+    return config, dataset_id, out, in1, in2
+
+
+@pytest.mark.asyncio
+async def test_edit_run_snapshot_and_command(db_client, db_session, tmp_path, monkeypatch):
+    config, dataset_id, out, in1, in2 = await two_slot_group(db_client, tmp_path, monkeypatch)
+    response = await db_client.post(RUNS, json={"name": "编辑训练", "dataset_id": dataset_id, "group_keys": ["1"]})
+    assert response.status_code == 202, response.text
+    assert response.json()["total_steps"] == 3
+    run_row = await db_session.get(TrainingRun, response.json()["id"])
+    spec = run_row.spec
+    in1_file, in2_file, out_file = in1["file"], in2["file"], out["file"]
+    assert spec["mode"] == "edit" and spec["samples"][0]["edit_files"] == [in1_file, in2_file]
+    assert spec["samples"][0]["id"] == out["id"] and spec["samples"][0]["group"] == "1"
+    assert "group_keys" not in spec and "sample_ids" not in spec
+    assert studio.metadata_rows(spec) == [{"image": out_file, "edit_image": [in1_file, in2_file], "prompt": "指令"}]
+    model, dataset_dir, out_dir = tmp_path / "m", tmp_path / "d", tmp_path / "o"
+    command = studio.training_command(config, model, dataset_dir, out_dir, spec)
+    assert command[command.index("--data_file_keys") + 1] == "image,edit_image"
+    assert command[command.index("--extra_inputs") + 1] == "edit_image"
+    plain = studio.training_command(config, model, dataset_dir, out_dir, {**spec, "mode": None})
+    assert command == [*[("image,edit_image" if arg == "image" else arg) for arg in plain],
+                       "--extra_inputs", "edit_image"]
+
+
+@pytest.mark.asyncio
+async def test_edit_run_keeps_group_keys_order(db_client, db_session, tmp_path, monkeypatch):
+    _, dataset_id, *_ = await two_slot_group(db_client, tmp_path, monkeypatch, key="1")
+    for key in ("2", "3"):
+        await add(db_client, dataset_id, f"{key}_a.png", 1)
+        await add(db_client, dataset_id, f"{key}_b.png", 2)
+        await add(db_client, dataset_id, f"{key}_end.png", 0, caption=f"指令{key}")
+    response = await db_client.post(RUNS, json={"name": "x", "dataset_id": dataset_id, "group_keys": ["3", "1", "2"]})
+    spec = (await db_session.get(TrainingRun, response.json()["id"])).spec
+    assert [item["group"] for item in spec["samples"]] == ["3", "1", "2"]
+
+
+IMAGE_SPEC = {"epochs": 3, "repeat": 2, "rank": 16, "learning_rate": 0.0002, "max_pixels": 1048576,
+              "save_steps": 50, "samples": [{"file": "a.png", "caption": "甲"}, {"file": "b.png", "caption": ""}]}
+
+
+def test_image_run_command_is_unchanged(tmp_path):
+    config = studio.TrainingConfig(tmp_path / "data", tmp_path / "trainer", tmp_path / "models", "GPU-x")
+    model, d, o = tmp_path / "model", tmp_path / "ds", tmp_path / "out"
+    command = studio.training_command(config, model, d, o, IMAGE_SPEC)   # 无 mode 键
+    assert command[command.index("--data_file_keys") + 1] == "image" and "--extra_inputs" not in command
+    # 改动前的完整 argv(逐字节钉住)
+    assert command == [
+        str(config.trainer / ".venv/bin/python"), str(config.trainer / studio.TRAINER_SCRIPT),
+        "--dataset_base_path", str(d), "--dataset_metadata_path", str(o / "metadata.json"),
+        "--data_file_keys", "image", "--model_paths", json.dumps(studio.weight_paths(model)),
+        "--processor_path", str(model / "processor"), "--output_path", str(o),
+        "--max_pixels", "1048576", "--dataset_repeat", "2", "--num_epochs", "3", "--learning_rate", "0.0002",
+        "--lora_rank", "16", "--remove_prefix_in_ckpt", "pipe.dit.",
+        "--lora_base_model", "dit", "--lora_target_modules", "",
+        "--use_gradient_checkpointing", "--enable_csv_log", "--save_steps", "50",
+    ]
+    rows = studio.metadata_rows(IMAGE_SPEC)
+    assert rows == [{"image": "a.png", "prompt": "甲"}, {"image": "b.png", "prompt": ""}]
+    assert json.dumps(rows, ensure_ascii=False) == '[{"image": "a.png", "prompt": "甲"}, {"image": "b.png", "prompt": ""}]'
+
+
+@pytest.mark.asyncio
+async def test_edit_run_rejects_untrainable_group(db_client, tmp_path, monkeypatch):
+    _, dataset_id, *_ = await two_slot_group(db_client, tmp_path, monkeypatch)
+    await add(db_client, dataset_id, "2_a.png", 1)
+    await add(db_client, dataset_id, "2_end.png", 0, caption="缺背景")
+    await add(db_client, dataset_id, "3_a.png", 1)
+    await add(db_client, dataset_id, "3_b.png", 2)
+    await add(db_client, dataset_id, "3_end.png", 0)  # 空描述
+    payload = {"name": "x", "dataset_id": dataset_id}
+    resp = await db_client.post(RUNS, json={**payload, "group_keys": ["1", "2"]})
+    assert resp.status_code == 422 and resp.json()["detail"]["groups"] == [{"key": "2", "problems": ["输入 2 缺少"]}]
+    assert resp.json()["detail"]["message"] == "有样本组不能训练"
+    assert resp.json()["error"]["message"] == "有样本组不能训练"
+    resp = await db_client.post(RUNS, json={**payload, "group_keys": ["nope", "3"]})
+    assert resp.status_code == 422 and resp.json()["detail"]["groups"] == [
+        {"key": "nope", "problems": ["样本组不存在"]}, {"key": "3", "problems": ["缺少描述"]}]
+    resp = await db_client.post(RUNS, json={**payload, "group_keys": ["3"], "allow_blank": True})
+    assert resp.status_code == 202, resp.text
+    assert (await db_client.post(RUNS, json={**payload, "group_keys": ["1", "1"]})).status_code == 422
+    assert (await db_client.get(RUNS)).json()[0]["id"] == resp.json()["id"]  # 被拒的提交没有留下 run
+
+
+@pytest.mark.asyncio
+async def test_run_rejects_wrong_selector_for_mode(db_client, tmp_path, monkeypatch):
+    _, edit_id, out, *_ = await two_slot_group(db_client, tmp_path, monkeypatch)
+    plain_id = (await db_client.post(BASE, json={"name": "普通"})).json()["id"]
+    sample = await add(db_client, plain_id, "a.png", None, caption="c")
+    for body in ({"dataset_id": edit_id, "sample_ids": [out["id"]]},
+                 {"dataset_id": edit_id, "sample_ids": [out["id"]], "group_keys": ["1"]},
+                 {"dataset_id": edit_id},
+                 {"dataset_id": plain_id, "group_keys": ["a"]},
+                 {"dataset_id": plain_id, "sample_ids": [sample["id"]], "group_keys": ["a"]},
+                 {"dataset_id": plain_id}):
+        resp = await db_client.post(RUNS, json={"name": "x", **body})
+        assert resp.status_code == 422, body
+        assert "提交训练" in resp.json()["error"]["message"], body
+    assert (await db_client.get(RUNS)).json() == []
+    # 普通数据集的 sample_ids 校验不放松:空列表仍是请求体错误,重复仍 422
+    assert (await db_client.post(RUNS, json={"name": "x", "dataset_id": plain_id, "sample_ids": []})).status_code == 400
+    assert (await db_client.post(RUNS, json={"name": "x", "dataset_id": edit_id, "group_keys": []})).status_code == 400
+    dup = {"name": "x", "dataset_id": plain_id, "sample_ids": [sample["id"], sample["id"]]}
+    assert (await db_client.post(RUNS, json=dup)).status_code == 422
+    ok = await db_client.post(RUNS, json={"name": "x", "dataset_id": plain_id, "sample_ids": [sample["id"]]})
+    assert ok.status_code == 202
+
+
+@pytest.mark.asyncio
+async def test_delete_input_keeps_file_referenced_by_edit_run(db_client, db_session, tmp_path, monkeypatch):
+    config, dataset_id, out, in1, in2 = await two_slot_group(db_client, tmp_path, monkeypatch)
+    response = await db_client.post(RUNS, json={"name": "x", "dataset_id": dataset_id, "group_keys": ["1"]})
+    run_id = response.json()["id"]
+    assert (await db_client.post(f"{RUNS}/{run_id}/cancel")).json()["status"] == "cancelled"
+    snapshot = (await db_session.get(TrainingRun, run_id)).spec
+
+    deleted = await batch(db_client, dataset_id, action="delete", sample_ids=[in1["id"], in2["id"]])
+    assert deleted.json() == {"affected": 2}
+    root = config.data / "datasets" / dataset_id
+    assert (root / in1["file"]).is_file() and (root / in2["file"]).is_file()
+    assert await ds.referenced_files(db_session, dataset_id) == {out["file"], in1["file"], in2["file"]}
+
+    retried = await db_client.post(f"{RUNS}/{run_id}/retry")
+    assert retried.status_code == 202
+    db_session.expire_all()
+    respec = (await db_session.get(TrainingRun, retried.json()["id"])).spec
+    assert respec["mode"] == "edit" and respec["samples"] == snapshot["samples"]
+    assert all((root / f).is_file() for item in respec["samples"] for f in item["edit_files"])
+
+
+@pytest.mark.asyncio
+async def test_edit_run_executes_with_edit_metadata(db_client, db_session, tmp_path, monkeypatch):
+    config, dataset_id, out, in1, in2 = await two_slot_group(db_client, tmp_path, monkeypatch)
+    monkeypatch.setattr(studio, "get_session_factory", lambda: async_sessionmaker(
+        db_session.bind, expire_on_commit=False))
+    response = await db_client.post(RUNS, json={"name": "x", "dataset_id": dataset_id, "group_keys": ["1"],
+                                                "epochs": 1})
+    run_id = response.json()["id"]
+    job = await run_worker(db_client, config, run_id)
+    assert job["status"] == "completed", job
+    metadata = json.loads((config.data / "runs" / run_id / "metadata.json").read_text())
+    assert metadata == [{"image": out["file"], "edit_image": [in1["file"], in2["file"]], "prompt": "指令"}]

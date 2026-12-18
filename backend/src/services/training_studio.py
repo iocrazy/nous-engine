@@ -160,12 +160,21 @@ def preview_command(config: TrainingConfig, model: Path, output: Path, spec: dic
     return [str(config.trainer / ".venv/bin/python"), str(PREVIEW_SCRIPT), str(config_file)]
 
 
+def metadata_rows(spec: dict) -> list[dict]:
+    """训练用 metadata.json 的行。没有 mode 键的快照是普通图片 run,行格式与一期逐字节一致。"""
+    if spec.get("mode") == "edit":
+        return [{"image": sample["file"], "edit_image": sample["edit_files"], "prompt": sample["caption"]}
+                for sample in spec["samples"]]
+    return [{"image": sample["file"], "prompt": sample["caption"]} for sample in spec["samples"]]
+
+
 def training_command(config: TrainingConfig, model: Path, dataset: Path, directory: Path, spec: dict) -> list[str]:
     assert config.trainer is not None
+    edit = spec.get("mode") == "edit"
     return [
         str(config.trainer / ".venv/bin/python"), str(config.trainer / TRAINER_SCRIPT),
         "--dataset_base_path", str(dataset), "--dataset_metadata_path", str(directory / "metadata.json"),
-        "--data_file_keys", "image", "--model_paths", json.dumps(weight_paths(model)),
+        "--data_file_keys", "image,edit_image" if edit else "image", "--model_paths", json.dumps(weight_paths(model)),
         "--processor_path", str(model / "processor"), "--output_path", str(directory),
         "--max_pixels", str(spec["max_pixels"]), "--dataset_repeat", str(spec["repeat"]),
         "--num_epochs", str(spec["epochs"]), "--learning_rate", str(spec["learning_rate"]),
@@ -173,6 +182,7 @@ def training_command(config: TrainingConfig, model: Path, dataset: Path, directo
         "--lora_base_model", "dit", "--lora_target_modules", "",
         "--use_gradient_checkpointing", "--enable_csv_log",
         *(["--save_steps", str(spec["save_steps"])] if spec["save_steps"] else []),
+        *(["--extra_inputs", "edit_image"] if edit else []),
     ]
 
 
@@ -250,7 +260,7 @@ async def _execute(config: TrainingConfig, run: TrainingRun, lease: int) -> None
         if preview:
             command = preview_command(config, model, output, run.spec)
         else:
-            metadata = [{"image": sample["file"], "prompt": sample["caption"]} for sample in run.spec["samples"]]
+            metadata = metadata_rows(run.spec)
             (output / "metadata.json").write_text(json.dumps(metadata, ensure_ascii=False), encoding="utf-8")
             command = training_command(config, model, dataset, output, run.spec)
         if not await _update(run.id, {"status": "running"}, ("preparing",)):
