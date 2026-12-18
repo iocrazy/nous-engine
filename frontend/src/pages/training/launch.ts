@@ -14,12 +14,23 @@ export type AdvancedState = {
   gradient_accumulation_steps: number
   fixed: boolean; height: number | null; width: number | null; min_pixels: number | null
   warm_up_steps: number; weight_decay: number
-  gradient_checkpointing_offload: boolean; model_cpu_offload: boolean
+  gradient_checkpointing_offload: boolean
+  optimizer: Optimizer; dataset_num_workers: number
+  /** 只保留最近 N 个 checkpoint; null = keep all (not sent). */
+  keep_checkpoints: number | null
+  /** 触发词 (shown in the basic section); blank = none (not sent). */
+  trigger: string
 }
+export type Optimizer = 'adamw' | 'adam' | 'sgd'
+export const OPTIMIZERS: { value: Optimizer; label: string }[] = [
+  { value: 'adamw', label: 'AdamW' }, { value: 'adam', label: 'Adam' }, { value: 'sgd', label: 'SGD' },
+]
 export const ADVANCED_DEFAULTS: AdvancedState = {
   gradient_accumulation_steps: 1, fixed: false, height: null, width: null, min_pixels: null,
-  warm_up_steps: 5, weight_decay: 0.01, gradient_checkpointing_offload: false, model_cpu_offload: false,
+  warm_up_steps: 5, weight_decay: 0.01, gradient_checkpointing_offload: false,
+  optimizer: 'adamw', dataset_num_workers: 0, keep_checkpoints: null, trigger: '',
 }
+export const TRIGGER_MAX = 100
 export type ResumeChoice = { run: string; checkpoint: string; rank: number } | null
 export type SampleState = { enabled: boolean; prompts: string[]; seed: number; size: number; steps: number; group: string }
 export const SAMPLE_DEFAULTS: SampleState = { enabled: false, prompts: [''], seed: 42, size: 768, steps: 25, group: '' }
@@ -30,7 +41,7 @@ export function sampleGroup(state: SampleState, picked: string[]): string {
 }
 
 type NumberField = {
-  key: keyof LaunchParams | 'gradient_accumulation_steps' | 'warm_up_steps' | 'weight_decay'
+  key: keyof LaunchParams | 'gradient_accumulation_steps' | 'warm_up_steps' | 'weight_decay' | 'dataset_num_workers'
   label: string; min: number; max: number; integer: boolean
   /** The server wants a value strictly above `min` (学习率 > 0). */
   aboveMin?: boolean
@@ -46,6 +57,7 @@ export const NUMBER_FIELDS: NumberField[] = [
   { key: 'gradient_accumulation_steps', label: '梯度累积', min: 1, max: 16, integer: true },
   { key: 'warm_up_steps', label: '预热步数', min: 0, max: 1000, integer: true },
   { key: 'weight_decay', label: '权重衰减', min: 0, max: 0.1, integer: false },
+  { key: 'dataset_num_workers', label: '数据加载线程数', min: 0, max: 8, integer: true },
 ]
 
 /** The first number field that is blank or outside what the server takes, named; '' when all can be sent. */
@@ -82,6 +94,17 @@ export function resolutionProblem(advanced: AdvancedState, maxPixels: number): s
   return ''
 }
 
+/** Why the trigger word or the checkpoint retention cannot be sent (same rules as the server), '' when they can. */
+export function optionsProblem(advanced: AdvancedState): string {
+  const keep = advanced.keep_checkpoints
+  if (keep !== null && (!Number.isInteger(keep) || keep < 1 || keep > 100)) return '保留的 checkpoint 数须为 1–100 的整数'
+  const trigger = advanced.trigger.trim()
+  if (trigger.length > TRIGGER_MAX) return `触发词最多 ${TRIGGER_MAX} 个字符`
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f]/.test(trigger)) return '触发词不能包含换行或控制字符'
+  return ''
+}
+
 /** Why the sample settings cannot be sent, '' when they can (or auto samples are off). */
 export function sampleProblem(state: SampleState): string {
   if (!state.enabled) return ''
@@ -94,21 +117,23 @@ export function sampleProblem(state: SampleState): string {
 /** Everything beyond name and selection that 开始训练 needs, as the first reason it cannot go. */
 export function paramsProblem(params: LaunchParams, advanced: AdvancedState,
   resume: { run: string; checkpoint: string } | null, samples: SampleState): string {
-  return numbersProblem(params, advanced) || resolutionProblem(advanced, params.max_pixels)
+  return numbersProblem(params, advanced) || resolutionProblem(advanced, params.max_pixels) || optionsProblem(advanced)
     || (resume && !resume.checkpoint ? '选择续训的 checkpoint' : '') || sampleProblem(samples)
 }
 
 /**
  * `POST /runs` body: plain datasets send sample ids, edit datasets group keys (never both). Fixed resolution
- * sends height and width (never min_pixels); dynamic sends neither of the two.
+ * sends height and width (never min_pixels); dynamic sends neither of the two. A blank trigger word and an unset
+ * checkpoint retention are left out.
  */
 export function runBody(edit: boolean, params: LaunchParams, name: string, datasetId: string, picked: string[],
   allowBlank: boolean, advanced: AdvancedState = ADVANCED_DEFAULTS, resume: ResumeChoice = null,
   samples: SampleState = SAMPLE_DEFAULTS) {
-  const { fixed, height, width, min_pixels: minPixels, ...rest } = advanced
+  const { fixed, height, width, min_pixels: minPixels, keep_checkpoints: keep, trigger, ...rest } = advanced
   const resolution = fixed ? { height, width } : minPixels === null ? {} : { min_pixels: minPixels }
   return {
     ...params, ...rest, ...resolution,
+    ...(trigger.trim() ? { trigger: trigger.trim() } : {}), ...(keep === null ? {} : { keep_checkpoints: keep }),
     ...(resume ? { resume_run: resume.run, resume_checkpoint: resume.checkpoint } : {}),
     ...(samples.enabled ? { auto_samples: {
       prompts: samples.prompts.map(prompt => prompt.trim()), seed: samples.seed, size: samples.size,

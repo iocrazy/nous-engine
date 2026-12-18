@@ -1,15 +1,17 @@
 import { useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import { confirmDialog } from '../../stores/confirm'
+import Compare from './Compare'
 import EditPreviewInputs from './EditPreviewInputs'
 import JobShell from './JobShell'
+import LossChart from './LossChart'
 import { ROOT, request, type Run } from './api'
 import {
   emptyInput, previewBlockReason, previewBody, syncInput, uploadCountError, withGroup, withUpload, withUploadError,
 } from './previewInput'
 import { sourceMode } from './runMode'
 import { checkpointLabel, sampleName, type SamplePair } from './samples'
+import { loraLabel } from './tester'
 
 type Props = {
   active: boolean
@@ -29,6 +31,7 @@ export default function PreviewTab({ active, viewing, jobId, setJobId, setStatus
   const [checkpoint, setCheckpoint] = useState('')
   const [previewPrompt, setPreviewPrompt] = useState('')
   const [seed, setSeed] = useState(42)
+  const [strength, setStrength] = useState(1)
   const [filename, setFilename] = useState('')
   // Opening a sample-grid cell preselects its checkpoint; adjusted during render so it applies once per pair.
   const [seenPair, setSeenPair] = useState(pair)
@@ -43,7 +46,7 @@ export default function PreviewTab({ active, viewing, jobId, setJobId, setStatus
 
   const createPreview = useMutation({
     mutationFn: ({ selected, edit }: { selected: string; edit: boolean }) => request<Run>(`/runs/${jobId}/preview`, 'POST',
-      previewBody({ checkpoint: selected, prompt: previewPrompt, seed }, edit, input)),
+      previewBody({ checkpoint: selected, prompt: previewPrompt, seed, strength }, edit, input)),
     onSuccess: async (result) => {
       setJobId(result.id)
       await client.invalidateQueries({ queryKey: ['training', 'runs'] })
@@ -85,20 +88,24 @@ export default function PreviewTab({ active, viewing, jobId, setJobId, setStatus
         const blockReason = previewBlockReason({ edit, input, prompt: previewPrompt, uploading })
         return (
           <>
-            {run.kind === 'preview' ? (
+            {run.kind === 'test' ? (
+              <>
+                {/* A LoRA test belongs to no training: no checkpoints, preview form or publishing here. */}
+                <ul aria-label="测试的 LoRA">{(run.loras ?? []).map((lora, index) =>
+                  <li key={index}>{loraLabel(lora, runs)}</li>)}</ul>
+                <p>种子 {run.seed}</p>
+                <p>{run.prompt}</p>
+                {run.status === 'completed' && <Compare base={`${ROOT}/runs/${run.id}/preview/base`}
+                  lora={`${ROOT}/runs/${run.id}/preview/lora`} divider={divider} setDivider={setDivider} />}
+              </>
+            ) : run.kind === 'preview' ? (
               <>
                 {run.checkpoint && <p>{run.checkpoint} · 种子 {run.seed}</p>}
                 <p>{run.prompt}</p>
                 {run.status === 'completed' && (
                   <>
-                    <div className="training-compare">
-                      <img src={`${ROOT}/runs/${run.id}/preview/base`} alt="底模样图" />
-                      <img src={`${ROOT}/runs/${run.id}/preview/lora`} alt="LoRA 样图"
-                        style={{ clipPath: `inset(0 0 0 ${divider}%)` }} />
-                      <span aria-hidden style={{ left: `${divider}%` }} />
-                    </div>
-                    <label>底模 / LoRA 对比<input type="range" min={0} max={100} value={divider}
-                      onChange={e => setDivider(e.target.valueAsNumber)} /></label>
+                    <Compare base={`${ROOT}/runs/${run.id}/preview/base`} lora={`${ROOT}/runs/${run.id}/preview/lora`}
+                      divider={divider} setDivider={setDivider} />
                     {run.published && <p>已发布到 {run.published}</p>}
                     <form className="training-toolbar" onSubmit={async e => {
                       e.preventDefault()
@@ -119,33 +126,16 @@ export default function PreviewTab({ active, viewing, jobId, setJobId, setStatus
                 {pair && pair.source === run.id && (
                   <>
                     <p>{checkpointLabel(pair.checkpoint)} · 提示词 {pair.index + 1}:{pair.prompt}</p>
-                    <div className="training-compare">
-                      <img src={`${ROOT}/runs/${pair.samplesRun}/samples/${sampleName(null, pair.index)}`} alt="底模样图" />
-                      <img src={`${ROOT}/runs/${pair.samplesRun}/samples/${sampleName(pair.checkpoint, pair.index)}`}
-                        alt="LoRA 样图" style={{ clipPath: `inset(0 0 0 ${divider}%)` }} />
-                      <span aria-hidden style={{ left: `${divider}%` }} />
-                    </div>
-                    <label>底模 / LoRA 对比<input type="range" min={0} max={100} value={divider}
-                      onChange={e => setDivider(e.target.valueAsNumber)} /></label>
+                    <Compare base={`${ROOT}/runs/${pair.samplesRun}/samples/${sampleName(null, pair.index)}`}
+                      lora={`${ROOT}/runs/${pair.samplesRun}/samples/${sampleName(pair.checkpoint, pair.index)}`}
+                      divider={divider} setDivider={setDivider} />
                   </>
                 )}
                 <h3>Checkpoint</h3>
                 <ul>{run.artifacts.map(name => <li key={name}><a href={`${ROOT}/runs/${run.id}/artifacts/${name}`}>{name}</a></li>)}</ul>
                 {!run.artifacts.length && <p>暂无产物</p>}
-                {run.loss.length > 0 && (
-                  <div className="training-loss" aria-label="训练 Loss 曲线">
-                    <ResponsiveContainer height={190} width="100%">
-                      <LineChart data={run.loss}>
-                        <CartesianGrid stroke="var(--border)" />
-                        <XAxis dataKey="step" />
-                        <YAxis domain={['auto', 'auto']} width={52} />
-                        <Tooltip contentStyle={{ color: 'var(--text)', background: 'var(--card)', borderColor: 'var(--border)' }} />
-                        <Line dataKey="loss" name="Loss" stroke="var(--accent)" dot={false} isAnimationActive={false} />
-                      </LineChart>
-                    </ResponsiveContainer>
-                  </div>
-                )}
-                {run.status === 'completed' && selectedCheckpoint && (
+                {run.kind === 'training' && run.loss.length > 0 && <LossChart run={run} viewing={viewing} />}
+                {run.kind === 'training' && run.status === 'completed' && selectedCheckpoint && (
                   <form className="training-panel" onSubmit={e => {
                     e.preventDefault()
                     createPreview.mutate({ selected: selectedCheckpoint, edit })
@@ -160,6 +150,8 @@ export default function PreviewTab({ active, viewing, jobId, setJobId, setStatus
                       onChange={e => setPreviewPrompt(e.target.value)} /></label>
                     <label>固定种子<input required type="number" min={0} max={4294967295} value={seed}
                       onChange={e => setSeed(e.target.valueAsNumber)} /></label>
+                    <label>LoRA 强度 {strength.toFixed(2)}<input type="range" min={0} max={2} step={0.05} value={strength}
+                      onChange={e => setStrength(e.target.valueAsNumber)} /></label>
                     <div className="training-toolbar">
                       <button disabled={Boolean(blockReason) || createPreview.isPending}>生成底模与 LoRA 对比</button>
                       {blockReason && <small>{blockReason}</small>}
