@@ -1,5 +1,5 @@
 import { useEffect } from 'react'
-import { keepPreviousData, useQuery } from '@tanstack/react-query'
+import { useQuery } from '@tanstack/react-query'
 import { apiFetch } from '../../api/client'
 
 export const ROOT = '/api/v1/training'
@@ -128,13 +128,16 @@ export function configRefetchMs(run: { kind: string; status: string }, config: R
 
 /**
  * Keyed on the status too, and polled while an active training run has no trainer arguments yet: the trainer writes its
- * training_args.json only some time after the run turns `running`. The previous data stays shown while a new key loads.
+ * training_args.json only some time after the run turns `running`. The same run's previous data stays shown while a
+ * new key loads.
  */
 export function useRunConfig(run: { id: string; status: string; kind: string }, enabled: boolean) {
   return useQuery({
     queryKey: ['training', 'run-config', run.id, run.status], enabled,
     queryFn: ({ signal }) => apiFetch<RunConfig>(ROOT + `/runs/${run.id}/config`, { signal }),
-    staleTime: 30_000, placeholderData: keepPreviousData,
+    staleTime: 30_000,
+    // Keep the previous status's data while the new key loads, but never another run's (LossChart is not keyed by run).
+    placeholderData: (previous, previousQuery) => previousQuery?.queryKey[2] === run.id ? previous : undefined,
     refetchInterval: query => configRefetchMs(run, query.state.data),
   })
 }

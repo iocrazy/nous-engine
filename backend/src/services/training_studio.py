@@ -46,8 +46,10 @@ RUN_ID = re.compile(r"[0-9a-f]{32}")
 OPTIMIZERS = {"adam": "torch.optim.Adam", "sgd": "torch.optim.SGD"}
 LORA_LIBRARY = "qwen2.1"
 # LoRA 库里可被测试器引用的文件名(相对 NOUS_TRAINING_LORA_ROOT):只认 qwen2.1/ 下一层。文件名只要是单个路径分量
-# (不含 / 与 \、不含控制字符、不以 . 开头)即可 —— 括号等标点也行;名字只写进 JSON 配置,不进命令行
-LORA_FILE = re.compile(r"qwen2\.1/[^./\\\x00-\x1f\x7f][^/\\\x00-\x1f\x7f]*\.safetensors")
+# (不含 / 与 \、不含控制字符、不以 . 开头)即可 —— 括号等标点也行;名字只写进 JSON 配置,不进命令行。另排除:
+# 孤立代理(非 UTF-8 文件名经 surrogateescape 解码而来,JSON 编码会 500)、行/段分隔符与 NEL、双向覆盖/隔离控制符
+_LORA_BANNED = r"/\\\x00-\x1f\x7f\x85\u2028\u2029\u202a-\u202e\u2066-\u2069\ud800-\udfff"
+LORA_FILE = re.compile(rf"qwen2\.1/[^.{_LORA_BANNED}][^{_LORA_BANNED}]*\.safetensors")
 
 
 @dataclass(frozen=True)
@@ -307,7 +309,10 @@ def lora_library_file(name: str) -> Path | None:
     if root is None or not LORA_FILE.fullmatch(name):
         return None
     path = root / name
-    if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root / LORA_LIBRARY):
+    try:
+        if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root / LORA_LIBRARY):
+            return None
+    except OSError:  # 名字过长(ENAMETOOLONG)等:当作不存在
         return None
     return path
 

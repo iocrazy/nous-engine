@@ -1,6 +1,7 @@
 """LoRA 测试器(kind: "test"):LoRA 列表、提交校验、执行期重新校验、可空 dataset_id、预览强度。"""
 
 import json
+import os
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -137,7 +138,50 @@ async def test_library_accepts_punctuation_in_file_names(db_client, tmp_path, mo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("loras", [[],[{"file": "qwen2.1/a.safetensors"}] * 4])
+async def test_library_skips_undecodable_names(db_client, tmp_path, monkeypatch):
+    setup_trainer(tmp_path, monkeypatch)
+    root = lora_root(tmp_path, monkeypatch)
+    (root / "qwen2.1" / "a.safetensors").write_bytes(b"x")
+    undecodable = os.fsdecode(b"\xb6.safetensors")  # 非 UTF-8(如 GBK)文件名 → 孤立代理
+    try:
+        (root / "qwen2.1" / undecodable).write_bytes(b"x")
+    except (OSError, UnicodeEncodeError) as exc:
+        pytest.skip(f"test filesystem refuses non-UTF-8 file names: {exc}")
+    response = await db_client.get(f"{BASE}/loras")
+    assert response.status_code == 200, response.text
+    assert [item["file"] for item in response.json()["items"]] == ["qwen2.1/a.safetensors"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("name", "status"), [
+    ("\udcb6", 400),  # pydantic 已拒孤立代理(不是合法字符串);名字规则里的排除管的是列目录
+    ("a\u2028b", 422), ("a\x85", 422), ("a\u202eb", 422), ("a\u2066b", 422),
+])
+async def test_test_rejects_surrogates_and_invisible_controls(db_client, tmp_path, monkeypatch, name, status):
+    setup_trainer(tmp_path, monkeypatch)
+    lora_root(tmp_path, monkeypatch)
+    # 孤立代理只能以 JSON 转义(\udcb6)发出:ensure_ascii 的 json.dumps 正是这样编码
+    body = json.dumps(body_for([{"file": f"qwen2.1/{name}.safetensors"}]))
+    response = await db_client.post(f"{BASE}/tests", content=body, headers={"content-type": "application/json"})
+    assert response.status_code == status, response.text
+    assert not studio.LORA_FILE.fullmatch(f"qwen2.1/{name}.safetensors")
+    assert (await db_client.get(RUNS)).json() == []
+
+
+@pytest.mark.asyncio
+async def test_test_treats_an_overlong_library_name_as_missing(db_client, tmp_path, monkeypatch):
+    setup_trainer(tmp_path, monkeypatch)
+    lora_root(tmp_path, monkeypatch)
+    # 300 个字符超过单个文件名 255 字节的上限(ENAMETOOLONG),请求体仍在 file 的 300 字符上限之内
+    name = f"qwen2.1/{'长' * 100}.safetensors"
+    assert studio.lora_library_file(f"qwen2.1/{'a' * 300}.safetensors") is None
+    response = await db_client.post(f"{BASE}/tests", json=body_for([{"file": name}]))
+    assert response.status_code == 404, response.text
+    assert (await db_client.get(RUNS)).json() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("loras", [[], [{"file": "qwen2.1/a.safetensors"}] * 4])
 async def test_test_requires_one_to_three_loras(db_client, tmp_path, monkeypatch, loras):
     setup_trainer(tmp_path, monkeypatch)
     root = lora_root(tmp_path, monkeypatch)
