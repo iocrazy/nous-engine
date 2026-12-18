@@ -1001,6 +1001,7 @@ def create_app() -> FastAPI:
     app.include_router(runtimes.router)
     app.include_router(engines.router)
     app.include_router(engines.gpu_router)
+    app.include_router(engines.warmup_router)
     app.include_router(models_routes.router)
     app.include_router(image_files_routes.router)
     app.include_router(audio.router)

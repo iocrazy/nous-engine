@@ -1,0 +1,32 @@
+id: wemm_video_35ba3b_nvfp4
+type: llm
+source: tencent/WeMM-Video-35BA3B-NVFP4
+adapter: src.services.inference.llm_vllm.WeMMVideoAdapter
+paths:
+  main: vl/WeMM-Video-35BA3B-NVFP4
+gpu: 1
+resident: false
+ttl_seconds: 600
+vram_mb: 38912
+params:
+  allow_api_warmup: true
+  max_model_len: 65536
+  max_num_seqs: 1
+  max_num_batched_tokens: 8192
+  gpu_memory_utilization: 0.39
+  dtype: bfloat16
+  quantization: modelopt_mixed
+  vllm_args:
+    host: 127.0.0.1
+    trust-remote-code: true
+    enforce-eager: true
+    no-enable-prefix-caching: true
+    mamba-cache-mode: none
+    mamba-ssm-cache-dtype: float32
+    mm-processor-cache-gb: 0
+    skip-mm-profiling: true
+    limit-mm-per-prompt: {image: 4, video: 2, audio: 2}
+    attention-config: {backend: FLASH_ATTN, flash_attn_version: 2}
+    mm-encoder-attn-backend: FLASH_ATTN
+    linear-backend: marlin
+    moe-backend: marlin
