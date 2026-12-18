@@ -32,10 +32,12 @@ export function launchBlocked(rows: GroupRow[], keys: string[], allowBlank: bool
 }
 
 /** Why 开始训练 is disabled, or '' when it is not. */
-export function launchDisabledReason({ canQueue, count, name, edit, blocked }: {
-  canQueue: boolean; count: number; name: string; edit: boolean; blocked: GroupIssue[]
+export function launchDisabledReason({ canQueue, loading, count, name, edit, blocked }: {
+  /** A dataset is selected but its detail (mode, groups) has not arrived yet. */
+  canQueue: boolean; loading: boolean; count: number; name: string; edit: boolean; blocked: GroupIssue[]
 }): string {
   if (!canQueue) return '训练环境未就绪，见上方检查'
+  if (loading) return '数据集加载中'
   if (!count) return edit ? '先在数据集页选择组' : '先在数据集页选择素材'
   if (!name.trim()) return '填写任务名称'
   if (!blocked.length) return ''

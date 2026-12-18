@@ -21,9 +21,16 @@ export function slotForFolder(path: string, slots: string[]): number | null {
   return index >= 0 ? index + 1 : null
 }
 
-/** Same rule as the server (`training_groups.derive_key`): the stem up to the first `_`, or all of it. */
+/**
+ * Same rule as the server (`training_groups.derive_key`): the stem up to the first `_`, or all of it
+ * (also when that part is empty, i.e. the stem starts with `_`).
+ */
+export function deriveKey(stem: string): string {
+  return stem.split('_')[0] || stem
+}
+
 function keyOf(sample: Sample): string {
-  return sample.group_key || sample.stem.split('_')[0]
+  return sample.group_key || deriveKey(sample.stem)
 }
 
 export type GroupRow = {

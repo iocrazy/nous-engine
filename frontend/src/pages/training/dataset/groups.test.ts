@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { Group, Sample } from '../api'
 import {
-  blockedSummary, emptiedKeys, groupRows, keysOfSamples, outputsOf, samplesOf, slotForFolder, slotsUpdate, splitTrainable,
+  blockedSummary, deriveKey, emptiedKeys, groupRows, keysOfSamples, outputsOf, samplesOf, slotForFolder, slotsUpdate, splitTrainable,
 } from './groups'
 
 function sample(id: string, stem: string, slot: number, extra: Partial<Sample> = {}): Sample {
@@ -25,6 +25,13 @@ describe('slotForFolder', () => {
     expect(slotForFolder('INPUT_1', ['人物'])).toBe(1)
     expect(slotForFolder('input_2', ['人物'])).toBeNull()
     expect(slotForFolder('input_0', ['人物'])).toBeNull()
+  })
+})
+
+describe('deriveKey', () => {
+  it('matches the server vectors (training_groups.derive_key)', () => {
+    expect(['1_end', '1_start_1', '7', 'a_b_c'].map(deriveKey)).toEqual(['1', '1', '7', 'a'])
+    expect(['_a', '_'].map(deriveKey)).toEqual(['_a', '_'])
   })
 })
 

@@ -50,7 +50,7 @@ export default function BatchPanel({ ctx, captionModel, onCaptionBusy, edit }: P
       </div>
       <div {...show('描述')}><CaptionEditTab ctx={captionCtx} /></div>
       {!edit && <div {...show('重排')}><ReorderTab ctx={ctx} /></div>}
-      <div {...show('去重')}><DedupeTab ctx={{ ...ctx, active: ctx.active && panel === '去重' }} /></div>
+      <div {...show('去重')}><DedupeTab ctx={{ ...ctx, active: ctx.active && panel === '去重' }} edit={Boolean(edit)} /></div>
       {edit && (
         <div {...show('改组')}>
           <RegroupTab ctx={ctx} samples={edit.pickedSamples} onDone={edit.clearPickedSamples} />

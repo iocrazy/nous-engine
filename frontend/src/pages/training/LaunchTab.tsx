@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import EditLaunchGroups from './EditLaunchGroups'
 import EnvironmentPanel from './EnvironmentPanel'
@@ -55,11 +55,17 @@ export default function LaunchTab({ active, envActive, datasetId, picked, setTab
     },
   })
   useReportError(onError, dataset.error || check.error || submit.error)
+  // The 422 group list answers the inputs of that submit; drop it once the dataset or the selection changes.
+  // Keyed on the values (not the array identity), so a re-render with the same selection does not reset.
+  const inputsKey = `${datasetId}\n${picked.join('\n')}`
+  const resetSubmit = submit.reset
+  useEffect(() => { resetSubmit() }, [inputsKey, resetSubmit])
 
   const samplesById = new Map((dataset.data?.samples ?? []).map(sample => [sample.id, sample]))
   const rejected = rejectedGroups(submit.error)
   const reason = launchDisabledReason({
-    canQueue: Boolean(check.data?.can_queue), count: picked.length, name: jobName, edit, blocked,
+    canQueue: Boolean(check.data?.can_queue), loading: Boolean(datasetId) && !dataset.data,
+    count: picked.length, name: jobName, edit, blocked,
   })
 
   return (
@@ -87,7 +93,10 @@ export default function LaunchTab({ active, envActive, datasetId, picked, setTab
             ))}
           </div>
         </details>
-        <label className="training-check"><input type="checkbox" checked={allowBlank} onChange={e => setAllowBlank(e.target.checked)} />
+        <label className="training-check"><input type="checkbox" checked={allowBlank} onChange={e => {
+          setAllowBlank(e.target.checked)
+          submit.reset()
+        }} />
           {edit ? '允许空描述（目标图没有编辑指令的组也参与训练）' : '允许选中素材使用空描述'}</label>
         <p>预计 {picked.length * params.epochs * params.repeat} 步</p>
         {rejected.length > 0 && (

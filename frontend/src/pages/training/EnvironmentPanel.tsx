@@ -5,7 +5,7 @@ export default function EnvironmentPanel({ check }: { check: UseQueryResult<Envi
   return (
     <section className="training-panel">
       <div className="training-toolbar">
-        <h2>Qwen-Image-2.1 · 文生图 LoRA</h2>
+        <h2>Qwen-Image-2.1 · 训练环境</h2>
         <button onClick={() => void check.refetch()} disabled={check.isFetching}>
           {check.isFetching ? '正在检查…' : '检查训练环境'}
         </button>

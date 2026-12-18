@@ -9,6 +9,14 @@ export type BatchBody =
   | { action: 'caption_edit'; prefix: string; suffix: string; find: string; replace: string }
   | { action: 'regroup'; group_key: string | null }
 
+/**
+ * Pre-checked samples after 查找相似: all but the first of each group in a plain dataset; nothing in an edit
+ * dataset, where one input image may be shared by several groups.
+ */
+export function defaultDedupeChecked(groups: string[][], edit: boolean): Set<string> {
+  return new Set(edit ? [] : groups.flatMap(group => group.slice(1)))
+}
+
 /** The only caller of the batch endpoint. */
 export function postBatch(datasetId: string, sampleIds: string[], body: BatchBody) {
   return request<{ affected: number }>(`/datasets/${datasetId}/samples/batch`, 'POST', { ...body, sample_ids: sampleIds })

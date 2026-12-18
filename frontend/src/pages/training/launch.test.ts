@@ -41,7 +41,7 @@ describe('launchBlocked', () => {
 })
 
 describe('launchDisabledReason', () => {
-  const ready = { canQueue: true, count: 2, name: 'job', edit: true, blocked: [] }
+  const ready = { canQueue: true, loading: false, count: 2, name: 'job', edit: true, blocked: [] }
 
   it('is empty when the launch can go', () => {
     expect(launchDisabledReason(ready)).toBe('')
@@ -52,6 +52,11 @@ describe('launchDisabledReason', () => {
     expect(launchDisabledReason({ ...ready, count: 0 })).toBe('先在数据集页选择组')
     expect(launchDisabledReason({ ...ready, count: 0, edit: false })).toBe('先在数据集页选择素材')
     expect(launchDisabledReason({ ...ready, name: '  ' })).toBe('填写任务名称')
+  })
+
+  it('waits for the selected dataset to load', () => {
+    expect(launchDisabledReason({ ...ready, loading: true })).toBe('数据集加载中')
+    expect(launchDisabledReason({ ...ready, loading: true, edit: false })).toBe('数据集加载中')
   })
 
   it('points at the blank-caption switch when captions are the only problem', () => {
