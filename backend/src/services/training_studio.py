@@ -348,18 +348,24 @@ async def _stop(process: asyncio.subprocess.Process) -> None:
         await process.wait()
 
 
-async def _update(run_id: str, values: dict, statuses: tuple[str, ...]) -> bool:
+async def _update(run_id: str, values: dict, statuses: tuple[str, ...], *, add: TrainingRun | None = None) -> bool:
+    """按状态守卫写一行;给了 add 时它与这次更新同一事务提交,更新没落地就不插入。"""
     async with get_session_factory()() as session:
         result = await session.execute(update(TrainingRun).where(
             TrainingRun.id == run_id, TrainingRun.status.in_(statuses),
         ).values(**values).returning(TrainingRun.id))
         updated = result.scalar_one_or_none() is not None
+        if updated and add is not None:
+            session.add(add)
         await session.commit()
         return updated
 
 
-async def _enqueue_samples(config: TrainingConfig, run: TrainingRun) -> None:
-    """训练成功后把它的自动样图排进同一串行队列;沿用训练任务记下的 GPU 与模型路径。"""
+SAMPLES_NOT_QUEUED = "训练已完成;自动样图未能入队:"
+
+
+async def _build_samples_run(config: TrainingConfig, run: TrainingRun) -> TrainingRun:
+    """训练成功后的自动样图任务(尚未写库);沿用训练任务记下的 GPU 与模型路径。"""
     check = await preflight(config)
     if not check["can_queue"]:
         raise ValueError("当前模型、训练环境、磁盘或专用 GPU 未就绪")
@@ -372,29 +378,27 @@ async def _enqueue_samples(config: TrainingConfig, run: TrainingRun) -> None:
             raise ValueError("样本组不在该训练任务的快照里")
         edit_images = [f"datasets/{run.dataset_id}/{name}" for name in sample["edit_files"]]
     artifacts = run_metrics(config.data / "runs" / run.id)["artifacts"]
-    async with get_session_factory()() as session:
-        session.add(TrainingRun(id=uuid4().hex, dataset_id=run.dataset_id, name=f"{run.name[:105]} · 自动样图",
-                                status="queued", spec={
-            "kind": "samples", "source_run": run.id, "checkpoints": pick_checkpoints(artifacts),
-            **{key: auto[key] for key in ("prompts", "seed", "size", "steps")},
-            "edit_images": edit_images, "gpu": run.spec["gpu"], "model_path": run.spec["model_path"],
-            "recipe_revision": TRAINER_REVISION,
-        }))
-        await session.commit()
+    return TrainingRun(id=uuid4().hex, dataset_id=run.dataset_id, name=f"{run.name[:105]} · 自动样图",
+                       status="queued", spec={
+        "kind": "samples", "source_run": run.id, "checkpoints": pick_checkpoints(artifacts),
+        **{key: auto[key] for key in ("prompts", "seed", "size", "steps")},
+        "edit_images": edit_images, "gpu": run.spec["gpu"], "model_path": run.spec["model_path"],
+        "recipe_revision": TRAINER_REVISION,
+    })
 
 
-async def _after_training(config: TrainingConfig, run: TrainingRun) -> None:
-    """入队失败只记在训练任务的 error 上,status 保持 completed。"""
+async def _prepare_samples(config: TrainingConfig, run: TrainingRun) -> tuple[TrainingRun | None, str | None]:
+    """准备失败只变成训练任务的 error,status 仍是 completed;返回 (样图任务, error)。"""
     try:
-        await _enqueue_samples(config, run)
+        return await _build_samples_run(config, run), None
     except Exception as exc:
-        logger.exception("Failed to enqueue automatic samples for training run %s", run.id)
-        await _update(run.id, {"error": f"训练已完成;自动样图未能入队:{str(exc) or type(exc).__name__}"}, ("completed",))
+        logger.exception("Failed to prepare automatic samples for training run %s", run.id)
+        return None, f"{SAMPLES_NOT_QUEUED}{str(exc) or type(exc).__name__}"
 
 
 async def _execute(config: TrainingConfig, run: TrainingRun, lease: int) -> None:
     status, error = "failed", None
-    recorded = None
+    samples = None
     process = None
     kind = run.spec.get("kind", "training")
     try:
@@ -447,22 +451,27 @@ async def _execute(config: TrainingConfig, run: TrainingRun, lease: int) -> None
         elif not run_metrics(output)["artifacts"]:
             raise ValueError("训练器未产出 checkpoint。请查看日志。")
         status = "completed"
+        if kind == "training" and run.spec.get("auto_samples"):
+            # 样图任务在写 completed 之前备好,与 completed 同一事务落库:不会出现「已完成但样图还没排」的间隙
+            samples, error = await _prepare_samples(config, run)
     except asyncio.CancelledError:
         if process is not None:
             await _stop(process)
-        status, error = "interrupted", "训练进程已停止。可以用同一数据快照重新提交。"
+        if status == "completed":
+            # 训练本身已成功,只是样图还没备好就停了:记 completed 并写明原因
+            error = f"{SAMPLES_NOT_QUEUED}后端已停止"
+        else:
+            status, error = "interrupted", "训练进程已停止。可以用同一数据快照重新提交。"
         raise
     except (OSError, ValueError) as exc:
         error = str(exc)
     finally:
         if process is not None and process.returncode is None:
             await _stop(process)
-        if await _update(run.id, {"status": status, "error": error, "finished_at": now()}, ("preparing", "running")):
-            recorded = status
-        else:
+        # 只在任务仍是 preparing/running 时落库;途中被取消的走下一行记 cancelled,样图行随之不插入
+        if not await _update(run.id, {"status": status, "error": error, "finished_at": now()}, ("preparing", "running"),
+                             add=samples):
             await _update(run.id, {"status": "cancelled", "finished_at": now()}, ("cancelling",))
-    if recorded == "completed" and kind == "training" and run.spec.get("auto_samples"):
-        await _after_training(config, run)
 
 
 async def training_worker(config: TrainingConfig) -> None:

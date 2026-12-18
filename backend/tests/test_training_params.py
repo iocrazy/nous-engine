@@ -1,6 +1,8 @@
 
+import asyncio
 import json
 import sys
+from contextlib import suppress
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock
@@ -393,7 +395,7 @@ async def test_failed_training_enqueues_nothing(db_client, db_session, tmp_path,
 async def test_enqueue_failure_keeps_training_completed(db_client, db_session, tmp_path, monkeypatch):
     config = setup_trainer(tmp_path, monkeypatch)
     use_db(db_session, monkeypatch)
-    monkeypatch.setattr(studio, "_enqueue_samples", AsyncMock(side_effect=RuntimeError("disk full")))
+    monkeypatch.setattr(studio, "_build_samples_run", AsyncMock(side_effect=RuntimeError("disk full")))
     dataset_id, sample_id = await create_sample(db_client)
     run_id = await submit(db_client, dataset_id, sample_id, auto_samples=AUTO)
     run = await execute(config, run_id)
@@ -414,6 +416,47 @@ async def test_enqueue_preflight_failure_keeps_training_completed(db_client, db_
     assert run.status == "completed" and run.error.startswith("训练已完成;自动样图未能入队:")
     view = (await db_client.get(f"{RUNS}/{run_id}")).json()
     assert view["status"] == "completed" and view["error"] == run.error and view["samples_run"] is None
+
+
+@pytest.mark.asyncio
+async def test_cancel_while_preparing_samples_never_leaves_completed_without_reason(
+        db_client, db_session, tmp_path, monkeypatch):
+    """准备样图时后端停止(CancelledError 不是 Exception):不能留下「已完成、无样图、无原因」的训练。"""
+    config = setup_trainer(tmp_path, monkeypatch)
+    use_db(db_session, monkeypatch)
+    dataset_id, sample_id = await create_sample(db_client)
+    run_id = await submit(db_client, dataset_id, sample_id, auto_samples=AUTO)
+    ready = await studio.preflight(config)
+    monkeypatch.setattr(studio, "preflight", AsyncMock(side_effect=[ready, asyncio.CancelledError()]))
+    with pytest.raises(asyncio.CancelledError):
+        await execute(config, run_id)
+    run = await load_run(run_id)
+    samples = [item for item in (await db_client.get(RUNS)).json() if item["kind"] == "samples"]
+    assert not (run.status == "completed" and run.error is None and not samples), (run.status, run.error)
+    assert run.status == "completed" and run.error.startswith("训练已完成;自动样图未能入队:")
+    assert samples == []
+
+
+@pytest.mark.asyncio
+async def test_cancel_while_finishing_queues_no_samples(db_client, db_session, tmp_path, monkeypatch):
+    """训练进程已成功退出、样图还在准备时用户点了取消:任务记为 cancelled,不排样图。"""
+    config = setup_trainer(tmp_path, monkeypatch)
+    use_db(db_session, monkeypatch)
+    dataset_id, sample_id = await create_sample(db_client)
+    run_id = await submit(db_client, dataset_id, sample_id, auto_samples=AUTO)
+    ready = await studio.preflight(config)
+    calls = []
+
+    async def cancel_on_second_call(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 2:
+            assert (await db_client.post(f"{RUNS}/{run_id}/cancel")).json()["status"] == "cancelling"
+        return ready
+
+    monkeypatch.setattr(studio, "preflight", cancel_on_second_call)
+    run = await execute(config, run_id)
+    assert run.status == "cancelled"
+    assert [item["kind"] for item in (await db_client.get(RUNS)).json()] == ["training"]
 
 
 @pytest.mark.asyncio
@@ -632,3 +675,57 @@ def test_sample_sheet_script_restores_weights_between_checkpoints(tmp_path, monk
         {"a": 0, "b": 0, "untouched": 0}] * 2 + [{"a": 1, "b": 1, "untouched": 0}] * 2 + [
         {"a": 10, "b": 10, "untouched": 0}] * 2
     assert {name: module.weight.value for name, module in modules.items()} == {"a": 0, "b": 0, "untouched": 0}
+
+
+async def seed_runnable_samples_run(db_session, config, dataset_id, *, checkpoint=True):
+    """一个能被 _execute 直接执行的样图任务:源训练目录里放好(或不放)它要的 checkpoint。"""
+    source = uuid4().hex
+    directory = config.data / "runs" / source
+    directory.mkdir(parents=True)
+    if checkpoint:
+        (directory / "epoch-0.safetensors").write_bytes(b"lora")
+    run = TrainingRun(id=uuid4().hex, dataset_id=dataset_id, name="样图", status="queued", spec={
+        "kind": "samples", "source_run": source, "checkpoints": ["epoch-0.safetensors"], "prompts": ["a"],
+        "seed": 1, "size": 512, "steps": 5, "edit_images": [], "gpu": config.gpu, "model_path": str(config.models),
+    })
+    db_session.add(run)
+    await db_session.commit()
+    return run.id
+
+
+@pytest.mark.asyncio
+async def test_cancel_running_samples_run_ends_cancelled(db_client, db_session, tmp_path, monkeypatch):
+    config = setup_trainer(tmp_path, monkeypatch)
+    use_db(db_session, monkeypatch)
+    slow = tmp_path / "slow_sheet.py"
+    slow.write_text("import time\ntime.sleep(60)\n")
+    monkeypatch.setattr(studio, "SAMPLE_SHEET_SCRIPT", slow)
+    dataset_id, _ = await create_sample(db_client)
+    sid = await seed_runnable_samples_run(db_session, config, dataset_id)
+    task = asyncio.create_task(execute(config, sid))
+    try:
+        # 假样图脚本睡 60 秒:10 秒内结束说明是取消停掉了进程,不是脚本自己退出
+        async with asyncio.timeout(10):
+            while (await load_run(sid)).status != "running":
+                await asyncio.sleep(0.1)
+            assert (await db_client.post(f"{RUNS}/{sid}/cancel")).json()["status"] == "cancelling"
+            run = await task
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+    assert run.status == "cancelled" and run.finished_at is not None
+
+
+@pytest.mark.asyncio
+async def test_samples_run_with_removed_checkpoint_fails_before_start(db_client, db_session, tmp_path, monkeypatch):
+    config = setup_trainer(tmp_path, monkeypatch)
+    use_db(db_session, monkeypatch)
+    spawn = AsyncMock()
+    monkeypatch.setattr(studio.asyncio, "create_subprocess_exec", spawn)
+    dataset_id, _ = await create_sample(db_client)
+    sid = await seed_runnable_samples_run(db_session, config, dataset_id, checkpoint=False)
+    run = await execute(config, sid)
+    assert run.status == "failed" and run.error == "选定的 checkpoint 不存在"
+    spawn.assert_not_called()
+    assert (await db_client.get(f"{RUNS}/{sid}")).json()["error"] == "选定的 checkpoint 不存在"
