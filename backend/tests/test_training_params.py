@@ -1,11 +1,17 @@
 
 import json
+import sys
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
+from PIL import Image
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from src.models.training import TrainingRun
+from src.services import training_sample_sheet
 from src.services import training_studio as studio
 
 from .test_training_studio import create_sample, run_worker, setup_trainer
@@ -230,3 +236,399 @@ async def test_execute_refuses_when_resume_checkpoint_vanished(db_client, db_ses
     ))
     job = await run_worker(db_client, config, run_id)
     assert job["status"] == "failed" and "续训所用的 checkpoint 已不存在" in job["error"]
+
+
+# ---------------------------------------------------------------- 自动样图 (Task 3)
+
+RUNS = "/api/v1/training/runs"
+AUTO = {"prompts": ["一只猫", "一条狗"], "seed": 7, "size": 512, "steps": 5}
+FAKE_SHEET = """
+import json, pathlib, sys
+config = json.loads(pathlib.Path(sys.argv[1]).read_text())
+output = pathlib.Path(config["output"])
+for index, _ in enumerate(config["prompts"]):
+    (output / f"base-p{index}.png").write_bytes(b"base")
+    if config.get("partial"):
+        continue
+    for checkpoint in config["checkpoints"]:
+        assert pathlib.Path(checkpoint).is_absolute() and pathlib.Path(checkpoint).is_file()
+        stem = pathlib.Path(checkpoint).name.removesuffix(".safetensors")
+        (output / f"{stem}-p{index}.png").write_bytes(stem.encode())
+"""
+
+
+def use_db(db_session, monkeypatch):
+    monkeypatch.setattr(studio, "get_session_factory", lambda: async_sessionmaker(
+        db_session.bind, expire_on_commit=False,
+    ))
+
+
+def use_fake_sheet(tmp_path, monkeypatch, *, partial=False):
+    fake = tmp_path / "fake_sheet.py"
+    fake.write_text(FAKE_SHEET.replace('config.get("partial")', str(partial)))
+    monkeypatch.setattr(studio, "SAMPLE_SHEET_SCRIPT", fake)
+
+
+async def load_run(run_id) -> TrainingRun:
+    async with studio.get_session_factory()() as session:
+        return await session.get(TrainingRun, run_id)
+
+
+async def execute(config, run_id) -> TrainingRun:
+    """像 worker 那样把排队任务标成 preparing 再执行一次;不起轮询循环,结果确定。"""
+    assert await studio._update(run_id, {"status": "preparing", "started_at": studio.now()}, ("queued",))
+    config.data.mkdir(parents=True, exist_ok=True)
+    with (config.data / ".worker").open("a") as lease:
+        await studio._execute(config, await load_run(run_id), lease.fileno())
+    return await load_run(run_id)
+
+
+async def submit(client, dataset_id, sample_id, **extra) -> str:
+    response = await client.post(RUNS, json={
+        "name": "自动样图", "dataset_id": dataset_id, "sample_ids": [sample_id], "epochs": 1, **extra,
+    })
+    assert response.status_code == 202, response.text
+    return response.json()["id"]
+
+
+def test_artifacts_sort_numerically(tmp_path):
+    for n in ("step-1000", "step-500", "epoch-10", "epoch-2"):
+        (tmp_path / f"{n}.safetensors").write_bytes(b"x")
+    assert studio.run_metrics(tmp_path)["artifacts"] == [
+        "step-500.safetensors", "step-1000.safetensors", "epoch-2.safetensors", "epoch-10.safetensors"]
+    assert studio.artifact_order("step-1000.safetensors") == (False, 1000)
+    assert studio.artifact_order("epoch-2.safetensors") == (True, 2)
+
+
+def test_pick_checkpoints():
+    names = [f"step-{i}.safetensors" for i in range(1, 21)]
+    picked = studio.pick_checkpoints(names)
+    assert len(picked) == 8 and picked[0] == names[0] and picked[-1] == names[-1]
+    assert picked == [names[round(i * 19 / 7)] for i in range(8)]
+    assert studio.pick_checkpoints(names[:3]) == names[:3]
+    assert studio.pick_checkpoints(names[:8]) == names[:8]
+    # 28 个 step checkpoint(14000 步、每 500 步存一次):数字序取样,必含 step-14000
+    many = sorted((f"step-{500 * i}.safetensors" for i in range(1, 29)), key=studio.artifact_order)
+    assert studio.pick_checkpoints(many)[-1] == "step-14000.safetensors"
+
+
+@pytest.mark.asyncio
+async def test_completed_training_enqueues_one_samples_run(db_client, db_session, tmp_path, monkeypatch):
+    config = setup_trainer(tmp_path, monkeypatch)
+    use_db(db_session, monkeypatch)
+    dataset_id, sample_id = await create_sample(db_client)
+    run_id = await submit(db_client, dataset_id, sample_id, auto_samples=AUTO)
+    trained = await execute(config, run_id)
+    assert trained.status == "completed" and trained.error is None
+
+    runs = (await db_client.get(RUNS)).json()
+    samples = [item for item in runs if item["kind"] == "samples"]
+    assert len(samples) == 1
+    view = samples[0]
+    training_view = next(item for item in runs if item["id"] == run_id)
+    samples_run = await load_run(view["id"])
+    assert samples_run.spec["kind"] == "samples" and samples_run.spec["source_run"] == run_id
+    assert samples_run.spec["checkpoints"] == ["epoch-0.safetensors"]
+    assert {key: samples_run.spec[key] for key in AUTO} == AUTO
+    assert samples_run.spec["edit_images"] == []
+    assert (samples_run.spec["gpu"], samples_run.spec["model_path"]) == (config.gpu, str(config.models))
+    assert samples_run.spec["recipe_revision"] == studio.TRAINER_REVISION
+    assert samples_run.name == "自动样图 · 自动样图" and samples_run.status == "queued"
+    assert view["total_steps"] == 4 and training_view["samples_run"] == samples_run.id
+    assert view["prompts"] == AUTO["prompts"] and view["checkpoints"] == ["epoch-0.safetensors"]
+    assert "samples_run" not in view and "prompts" not in training_view
+    assert (await db_client.get(f"{RUNS}/{run_id}")).json()["samples_run"] == samples_run.id
+
+    use_fake_sheet(tmp_path, monkeypatch)
+    assert (await execute(config, samples_run.id)).status == "completed"
+    job = (await db_client.get(f"{RUNS}/{samples_run.id}")).json()
+    assert job["status"] == "completed" and job["step"] == 4
+    written = json.loads((config.data / "runs" / samples_run.id / "samples.json").read_text())
+    assert written["checkpoints"] == [str(config.data / "runs" / run_id / "epoch-0.safetensors")]
+    assert {key: written[key] for key in AUTO} == AUTO and written["edit_images"] == []
+    image = await db_client.get(f"{RUNS}/{samples_run.id}/samples/epoch-0-p1.png")
+    assert image.status_code == 200 and image.headers["content-type"] == "image/png"
+    assert image.content == b"epoch-0"
+    assert (await db_client.get(f"{RUNS}/{samples_run.id}/samples/base-p0.png")).content == b"base"
+    # 样图任务本身不会再触发样图
+    assert len([item for item in (await db_client.get(RUNS)).json() if item["kind"] == "samples"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_incomplete_sample_grid_fails(db_client, db_session, tmp_path, monkeypatch):
+    config = setup_trainer(tmp_path, monkeypatch)
+    use_db(db_session, monkeypatch)
+    dataset_id, sample_id = await create_sample(db_client)
+    run_id = await submit(db_client, dataset_id, sample_id, auto_samples=AUTO)
+    await execute(config, run_id)
+    samples_id = (await db_client.get(f"{RUNS}/{run_id}")).json()["samples_run"]
+    use_fake_sheet(tmp_path, monkeypatch, partial=True)
+    failed = await execute(config, samples_id)
+    assert failed.status == "failed" and failed.error == "训练器未生成完整的样图"
+
+
+@pytest.mark.asyncio
+async def test_no_auto_samples_means_no_extra_run(db_client, db_session, tmp_path, monkeypatch):
+    config = setup_trainer(tmp_path, monkeypatch)
+    use_db(db_session, monkeypatch)
+    dataset_id, sample_id = await create_sample(db_client)
+    run_id = await submit(db_client, dataset_id, sample_id)
+    assert (await execute(config, run_id)).status == "completed"
+    runs = (await db_client.get(RUNS)).json()
+    assert [item["kind"] for item in runs] == ["training"] and runs[0]["samples_run"] is None
+
+
+@pytest.mark.asyncio
+async def test_failed_training_enqueues_nothing(db_client, db_session, tmp_path, monkeypatch):
+    config = setup_trainer(tmp_path, monkeypatch)
+    use_db(db_session, monkeypatch)
+    (config.trainer / studio.TRAINER_SCRIPT).write_text("raise SystemExit(3)\n")
+    dataset_id, sample_id = await create_sample(db_client)
+    run_id = await submit(db_client, dataset_id, sample_id, auto_samples=AUTO)
+    assert (await execute(config, run_id)).status == "failed"
+    assert [item["kind"] for item in (await db_client.get(RUNS)).json()] == ["training"]
+
+
+@pytest.mark.asyncio
+async def test_enqueue_failure_keeps_training_completed(db_client, db_session, tmp_path, monkeypatch):
+    config = setup_trainer(tmp_path, monkeypatch)
+    use_db(db_session, monkeypatch)
+    monkeypatch.setattr(studio, "_enqueue_samples", AsyncMock(side_effect=RuntimeError("disk full")))
+    dataset_id, sample_id = await create_sample(db_client)
+    run_id = await submit(db_client, dataset_id, sample_id, auto_samples=AUTO)
+    run = await execute(config, run_id)
+    assert run.status == "completed" and run.error.startswith("训练已完成;自动样图未能入队")
+    assert "disk full" in run.error
+    assert [item["kind"] for item in (await db_client.get(RUNS)).json()] == ["training"]
+
+
+@pytest.mark.asyncio
+async def test_enqueue_preflight_failure_keeps_training_completed(db_client, db_session, tmp_path, monkeypatch):
+    config = setup_trainer(tmp_path, monkeypatch)
+    use_db(db_session, monkeypatch)
+    dataset_id, sample_id = await create_sample(db_client)
+    run_id = await submit(db_client, dataset_id, sample_id, auto_samples=AUTO)
+    ready = await studio.preflight(config)
+    monkeypatch.setattr(studio, "preflight", AsyncMock(side_effect=[ready, {**ready, "can_queue": False}]))
+    run = await execute(config, run_id)
+    assert run.status == "completed" and run.error.startswith("训练已完成;自动样图未能入队:")
+    view = (await db_client.get(f"{RUNS}/{run_id}")).json()
+    assert view["status"] == "completed" and view["error"] == run.error and view["samples_run"] is None
+
+
+@pytest.mark.asyncio
+async def test_plain_auto_samples_rejects_group(db_client, tmp_path, monkeypatch):
+    setup_trainer(tmp_path, monkeypatch)
+    dataset_id, sample_id = await create_sample(db_client)
+    response = await db_client.post(RUNS, json={
+        "name": "x", "dataset_id": dataset_id, "sample_ids": [sample_id], "auto_samples": {**AUTO, "group": "1"},
+    })
+    assert response.status_code == 422
+    assert (await db_client.get(RUNS)).json() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("auto", [
+    {"prompts": []}, {"prompts": ["a"] * 5}, {"prompts": ["  "]}, {"prompts": ["x" * 2001]},
+    {"prompts": ["a"], "size": 640}, {"prompts": ["a"], "steps": 4}, {"prompts": ["a"], "steps": 51},
+])
+async def test_auto_samples_field_validation(db_client, tmp_path, monkeypatch, auto):
+    setup_trainer(tmp_path, monkeypatch)
+    dataset_id, sample_id = await create_sample(db_client)
+    response = await db_client.post(RUNS, json={
+        "name": "x", "dataset_id": dataset_id, "sample_ids": [sample_id], "auto_samples": auto,
+    })
+    assert response.status_code in (400, 422)
+    assert (await db_client.get(RUNS)).json() == []
+
+
+@pytest.mark.asyncio
+async def test_edit_auto_samples_requires_group_in_selection(db_client, db_session, tmp_path, monkeypatch):
+    from .test_training_edit import two_slot_group
+
+    config, dataset_id, out, in1, in2 = await two_slot_group(db_client, tmp_path, monkeypatch)
+    payload = {"name": "编辑", "dataset_id": dataset_id, "group_keys": ["1"], "epochs": 1}
+    for auto in (AUTO, {**AUTO, "group": "2"}):
+        response = await db_client.post(RUNS, json={**payload, "auto_samples": auto})
+        assert response.status_code == 422, auto
+    assert (await db_client.get(RUNS)).json() == []
+
+    use_db(db_session, monkeypatch)
+    response = await db_client.post(RUNS, json={**payload, "auto_samples": {**AUTO, "group": "1"}})
+    assert response.status_code == 202, response.text
+    run_id = response.json()["id"]
+    assert (await load_run(run_id)).spec["auto_samples"]["group"] == "1"
+    assert (await execute(config, run_id)).status == "completed"
+    samples_id = (await db_client.get(f"{RUNS}/{run_id}")).json()["samples_run"]
+    spec = (await load_run(samples_id)).spec
+    assert spec["edit_images"] == [f"datasets/{dataset_id}/{in1['file']}", f"datasets/{dataset_id}/{in2['file']}"]
+    command = studio.samples_command(config, tmp_path / "model", tmp_path, spec)
+    written = json.loads(Path(command[-1]).read_text())
+    assert written["edit_images"] == [str((config.data / item).resolve()) for item in spec["edit_images"]]
+
+
+async def seed_samples_run(db_session, dataset_id, *, kind="samples", status="completed"):
+    run = TrainingRun(id=uuid4().hex, dataset_id=dataset_id, name="样图", status=status, spec={
+        "kind": kind, "source_run": "0" * 32, "checkpoints": ["epoch-0.safetensors"], "prompts": ["a"],
+        "seed": 1, "size": 512, "steps": 5, "edit_images": [], "samples": [],
+        "epochs": 1, "repeat": 1,
+    })
+    db_session.add(run)
+    await db_session.commit()
+    return run.id
+
+
+@pytest.mark.asyncio
+async def test_samples_file_route_validates_name(db_client, db_session, tmp_path, monkeypatch):
+    config = setup_trainer(tmp_path, monkeypatch)
+    dataset_id, _ = await create_sample(db_client)
+    sid = await seed_samples_run(db_session, dataset_id)
+    directory = config.data / "runs" / sid
+    directory.mkdir(parents=True)
+    for name in ("train.log", "base-p0.png", "epoch-0.safetensors", "base-p9.png"):
+        (directory / name).write_bytes(b"x")
+    for bad in ("../train.log", "base-p9.png", "epoch-0.safetensors", "train.log", "base-p0.png.png"):
+        response = await db_client.get(f"{RUNS}/{sid}/samples/{bad}")
+        assert response.status_code in (404, 422), bad
+    assert (await db_client.get(f"{RUNS}/{sid}/samples/step-5-p0.png")).status_code == 404
+    assert (await db_client.get(f"{RUNS}/{sid}/samples/base-p0.png")).status_code == 200
+    (directory / "epoch-0-p0.png").symlink_to(directory / "train.log")
+    assert (await db_client.get(f"{RUNS}/{sid}/samples/epoch-0-p0.png")).status_code == 404
+    training_id = await seed_samples_run(db_session, dataset_id, kind="training")
+    (config.data / "runs" / training_id).mkdir()
+    (config.data / "runs" / training_id / "base-p0.png").write_bytes(b"x")
+    assert (await db_client.get(f"{RUNS}/{training_id}/samples/base-p0.png")).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_retry_samples_run_keeps_source(db_client, db_session, tmp_path, monkeypatch):
+    setup_trainer(tmp_path, monkeypatch)
+    dataset_id, _ = await create_sample(db_client)
+    sid = await seed_samples_run(db_session, dataset_id, status="queued")
+    assert (await db_client.post(f"{RUNS}/{sid}/cancel")).json()["status"] == "cancelled"
+    retried = await db_client.post(f"{RUNS}/{sid}/retry")
+    assert retried.status_code == 202, retried.text
+    assert retried.json()["kind"] == "samples" and retried.json()["source_run"] == "0" * 32
+    spec = (await db_session.get(TrainingRun, retried.json()["id"])).spec
+    assert spec["checkpoints"] == ["epoch-0.safetensors"] and "trainer" not in spec
+
+
+@pytest.mark.asyncio
+async def test_running_samples_step_counts_images(db_client, db_session, tmp_path, monkeypatch):
+    config = setup_trainer(tmp_path, monkeypatch)
+    dataset_id, _ = await create_sample(db_client)
+    sid = await seed_samples_run(db_session, dataset_id, status="running")
+    directory = config.data / "runs" / sid
+    directory.mkdir(parents=True)
+    for name in ("base-p0.png", "epoch-0-p0.png", ".partial.png", "train.log"):
+        (directory / name).write_bytes(b"x")
+    job = (await db_client.get(f"{RUNS}/{sid}")).json()
+    assert job["step"] == 2 and job["total_steps"] == 2
+
+
+class FakeTensor:
+    def __init__(self, value, shape):
+        self.value, self.shape = value, shape
+
+    @property
+    def data(self):
+        return self
+
+    def detach(self):
+        return self
+
+    def to(self, device, copy=False):
+        assert device == "cpu" and copy
+        return FakeTensor(self.value, self.shape)
+
+    def copy_(self, other):
+        self.value = other.value
+
+
+def test_sample_sheet_script_restores_weights_between_checkpoints(tmp_path, monkeypatch):
+    """training_sample_sheet.main() 只能在训练器 venv 里真跑;这里换成假 torch / diffsynth / safetensors,
+    看调用顺序、文件名、每次都带 edit_image,以及每个 checkpoint 之后目标模块的权重被复原。"""
+    calls = []
+    modules = {name: SimpleNamespace(weight=FakeTensor(0, (4, 3))) for name in ("a", "b", "untouched")}
+    deltas = {"step-500": 1, "step-1000": 10}
+
+    class Result:
+        def save(self, path):
+            Path(path).write_bytes(b"png")
+            calls.append(("save", Path(path).name))
+
+    class Dit:
+        def named_modules(self):
+            return iter(modules.items())
+
+    class Pipe:
+        device, torch_dtype, dit = "cuda", "bf16", Dit()
+
+        @classmethod
+        def from_pretrained(cls, **_kwargs):
+            calls.append("from_pretrained")
+            return cls()
+
+        def lora_loader(self, **_kwargs):
+            return SimpleNamespace(convert_state_dict=lambda state: state)
+
+        def load_lora(self, module, state_dict, hotload):
+            assert module is self.dit and hotload is False
+            names = {key.removesuffix(".lora_A.weight") for key in state_dict if key.endswith(".lora_A.weight")}
+            for name in names:  # 融合:直接改底模权重
+                modules[name].weight.value += state_dict["delta"]
+            calls.append(("load_lora", state_dict["delta"]))
+
+        def __call__(self, prompt, **kwargs):
+            weights = {name: module.weight.value for name, module in modules.items()}
+            calls.append(("render", prompt, kwargs.get("edit_image"), weights))
+            return Result()
+
+    def load_file(path, device):
+        assert device == "cpu"
+        delta = deltas[Path(path).name.removesuffix(".safetensors")]
+        return {"delta": delta, "a.lora_A.weight": FakeTensor(0, (2, 3)), "a.lora_B.weight": FakeTensor(0, (4, 2)),
+                "b.lora_A.weight": FakeTensor(0, (2, 3)), "b.lora_B.weight": FakeTensor(0, (4, 2))}
+
+    pipeline = ModuleType("diffsynth.pipelines.qwen_image_21")
+    pipeline.ModelConfig = lambda path: path
+    pipeline.QwenImage21Pipeline = Pipe
+    safetensors_torch = ModuleType("safetensors.torch")
+    safetensors_torch.load_file = load_file
+    for name, module in {"torch": SimpleNamespace(bfloat16="bf16"), "diffsynth": ModuleType("diffsynth"),
+                         "diffsynth.pipelines": ModuleType("diffsynth.pipelines"),
+                         "diffsynth.pipelines.qwen_image_21": pipeline,
+                         "safetensors": ModuleType("safetensors"), "safetensors.torch": safetensors_torch}.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    edit = tmp_path / "in.png"
+    Image.new("RGBA", (8, 6), (255, 0, 0, 0)).save(edit)
+    output = tmp_path / "out"
+    output.mkdir()
+    config_file = tmp_path / "samples.json"
+    config_file.write_text(json.dumps({
+        "prompts": ["p0", "p1"], "seed": 3, "size": 512, "steps": 5,
+        "checkpoints": [str(tmp_path / "step-500.safetensors"), str(tmp_path / "step-1000.safetensors")],
+        "edit_images": [str(edit)], "output": str(output), "processor": "p", "weights": [],
+    }))
+    monkeypatch.setattr(sys, "argv", ["training_sample_sheet.py", str(config_file)])
+    training_sample_sheet.main()
+
+    assert calls[0] == "from_pretrained"
+    renders = [call for call in calls if call[0] == "render"]
+    events = [call[0] if call[0] != "load_lora" else call for call in calls[1:]]
+    assert events == ["render", "save", "render", "save", ("load_lora", 1), "render", "save", "render", "save",
+                      ("load_lora", 10), "render", "save", "render", "save"]
+    assert [call[1] for call in calls if call[0] == "save"] == [
+        ".base-p0.png", ".base-p1.png", ".step-500-p0.png", ".step-500-p1.png",
+        ".step-1000-p0.png", ".step-1000-p1.png"]
+    assert sorted(path.name for path in output.iterdir()) == sorted([
+        "base-p0.png", "base-p1.png", "step-500-p0.png", "step-500-p1.png", "step-1000-p0.png", "step-1000-p1.png"])
+    assert [call[1] for call in renders] == ["p0", "p1"] * 3
+    # 每次都带同一组 edit_image(透明铺白转 RGB)
+    passed = renders[0][2]
+    assert all(call[2] is passed for call in renders) and [image.mode for image in passed] == ["RGB"]
+    # 第二个 checkpoint 只带自己的增量(前一个已复原),跑完后底模权重回到原值
+    assert [call[3] for call in renders] == [
+        {"a": 0, "b": 0, "untouched": 0}] * 2 + [{"a": 1, "b": 1, "untouched": 0}] * 2 + [
+        {"a": 10, "b": 10, "untouched": 0}] * 2
+    assert {name: module.weight.value for name, module in modules.items()} == {"a": 0, "b": 0, "untouched": 0}

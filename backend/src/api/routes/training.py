@@ -5,7 +5,7 @@ import os
 import shutil
 from tempfile import NamedTemporaryFile
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import uuid4
 
 import httpx
@@ -29,6 +29,15 @@ from src.services.comfy.lora_options import lora_files
 router = APIRouter(prefix="/api/v1/training", dependencies=[Depends(require_admin)])
 
 
+class AutoSamples(BaseModel):
+    prompts: list[Annotated[str, Field(min_length=1, max_length=2000, pattern=r"\S")]] = Field(
+        min_length=1, max_length=4)
+    seed: int = Field(default=42, ge=0, le=2**32 - 1)
+    size: Literal[512, 768, 1024] = 768
+    steps: int = Field(default=25, ge=5, le=50)
+    group: str | None = Field(default=None, min_length=1, max_length=255)  # 编辑数据集:快照里的组
+
+
 class RunInput(Named):
     dataset_id: str = Field(pattern=r"^[0-9a-f]{32}$")
     sample_ids: list[str] | None = Field(default=None, min_length=1, max_length=2000)  # 普通数据集
@@ -50,6 +59,7 @@ class RunInput(Named):
     model_cpu_offload: bool = False
     resume_run: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     resume_checkpoint: str | None = Field(default=None, pattern=r"^(?:step|epoch)-[0-9]+\.safetensors$")
+    auto_samples: AutoSamples | None = None  # 训练完成后自动生成「checkpoint × 提示词」样图
 
 
 def _check_resolution(body: RunInput) -> None:
@@ -112,20 +122,47 @@ async def _run(session: AsyncSession, run_id: str, *, lock: bool = False) -> Tra
     return value
 
 
-def _run_view(run: TrainingRun) -> dict:
+def _total_steps(spec: dict) -> int:
+    kind = spec.get("kind", "training")
+    if kind == "preview":
+        return 2
+    if kind == "samples":
+        return len(spec["prompts"]) * (len(spec["checkpoints"]) + 1)
+    return studio.total_steps(spec)
+
+
+def _run_view(run: TrainingRun, samples_run: str | None = None) -> dict:
+    kind = run.spec.get("kind", "training")
+    extra = {}
+    if kind == "training":
+        extra["samples_run"] = samples_run
+    elif kind == "samples":
+        extra.update(prompts=run.spec["prompts"], checkpoints=run.spec["checkpoints"])
     return {
         "id": run.id, "dataset_id": run.dataset_id, "name": run.name, "status": run.status,
         "created_at": run.created_at, "started_at": run.started_at, "finished_at": run.finished_at,
-        "error": run.error, "kind": run.spec.get("kind", "training"),
-        "total_steps": 2 if run.spec.get("kind") == "preview" else studio.total_steps(run.spec),
+        "error": run.error, "kind": kind,
+        "total_steps": _total_steps(run.spec),
         "source_run": run.spec.get("source_run"),
         "resume": run.spec.get("resume"), "rank": run.spec.get("rank"),
         "checkpoint": run.spec.get("checkpoint"), "prompt": run.spec.get("prompt"), "seed": run.spec.get("seed"),
         "published": run.spec.get("published"),
         "mode": run.spec.get("mode", "image"),
         "groups": [sample["group"] for sample in run.spec["samples"]]
-        if run.spec.get("mode") == "edit" and run.spec.get("kind") != "preview" else [],
+        if run.spec.get("mode") == "edit" and kind == "training" else [],
+        **extra,
     }
+
+
+async def _samples_runs(session: AsyncSession, run_ids: list[str]) -> dict[str, str]:
+    """训练任务 id → 它最新的自动样图任务 id;一次查询取全。"""
+    if not run_ids:
+        return {}
+    source = TrainingRun.spec["source_run"].as_string()
+    rows = await session.execute(select(source, TrainingRun.id).where(
+        TrainingRun.spec["kind"].as_string() == "samples", source.in_(run_ids),
+    ).order_by(TrainingRun.created_at))
+    return {source_run: run_id for source_run, run_id in rows}  # 按时间升序,后写的覆盖 → 最新一条
 
 
 @router.get("/preflight")
@@ -188,8 +225,9 @@ async def stop_model_download(job_id: str, session: AsyncSession = Depends(get_a
 
 @router.get("/runs")
 async def list_runs(session: AsyncSession = Depends(get_async_session)):
-    rows = await session.scalars(select(TrainingRun).order_by(TrainingRun.created_at.desc()).limit(100))
-    return [_run_view(row) for row in rows]
+    rows = list(await session.scalars(select(TrainingRun).order_by(TrainingRun.created_at.desc()).limit(100)))
+    samples = await _samples_runs(session, [row.id for row in rows if row.spec.get("kind", "training") == "training"])
+    return [_run_view(row, samples.get(row.id)) for row in rows]
 
 
 async def _environment() -> dict:
@@ -204,7 +242,7 @@ async def _enqueue(session: AsyncSession, dataset_id: str, name: str, spec: dict
                    environment: dict | None = None) -> dict:
     environment = environment or await _environment()
     run = TrainingRun(id=uuid4().hex, dataset_id=dataset_id, name=name, status="queued", spec={
-        **spec, **({} if spec.get("kind") == "preview" else {"trainer": studio.RECIPE["trainer"]}),
+        **spec, **({} if spec.get("kind") in ("preview", "samples") else {"trainer": studio.RECIPE["trainer"]}),
         "recipe_revision": studio.TRAINER_REVISION, "gpu": environment["gpu"]["uuid"],
         "model_path": environment["model_path"],
     })
@@ -221,6 +259,16 @@ def _image_snapshot(body: RunInput, rows: list) -> list[dict]:
     if not body.allow_blank and any(not item["caption"] for item in samples):
         raise HTTPException(422, "请填写描述或明确允许空描述")
     return samples
+
+
+def _check_auto_samples(body: RunInput, edit: bool) -> None:
+    if body.auto_samples is None:
+        return
+    group = body.auto_samples.group
+    if edit and (group is None or group not in (body.group_keys or [])):
+        raise HTTPException(422, "编辑数据集的自动样图需要选择本次训练里的一个样本组")
+    if not edit and group is not None:
+        raise HTTPException(422, "普通数据集的自动样图不接受样本组")
 
 
 def _edit_snapshot(body: RunInput, rows: list, slot_count: int) -> list[dict] | JSONResponse:
@@ -248,6 +296,7 @@ async def create_run(body: RunInput, session: AsyncSession = Depends(get_async_s
         raise HTTPException(422, "编辑数据集请按样本组(group_keys)提交训练")
     if not edit and (body.sample_ids is None or body.group_keys is not None):
         raise HTTPException(422, "普通数据集请按素材(sample_ids)提交训练")
+    _check_auto_samples(body, edit)
     environment = await _environment()  # 探测在任何锁之前
     # 锁序:数据集行 → 素材行(与上传、批量接口一致)。数据集行锁把提交训练与批量删除串行化:
     # 删除在锁内检查引用,所以要么看到这个 run 而保留文件,要么先删完、我们这里找不到 id / 组而 422。
@@ -255,7 +304,10 @@ async def create_run(body: RunInput, session: AsyncSession = Depends(get_async_s
     rows = await ds.load_samples(session, data.id)
     spec = body.model_dump(exclude={
         "name", "dataset_id", "sample_ids", "group_keys", "allow_blank", "resume_run", "resume_checkpoint",
+        "auto_samples",
     })
+    if body.auto_samples is not None:
+        spec["auto_samples"] = body.auto_samples.model_dump(exclude_none=True)
     resume = await _resume_spec(session, body, "edit" if edit else "image")
     if isinstance(resume, JSONResponse):
         await session.rollback()  # 释放数据集行锁
@@ -277,13 +329,25 @@ async def create_run(body: RunInput, session: AsyncSession = Depends(get_async_s
 async def get_run(run_id: str, session: AsyncSession = Depends(get_async_session)):
     run = await _run(session, run_id)
     metrics = await to_thread.run_sync(studio.run_metrics, studio.settings().data / "runs" / run_id)
+    kind = run.spec.get("kind", "training")
+    directory = studio.settings().data / "runs" / run_id
     if run.status == "completed":
-        metrics["step"] = _run_view(run)["total_steps"]
-    if run.spec.get("kind") == "preview" and run.status == "running":
-        metrics["step"] = int((studio.settings().data / "runs" / run_id / "base.png").is_file())
+        metrics["step"] = _total_steps(run.spec)
+    if kind == "preview" and run.status == "running":
+        metrics["step"] = int((directory / "base.png").is_file())
+    if kind == "samples" and run.status == "running":
+        metrics["step"] = await to_thread.run_sync(_count_samples, directory)
     if run.status in studio.ACTIVE:
         metrics["artifacts"] = []
-    return {**_run_view(run), **metrics}
+    samples = (await _samples_runs(session, [run.id])).get(run.id) if kind == "training" else None
+    return {**_run_view(run, samples), **metrics}
+
+
+def _count_samples(directory: Path) -> int:
+    try:
+        return sum(1 for path in directory.iterdir() if studio.SAMPLE_IMAGE.fullmatch(path.name))
+    except OSError:
+        return 0
 
 
 @router.post("/runs/{run_id}/cancel")
@@ -305,7 +369,7 @@ async def retry_run(run_id: str, session: AsyncSession = Depends(get_async_sessi
     if run.status not in ("failed", "interrupted", "cancelled"):
         raise HTTPException(409, "只能重试未完成的训练")
     spec = dict(run.spec)
-    if spec.get("kind") != "preview":  # 预览的 source_run 是它的训练任务,重试要沿用,不能换成预览自己
+    if spec.get("kind") not in ("preview", "samples"):  # 预览/样图的 source_run 是它的训练任务,重试要沿用
         spec["source_run"] = run.id
     return await _enqueue(session, run.dataset_id, run.name, spec)
 
@@ -326,7 +390,7 @@ async def download_artifact(run_id: str, name: str, session: AsyncSession = Depe
 @router.post("/runs/{run_id}/preview", status_code=202)
 async def start_preview(run_id: str, body: PreviewInput, session: AsyncSession = Depends(get_async_session)):
     run = await _run(session, run_id)
-    if run.status != "completed" or run.spec.get("kind") == "preview":
+    if run.status != "completed" or run.spec.get("kind", "training") != "training":
         raise HTTPException(409, "请选择已完成训练的产物")
     edit = run.spec.get("mode") == "edit"
     if edit and (body.group is None) == (body.inputs_token is None):
@@ -380,6 +444,19 @@ async def get_preview(run_id: str, variant: Literal["base", "lora"],
     if run.status != "completed" or run.spec.get("kind") != "preview":
         raise HTTPException(404, "对比样图尚未生成")
     path = studio.settings().data / "runs" / run_id / f"{variant}.png"
+    if not path.is_file() or path.is_symlink():
+        raise HTTPException(404, "样图不存在")
+    return FileResponse(path, media_type="image/png", headers={"Cache-Control": "private, max-age=3600"})
+
+
+@router.get("/runs/{run_id}/samples/{name}")
+async def get_sample(run_id: str, name: str, session: AsyncSession = Depends(get_async_session)):
+    if not studio.SAMPLE_IMAGE.fullmatch(name):
+        raise HTTPException(404, "样图不存在")
+    run = await _run(session, run_id)
+    if run.spec.get("kind") != "samples":
+        raise HTTPException(404, "样图不存在")
+    path = studio.settings().data / "runs" / run_id / name
     if not path.is_file() or path.is_symlink():
         raise HTTPException(404, "样图不存在")
     return FileResponse(path, media_type="image/png", headers={"Cache-Control": "private, max-age=3600"})

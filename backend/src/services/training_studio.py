@@ -15,6 +15,7 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from uuid import uuid4
 
 from sqlalchemy import select, update
 
@@ -27,8 +28,11 @@ RECIPE = {"id": MODEL_ID, "trainer": "diffsynth", "modes": ("image", "edit")}
 TRAINER_REVISION = "4f67cdf053341ee19a1995b99f3edce76ec11d1c"
 TRAINER_SCRIPT = "examples/qwen_image_21/model_training/train.py"
 PREVIEW_SCRIPT = Path(__file__).with_name("training_preview.py")
+SAMPLE_SHEET_SCRIPT = Path(__file__).with_name("training_sample_sheet.py")
 ACTIVE = ("preparing", "running", "cancelling")
 ARTIFACT = re.compile(r"(?:step|epoch)-[0-9]+\.safetensors")
+# 样图文件名是前后端契约:底模 base-p{i}.png,LoRA {checkpoint 去掉扩展名}-p{i}.png
+SAMPLE_IMAGE = re.compile(r"^(?:base|(?:step|epoch)-[0-9]+)-p[0-3]\.png$")
 GPU_UUID = re.compile(r"GPU-[0-9a-fA-F-]{36}")
 MIN_FREE_MIB = 40 * 1024
 IDLE_VRAM_OVERHEAD_MIB = 2 * 1024
@@ -218,6 +222,29 @@ def preview_command(config: TrainingConfig, model: Path, output: Path, spec: dic
     return [str(config.trainer / ".venv/bin/python"), str(PREVIEW_SCRIPT), str(config_file)]
 
 
+def sample_images(spec: dict) -> list[str]:
+    """样图任务应产出的全部文件名:先各提示词的底模图,再逐个 checkpoint。"""
+    stems = ["base", *(name.removesuffix(".safetensors") for name in spec["checkpoints"])]
+    return [f"{stem}-p{index}.png" for stem in stems for index in range(len(spec["prompts"]))]
+
+
+def samples_command(config: TrainingConfig, model: Path, output: Path, spec: dict) -> list[str]:
+    assert config.trainer is not None
+    checkpoints = []
+    for name in spec["checkpoints"]:
+        path = config.data / "runs" / spec["source_run"] / name
+        if not ARTIFACT.fullmatch(name) or not path.is_file() or path.is_symlink():
+            raise ValueError("选定的 checkpoint 不存在")
+        checkpoints.append(str(path))
+    config_file = output / "samples.json"
+    config_file.write_text(json.dumps({
+        **{key: spec[key] for key in ("prompts", "seed", "size", "steps")},
+        "checkpoints": checkpoints, "edit_images": _edit_image_paths(config, spec), "output": str(output),
+        "processor": str(model / "processor"), "weights": weight_paths(model),
+    }, ensure_ascii=False), encoding="utf-8")
+    return [str(config.trainer / ".venv/bin/python"), str(SAMPLE_SHEET_SCRIPT), str(config_file)]
+
+
 def metadata_rows(spec: dict) -> list[dict]:
     """训练用 metadata.json 的行。没有 mode 键的快照是普通图片 run,行格式与一期逐字节一致。"""
     if spec.get("mode") == "edit":
@@ -260,6 +287,20 @@ def training_command(config: TrainingConfig, model: Path, dataset: Path, directo
     ]
 
 
+def artifact_order(name: str) -> tuple[bool, int]:
+    """step-* 在前、epoch-* 在后,各自按数字升序;字典序会把 step-1000 排到 step-500 前面。"""
+    return name.startswith("epoch"), int(re.search(r"[0-9]+", name)[0])
+
+
+def pick_checkpoints(artifacts: list[str], limit: int = 8) -> list[str]:
+    """从已排序的 checkpoint 里等距取至多 limit 个,必含首尾。"""
+    count = len(artifacts)
+    if count <= limit:
+        return list(artifacts)
+    indexes = dict.fromkeys(round(i * (count - 1) / (limit - 1)) for i in range(limit))
+    return [artifacts[index] for index in indexes]
+
+
 def run_metrics(directory: Path) -> dict:
     points = deque(maxlen=200)
     loss_file = directory / "loss.csv"
@@ -284,8 +325,9 @@ def run_metrics(directory: Path) -> dict:
         with log_file.open("rb") as stream:
             stream.seek(max(0, log_file.stat().st_size - 24_000))
             log = stream.read(24_000).decode(errors="replace").replace("\r", "\n")
-    artifacts = sorted(path.name for path in directory.glob("*.safetensors")
-                       if ARTIFACT.fullmatch(path.name) and path.is_file() and not path.is_symlink())
+    artifacts = sorted((path.name for path in directory.glob("*.safetensors")
+                        if ARTIFACT.fullmatch(path.name) and path.is_file() and not path.is_symlink()),
+                       key=artifact_order)
     return {"step": points[-1]["step"] if points else 0, "loss": list(points), "log": log, "artifacts": artifacts}
 
 
@@ -316,9 +358,45 @@ async def _update(run_id: str, values: dict, statuses: tuple[str, ...]) -> bool:
         return updated
 
 
+async def _enqueue_samples(config: TrainingConfig, run: TrainingRun) -> None:
+    """训练成功后把它的自动样图排进同一串行队列;沿用训练任务记下的 GPU 与模型路径。"""
+    check = await preflight(config)
+    if not check["can_queue"]:
+        raise ValueError("当前模型、训练环境、磁盘或专用 GPU 未就绪")
+    auto = run.spec["auto_samples"]
+    edit_images = []
+    if auto.get("group") is not None:
+        # 只认训练快照里的组,与手动预览一致;执行时 samples_command 再校验一次文件
+        sample = next((item for item in run.spec["samples"] if item["group"] == auto["group"]), None)
+        if sample is None:
+            raise ValueError("样本组不在该训练任务的快照里")
+        edit_images = [f"datasets/{run.dataset_id}/{name}" for name in sample["edit_files"]]
+    artifacts = run_metrics(config.data / "runs" / run.id)["artifacts"]
+    async with get_session_factory()() as session:
+        session.add(TrainingRun(id=uuid4().hex, dataset_id=run.dataset_id, name=f"{run.name[:105]} · 自动样图",
+                                status="queued", spec={
+            "kind": "samples", "source_run": run.id, "checkpoints": pick_checkpoints(artifacts),
+            **{key: auto[key] for key in ("prompts", "seed", "size", "steps")},
+            "edit_images": edit_images, "gpu": run.spec["gpu"], "model_path": run.spec["model_path"],
+            "recipe_revision": TRAINER_REVISION,
+        }))
+        await session.commit()
+
+
+async def _after_training(config: TrainingConfig, run: TrainingRun) -> None:
+    """入队失败只记在训练任务的 error 上,status 保持 completed。"""
+    try:
+        await _enqueue_samples(config, run)
+    except Exception as exc:
+        logger.exception("Failed to enqueue automatic samples for training run %s", run.id)
+        await _update(run.id, {"error": f"训练已完成;自动样图未能入队:{str(exc) or type(exc).__name__}"}, ("completed",))
+
+
 async def _execute(config: TrainingConfig, run: TrainingRun, lease: int) -> None:
     status, error = "failed", None
+    recorded = None
     process = None
+    kind = run.spec.get("kind", "training")
     try:
         check = await preflight(config)
         if not check["can_queue"] or check["gpu"]["uuid"] != run.spec["gpu"] or check["model_path"] != run.spec["model_path"]:
@@ -329,10 +407,11 @@ async def _execute(config: TrainingConfig, run: TrainingRun, lease: int) -> None
         dataset = config.data / "datasets" / run.dataset_id
         output = config.data / "runs" / run.id
         output.mkdir(parents=True, exist_ok=False)
-        preview = run.spec.get("kind") == "preview"
         model = Path(check["model_path"])
-        if preview:
+        if kind == "preview":
             command = preview_command(config, model, output, run.spec)
+        elif kind == "samples":
+            command = samples_command(config, model, output, run.spec)
         else:
             metadata = metadata_rows(run.spec)
             (output / "metadata.json").write_text(json.dumps(metadata, ensure_ascii=False), encoding="utf-8")
@@ -359,9 +438,12 @@ async def _execute(config: TrainingConfig, run: TrainingRun, lease: int) -> None
                 return
         if process.returncode != 0:
             raise ValueError(f"训练器退出，状态码 {process.returncode}。请查看日志。")
-        if preview:
+        if kind == "preview":
             if not all((output / name).is_file() for name in ("base.png", "lora.png")):
                 raise ValueError("训练器未生成完整的对比样图")
+        elif kind == "samples":
+            if not all((output / name).is_file() for name in sample_images(run.spec)):
+                raise ValueError("训练器未生成完整的样图")
         elif not run_metrics(output)["artifacts"]:
             raise ValueError("训练器未产出 checkpoint。请查看日志。")
         status = "completed"
@@ -375,8 +457,12 @@ async def _execute(config: TrainingConfig, run: TrainingRun, lease: int) -> None
     finally:
         if process is not None and process.returncode is None:
             await _stop(process)
-        if not await _update(run.id, {"status": status, "error": error, "finished_at": now()}, ("preparing", "running")):
+        if await _update(run.id, {"status": status, "error": error, "finished_at": now()}, ("preparing", "running")):
+            recorded = status
+        else:
             await _update(run.id, {"status": "cancelled", "finished_at": now()}, ("cancelling",))
+    if recorded == "completed" and kind == "training" and run.spec.get("auto_samples"):
+        await _after_training(config, run)
 
 
 async def training_worker(config: TrainingConfig) -> None:
