@@ -68,6 +68,7 @@ def render(pipe, stem: str, config: dict) -> None:
 
 
 def safe(pipe, stem: str, config: dict) -> None:
+    failed = False
     try:
         render(pipe, stem, config)
     except TrainingModeLost:
@@ -75,6 +76,9 @@ def safe(pipe, stem: str, config: dict) -> None:
     except Exception as exc:
         traceback.print_exc()
         print(f"[samples] {stem} failed: {str(exc) or type(exc).__name__}", flush=True)
+        failed = True
+    # 出了 except 块再释放:块内的 traceback 还引用着失败那次出图的张量,那时 empty_cache 还不回它们
+    if failed:
         _release_cuda_cache()
 
 

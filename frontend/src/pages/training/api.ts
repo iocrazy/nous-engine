@@ -1,5 +1,5 @@
 import { useEffect } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { apiFetch } from '../../api/client'
 
 export const ROOT = '/api/v1/training'
@@ -118,11 +118,23 @@ export function useRuns(enabled: boolean, refetchInterval: number | false = fals
   })
 }
 
-/** Keyed on the status too: the trainer writes its training_args.json only once the run starts. */
-export function useRunConfig(run: { id: string; status: string }, enabled: boolean) {
+/**
+ * Poll interval for a run's config: a training run writes its training_args.json only after it starts, so keep asking
+ * every 5 s while the run is active and the trainer's arguments are still missing; stop otherwise.
+ */
+export function configRefetchMs(run: { kind: string; status: string }, config: RunConfig | undefined): number | false {
+  return run.kind === 'training' && ACTIVE.includes(run.status) && !config?.arguments ? 5000 : false
+}
+
+/**
+ * Keyed on the status too, and polled while an active training run has no trainer arguments yet: the trainer writes its
+ * training_args.json only some time after the run turns `running`. The previous data stays shown while a new key loads.
+ */
+export function useRunConfig(run: { id: string; status: string; kind: string }, enabled: boolean) {
   return useQuery({
     queryKey: ['training', 'run-config', run.id, run.status], enabled,
     queryFn: ({ signal }) => apiFetch<RunConfig>(ROOT + `/runs/${run.id}/config`, { signal }),
-    staleTime: 30_000,
+    staleTime: 30_000, placeholderData: keepPreviousData,
+    refetchInterval: query => configRefetchMs(run, query.state.data),
   })
 }
