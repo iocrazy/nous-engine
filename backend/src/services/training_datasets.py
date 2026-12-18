@@ -355,6 +355,8 @@ async def caption_images(images: list[str], question: str, model: str) -> str:
     非 200 抛 httpx.HTTPStatusError(上游正文只进日志,由调用方决定对外怎么说)。"""
     settings = get_settings()
     content = [{"type": "image_url", "image_url": {"url": url}} for url in images]
+    if len(images) > 1:  # 告诉模型哪张是目标:输入在前、输出在最后
+        question = f"前 {len(images) - 1} 张是输入图,最后一张是输出图。{question}"
     content.append({"type": "text", "text": question})
     async with httpx.AsyncClient(proxy=None) as client:
         resp = await client.post(

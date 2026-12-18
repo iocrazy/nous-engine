@@ -38,6 +38,7 @@ def S(stem, slot, caption="", group_key=None):
 
 def test_derive_key():
     assert [g.derive_key(s) for s in ("1_end", "1_start_1", "7", "a_b_c")] == ["1", "1", "7", "a"]
+    assert [g.derive_key(s) for s in ("_a", "_")] == ["_a", "_"]  # 以 _ 开头不得推出空组键
 
 
 def test_build_groups_reports_every_problem():
@@ -264,6 +265,28 @@ async def test_edit_upload_rejects_duplicate_content_only_on_output(db_client, t
 
 
 @pytest.mark.asyncio
+async def test_same_name_in_different_slots_pairs(db_client, tmp_path, monkeypatch):
+    dataset_id = await edit_dataset(db_client, tmp_path, monkeypatch)
+    out = await add(db_client, dataset_id, "1.png", 0)
+    renamed = await add(db_client, dataset_id, "1.png", 1)
+    assert out["group_key"] is None and renamed["name"] == "1-2.png" and renamed["group_key"] == "1"
+    jpeg = io.BytesIO()
+    Image.new("RGB", (48, 48), "#654321").save(jpeg, format="JPEG")
+    await add(db_client, dataset_id, "2.png", 0)
+    other = await add(db_client, dataset_id, "2.jpg", 1, jpeg.getvalue())
+    assert other["name"] == "2-2.jpg" and other["group_key"] == "2"
+    groups = (await detail(db_client, dataset_id))["groups"]
+    assert [group["key"] for group in groups] == ["1", "2"]
+    for group in groups:
+        assert not any(p == "缺少输出" or p.startswith("输入 1 缺少") for p in group["problems"]), group
+    assert groups[0]["inputs"][0]["id"] == renamed["id"]
+    plain = (await db_client.post(BASE, json={"name": "普通"})).json()["id"]
+    await add(db_client, plain, "a.png", None)
+    clash = await add(db_client, plain, "a.png", None)
+    assert clash["name"] == "a-2.png" and clash["group_key"] is None
+
+
+@pytest.mark.asyncio
 async def test_dataset_returns_groups_with_problems(db_client, tmp_path, monkeypatch):
     dataset_id = await edit_dataset(db_client, tmp_path, monkeypatch)
     output = await add(db_client, dataset_id, "1_end.png", 0)
@@ -316,7 +339,7 @@ def caption_url(dataset_id, sample_id):
 
 
 @pytest.mark.asyncio
-async def test_edit_caption_sends_inputs_then_output(db_client, tmp_path, monkeypatch):
+async def test_edit_caption_sends_inputs_then_output(db_client, db_session, tmp_path, monkeypatch):
     dataset_id = await edit_dataset(db_client, tmp_path, monkeypatch)
     source = await add(db_client, dataset_id, "1_start_1.png", 1)
     output = await add(db_client, dataset_id, "1_end.png", 0)
@@ -333,6 +356,8 @@ async def test_edit_caption_sends_inputs_then_output(db_client, tmp_path, monkey
     saved = {s["id"]: s for s in (await detail(db_client, dataset_id))["samples"]}[output["id"]]
     assert saved["caption"] == "把背景换成雪地" and saved["caption_error"] is None
     plain_model.assert_not_awaited()
+    stored = await db_session.get(TrainingSample, output["id"])
+    assert stored.caption_instruction == "描述变化"  # 存的是用户的指令,不带输入/输出前缀
 
 
 @pytest.mark.asyncio
@@ -393,6 +418,23 @@ async def test_edit_caption_rejects_incomplete_group(db_client, tmp_path, monkey
 
 
 @pytest.mark.asyncio
+async def test_edit_caption_rejects_more_than_four_images(db_client, tmp_path, monkeypatch):
+    dataset_id = await edit_dataset(db_client, tmp_path, monkeypatch, ["a", "b", "c", "d"])
+    for slot in range(1, 5):
+        await add(db_client, dataset_id, f"1_{slot}.png", slot)
+    output = await add(db_client, dataset_id, "1_end.png", 0)
+    await caption_ready(monkeypatch)
+    model = AsyncMock(return_value="x")
+    monkeypatch.setattr(ds, "caption_images", model)
+    response = await db_client.post(caption_url(dataset_id, output["id"]), json={"instruction": "i"})
+    assert response.status_code == 422
+    assert response.json()["error"]["message"] == "视觉模型每次最多 4 张图,4 路输入的数据集不能自动反推"
+    model.assert_not_awaited()
+    saved = {s["id"]: s for s in (await detail(db_client, dataset_id))["samples"]}[output["id"]]
+    assert saved["caption_error"] is None
+
+
+@pytest.mark.asyncio
 async def test_edit_caption_upstream_error_is_recorded_not_leaked(db_client, tmp_path, monkeypatch):
     dataset_id = await edit_dataset(db_client, tmp_path, monkeypatch)
     await add(db_client, dataset_id, "1_start_1.png", 1)
@@ -424,9 +466,12 @@ async def test_caption_images_request_shape(monkeypatch):
     assert seen[0] == {"model": "vl", "messages": [{"role": "user", "content": [
         {"type": "image_url", "image_url": {"url": "data:a"}},
         {"type": "image_url", "image_url": {"url": "data:b"}},
-        {"type": "text", "text": "说说变化"}]}]}
+        {"type": "text", "text": "前 1 张是输入图,最后一张是输出图。说说变化"}]}]}
     with pytest.raises(httpx.HTTPStatusError):
         await ds.caption_images(["data:a"], "q", "vl")
+    assert seen[1]["messages"][0]["content"][-1] == {"type": "text", "text": "q"}  # 单图不加前缀
+    assert await ds.caption_images(["data:a", "data:b", "data:c"], "q", "vl") == "变化"
+    assert seen[2]["messages"][0]["content"][-1]["text"] == "前 2 张是输入图,最后一张是输出图。q"
 
 
 async def export(client, dataset_id) -> zipfile.ZipFile:
@@ -735,6 +780,27 @@ async def test_edit_preview_from_snapshot_group(db_client, db_session, tmp_path,
 
 
 @pytest.mark.asyncio
+async def test_retry_preview_keeps_training_source(db_client, db_session, tmp_path, monkeypatch):
+    config, run_id, in1, in2 = await completed_edit_run(db_client, db_session, tmp_path, monkeypatch)
+    response = await db_client.post(f"{RUNS}/{run_id}/preview", json=preview_body(group="1"))
+    preview_id = response.json()["id"]
+    await db_session.execute(update(TrainingRun).where(TrainingRun.id == preview_id).values(status="failed"))
+    await db_session.commit()
+    retried = await db_client.post(f"{RUNS}/{preview_id}/retry")
+    assert retried.status_code == 202, retried.text
+    db_session.expire_all()
+    original = (await db_session.get(TrainingRun, preview_id)).spec
+    spec = (await db_session.get(TrainingRun, retried.json()["id"])).spec
+    assert spec["kind"] == "preview" and spec["source_run"] == run_id
+    assert spec["edit_images"] == original["edit_images"] and len(spec["edit_images"]) == 2
+    # 训练任务的重试照旧:source_run 指向被重试的那条
+    await db_session.execute(update(TrainingRun).where(TrainingRun.id == run_id).values(status="failed"))
+    await db_session.commit()
+    again = await db_client.post(f"{RUNS}/{run_id}/retry")
+    assert (await db_session.get(TrainingRun, again.json()["id"])).spec["source_run"] == run_id
+
+
+@pytest.mark.asyncio
 async def test_edit_preview_unknown_group_is_422(db_client, db_session, tmp_path, monkeypatch):
     _, run_id, *_ = await completed_edit_run(db_client, db_session, tmp_path, monkeypatch)
     response = await db_client.post(f"{RUNS}/{run_id}/preview", json=preview_body(group="2"))
@@ -931,10 +997,10 @@ def test_preview_script_passes_edit_images_to_both_calls(tmp_path, monkeypatch):
                          "safetensors": ModuleType("safetensors"), "safetensors.torch": safetensors_torch}.items():
         monkeypatch.setitem(sys.modules, name, module)
     monkeypatch.setattr(training_preview, "validate_lora_targets", lambda *_args: 1)
-    images = []
-    for index in range(2):
+    images, sizes = [], [(40, 48), (64, 36)]
+    for index, (size, mode) in enumerate(zip(sizes, ("RGBA", "RGB"))):
         path = tmp_path / f"{index}.png"
-        path.write_bytes(fresh_png())
+        Image.new(mode, size, "#336699").save(path)
         images.append(str(path))
     base = {"output": str(tmp_path), "weights": [], "processor": "p", "checkpoint": "c",
             "prompt": "改", "seed": 1, "size": 512, "steps": 5}
@@ -951,4 +1017,7 @@ def test_preview_script_passes_edit_images_to_both_calls(tmp_path, monkeypatch):
             assert first == ("改", expected)
         else:
             assert set(first[1]) == {*expected, "edit_image"}
-            assert [image.filename for image in first[1]["edit_image"]] == images
+            passed = first[1]["edit_image"]
+            assert passed is second[1]["edit_image"]
+            assert [image.mode for image in passed] == ["RGB", "RGB"]  # RGBA 输入也转成 RGB
+            assert [image.size for image in passed] == sizes

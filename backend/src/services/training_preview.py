@@ -56,7 +56,7 @@ def main() -> None:
         "height": config["size"],
         "num_inference_steps": config["steps"],
     }
-    edit_images = [Image.open(path) for path in config["edit_images"]]
+    edit_images = [Image.open(path).convert("RGB") for path in config["edit_images"]]
     if edit_images:
         arguments["edit_image"] = edit_images
     pipe(config["prompt"], **arguments).save(output / "base.png")

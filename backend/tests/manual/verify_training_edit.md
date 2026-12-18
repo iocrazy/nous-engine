@@ -29,9 +29,8 @@ nvidia-smi --query-gpu=index,uuid,name,memory.used,memory.total --format=csv    
 1. 「数据集」→ 新建,模式选「编辑」;添加 2 个输入分类。
 2. 准备 6 组:`1_end.png` / `1_start_1.jpg` / `1_start_2.png` … `6_*`;用「导入文件夹」(子目录
    `output/`、`input_1/`、`input_2/`)或各列头上传;输出图都写上编辑指令(可用「AI 反推」)。
-3. 确认 6 组都没有红色标记,全选 →「训练数据集 →」→「发起训练」标题为「Qwen-Image-2.1 · 编辑 LoRA」,
-   6 行「输入 1 输入 2 → 目标」,「预计 6 步」(训练轮数 1、重复 1)。
-4. 训练轮数改 1,开始训练。另开终端记显存峰值:
+3. 确认 6 组都没有红色标记,全选 →「训练数据集 →」→「发起训练」,在「高级参数」里把训练轮数改 1(重复保持 1)。
+4. 确认表单标题为「Qwen-Image-2.1 · 编辑 LoRA」,6 行「输入 1 输入 2 → 目标」,「预计 6 步」;开始训练。另开终端记显存峰值:
 
    ```bash
    nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -i "$NOUS_TRAINING_GPU_UUID" -lms 1000 \
@@ -47,6 +46,7 @@ nvidia-smi --query-gpu=index,uuid,name,memory.used,memory.total --format=csv    
 | 记录项 | 结果 |
 | --- | --- |
 | 训练器接受列表形式的 `edit_image`(无报错、`$DATA/runs/<run_id>/` 下产出 `epoch-*.safetensors`) | |
+| 训练器把列表里的各个 `edit_image` 路径按数据集目录(`--dataset_base_path`)解析(日志里没有找不到文件的报错;如能看到实际打开的路径,记下来) | |
 | 显存峰值(MiB) | |
 | 耗时(开始于 → 完成,训练记录里看) | |
 | 训练记录任务行的徽标显示「编辑」 | |
@@ -104,4 +104,21 @@ ls -l "$NOUS_TRAINING_LORA_ROOT/qwen2.1/<名字>.safetensors"
 | 上传成功(得到 token,界面列出文件名) | |
 | 预览任务完成、两图生成(失败则贴 `$DATA/runs/<预览 run_id>/train.log` 里的错误) | |
 | 透明区域在输出里的表现(黑底 / 白底 / 异常) | |
+| 备注 | |
+
+## 6. 重试失败的预览
+
+步骤:找一个失败(或已取消)的预览任务 —— 第 5 项失败的那条,或在第 2 项的任务上发起一次预览、排队时「取消训练」。
+在「训练记录」选中它 →「使用原快照重试」→ 等新任务结束。
+
+```bash
+curl -s --noproxy '*' -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8000/api/v1/training/runs/<新预览 run_id> \
+  | python3 -c 'import json,sys; r=json.load(sys.stdin); print(r["status"], r["source_run"], r.get("error"))'
+```
+
+| 记录项 | 结果 |
+| --- | --- |
+| 重试得到的新预览任务跑完(状态 completed,底模与 LoRA 两图可打开;失败则贴错误) | |
+| 新任务的 `source_run` 是原训练任务的 id(不是被重试的那条预览) | |
+| 编辑预览重试后用的仍是原来的输入图(肉眼对照) | |
 | 备注 | |

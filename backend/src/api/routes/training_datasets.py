@@ -278,12 +278,17 @@ async def upload_sample(
     if len(existing) >= MAX_SAMPLES:
         raise HTTPException(409, "单个数据集最多存放 2000 张图")
     sample_id = uuid4().hex
-    name = ds.unique_name({row.stem for row in existing}, Path(file.filename or "image").name[:255])
+    wanted = Path(file.filename or "image").name[:255][:ds.NAME_LIMIT]
+    name = ds.unique_name({row.stem for row in existing}, wanted)
+    group_key = None
+    if slot_number is not None and name != wanted:
+        # 编辑数据集里各分类常用同一个文件名(output/1.png 与 input_1/1.png):改名后的那张仍按原名归组
+        group_key = tg.derive_key(ds.split_name(wanted)[0]) or None
     row = TrainingSample(
         id=sample_id, dataset_id=dataset_id, position=max((r.position for r in existing), default=-1) + 1,
         name=name, stem=ds.split_name(name)[0], file=f"{sample_id}.{suffix}", caption=caption.strip(),
         origin=origin, type=media_type, width=width, height=height, size=len(content),
-        sha256=digest, folder_id=folder_id or None, slot=slot_number,
+        sha256=digest, folder_id=folder_id or None, slot=slot_number, group_key=group_key,
     )
     target = data_root / "datasets" / dataset_id / row.file
 
@@ -397,7 +402,10 @@ async def _edit_caption_files(session: AsyncSession, data: TrainingDataset, samp
     problems = [p for p in group.problems if p.startswith("输入 ")]
     if problems:
         raise HTTPException(422, "该组输入不完整")
-    return [item["file"] for item in group.inputs] + [sample.file]
+    files = [item["file"] for item in group.inputs] + [sample.file]
+    if len(files) > 4:  # 不是模型失败,不记 caption_error
+        raise HTTPException(422, "视觉模型每次最多 4 张图,4 路输入的数据集不能自动反推")
+    return files
 
 
 async def _record_caption_failure(session: AsyncSession, dataset_id: str, sample_id: str, message: str) -> None:

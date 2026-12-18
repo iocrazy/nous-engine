@@ -16,7 +16,7 @@ class Group:
 
 
 def derive_key(stem: str) -> str:
-    return stem.split("_", 1)[0]
+    return stem.split("_", 1)[0] or stem  # 以 _ 开头时不推出空组键
 
 
 def build_groups(samples: list[dict], slot_count: int) -> list[Group]:

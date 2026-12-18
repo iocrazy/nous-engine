@@ -245,7 +245,10 @@ async def retry_run(run_id: str, session: AsyncSession = Depends(get_async_sessi
     run = await _run(session, run_id)
     if run.status not in ("failed", "interrupted", "cancelled"):
         raise HTTPException(409, "只能重试未完成的训练")
-    return await _enqueue(session, run.dataset_id, run.name, {**run.spec, "source_run": run.id})
+    spec = dict(run.spec)
+    if spec.get("kind") != "preview":  # 预览的 source_run 是它的训练任务,重试要沿用,不能换成预览自己
+        spec["source_run"] = run.id
+    return await _enqueue(session, run.dataset_id, run.name, spec)
 
 
 @router.get("/runs/{run_id}/artifacts/{name}")
