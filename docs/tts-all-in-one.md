@@ -22,8 +22,19 @@ curl --noproxy '*' -sS "${auth[@]}" -X POST "$BASE/api/v1/engines/fishaudio_dram
 加载前 GPU 1 要有约 44 GiB 空闲:ComfyUI 在出图、或同卡的 WeMM-Video(38 GiB,闲置 10 分钟自动卸载)在载时加载会失败;
 反过来 Drama 3 在载时,调用方唤醒 WeMM-Video 会拿到 503。
 
-**服务不会自己加载模型。** Drama 3 闲置 1 小时自动卸载;卸载后提交的任务立刻失败,错误以
-`model_not_ready` 开头。这是有意的:它和 ComfyUI 共用 GPU 1,基本二选一,什么时候让谁用是人的决定。
+**两条加载路径,服务按现状选:**
+
+1. 引擎里已经加载了 Drama 3 → 直接用它(独占 43 GiB,期间 ComfyUI 基本不能出图;闲置 1 小时自动卸载)。
+2. 引擎里没加载、ComfyUI 里装了它的节点 → 请求交给 ComfyUI(见 `docs/drama3-in-comfyui.md`)。第一次约 30 秒,
+   之后和出图排同一条队;出图要显存时 ComfyUI 让它让位,下一条语音再把它加载回来。
+3. 两边都没有 → 任务立刻失败,错误以 `model_not_ready` 开头。
+
+**服务不会替人加载引擎里那一份** —— 那是独占一张卡的决定,只能由人在模型页上做。返回里的 `backend`
+(`engine` / `comfyui`)说明这一条走的是哪条路。两条路出的音频不一样:同一个种子在两边得到不同的结果,各自可复现。
+经 ComfyUI 时不给种子就随机抽一个。
+
+ComfyUI 托管着模型时再去模型页加载引擎那一份,要先让 ComfyUI 释放显存(`POST /api/v1/comfy/free?idle_only=true`),
+否则两份装不下同一张卡。
 
 ## 调用
 

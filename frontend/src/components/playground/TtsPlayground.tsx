@@ -4,7 +4,7 @@ import { useComfyHealth } from '../../api/comfyTemplates'
 import { useEngines, useLoadEngine, useUnloadEngine } from '../../api/engines'
 import {
   MAX_CLIPS_PER_VOICE, clipAudioUrl, useDeleteClip, useDeleteVoice, useSaveClip, useVoiceLibrary,
-  type LibraryVoice,
+  type LibraryVoice, useTtsComfyHosting,
 } from '../../api/voiceLibrary'
 import {
   ADVANCED_DEFAULTS, DEFAULT_SAMPLING, MAX_SPEAKERS, MAX_TEXT_CHARS, buildInputs, parseScript, previewRequest, requestText,
@@ -64,10 +64,14 @@ function ModelPanel({ model, models, onModel }: {
   const comfy = useComfyHealth()
   const load = useLoadEngine()
   const unload = useUnloadEngine()
+  const hosting = useTtsComfyHosting()
   const engine = engines.data?.find(e => e.name === model)
   const status = engine?.status ?? (engines.isLoading ? undefined : 'unloaded')
   const rendering = !!comfy.data?.running_render || (comfy.data?.queue_depth ?? 0) > 0
+  // 引擎里没有这份模型、而 ComfyUI 里装了它的节点:请求交给 ComfyUI,不需要先加载。
+  const hosted = !!hosting.data?.[model] && (status === 'unloaded' || status === 'failed')
   const label = status === 'loaded' ? '已加载' : status === 'loading' ? '加载中…'
+    : hosted ? '由 ComfyUI 托管'
     : status === 'failed' ? '加载失败' : status === 'unloaded' ? '未加载' : '查询中…'
   return (
     <section className="tts-block" aria-label="模型">
@@ -79,7 +83,7 @@ function ModelPanel({ model, models, onModel }: {
       )}
       <div className="tts-model">
         <strong>{MODEL_INFO[model]?.label ?? model}</strong>
-        <span className="tts-badge" data-state={status ?? 'unknown'}>{label}</span>
+        <span className="tts-badge" data-state={hosted ? 'hosted' : status ?? 'unknown'}>{label}</span>
         <small>{MODEL_INFO[model]?.note}</small>
       </div>
       {status === 'loaded' ? (
@@ -87,12 +91,16 @@ function ModelPanel({ model, models, onModel }: {
       ) : (
         <button type="button" className="tts-primary"
           disabled={status !== 'unloaded' && status !== 'failed' || rendering || load.isPending}
-          onClick={() => load.mutate(model)}>加载模型</button>
+          onClick={() => load.mutate(model)}>{hosted ? '改由引擎加载' : '加载模型'}</button>
       )}
       {status !== 'loaded' && (
         <p className="tts-hint" role="status">
           {rendering
-            ? 'ComfyUI 正在出图。这个模型和它共用 GPU 1,等它空下来再加载。'
+            ? hosted
+              ? 'ComfyUI 正在出图,语音请求排在它后面。'
+              : 'ComfyUI 正在出图。这个模型和它共用 GPU 1,等它空下来再加载。'
+            : hosted
+              ? '请求交给 ComfyUI:第一次约 30 秒,之后和出图排同一条队,出图要显存时它自动让位。也可以改由引擎加载一份独占的(约 43 GiB,期间 ComfyUI 基本不能出图)。'
             : '加载约 40 秒。加载后 GPU 1 只剩 2–6 GiB,ComfyUI 暂时不能出图;闲置 1 小时自动卸载。'}
         </p>
       )}
@@ -197,7 +205,9 @@ export default function TtsPlayground({ serviceName, models, running, onRun, act
     setDraft(d => ({ ...d, lines: d.lines.map((l, j) => j === i ? { ...l, ...patch } : l) }))
 
   const { inputs, problems } = buildInputs(draft)
+  const hosting = useTtsComfyHosting()
   const loaded = engines.data?.find(e => e.name === draft.model)?.status === 'loaded'
+    || !!hosting.data?.[draft.model]
   const mode = MODES.find(m => m.id === draft.mode) ?? MODES[0]
   const chars = requestText(draft).length
 

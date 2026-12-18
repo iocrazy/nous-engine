@@ -211,6 +211,84 @@ async def _prune_omitted(graph: dict, omitted: dict[str, str], template_id) -> d
     return result.graph
 
 
+async def render_serialized(client, graph: dict, task_id) -> tuple[dict, set[str]]:
+    """把一张图交给 ComfyUI 并等它跑完,全程占着渲染信号量。返回 `(history, 执行过的节点 id)`。
+
+    所有经后端进 ComfyUI 的任务都从这里走(模板渲染、`tts_suite` 的 ComfyUI 路径),
+    串行化、可中断等待、`running_render` 才对它们都成立。
+    """
+    # 渲染期间的取消探测(2026-09-03 事故):`/interrupt` 只在 ComfyUI 的节点边界
+    # 生效,卡在某个节点内部(比如等一个连接已 CLOSE_WAIT 的 HF 下载)时救不回来,
+    # 于是 wait() 会一直等到 NOUS_COMFY_TIMEOUT(默认 4 小时)、全程占着 `_SEM`。
+    # 让 wait 自己按低频(默认每 10s)复查 DB 状态,cancelled 就立刻抛错退出、
+    # 释放信号量。抛出的 ComfyError 一路冒到 workflow_runner 的 except 分支,那里
+    # 先 `SELECT … FOR UPDATE` 重读状态,已是 cancelled 就不覆盖成 failed
+    # (honor-cancelled,见 workflow_runner.py)—— 终态仍是 canceled。
+    should_abort = None
+    if task_id is not None:
+        async def should_abort() -> bool:
+            return await _task_is_cancelled(task_id)
+
+    global _running_task_id, _running_since, _running_progress
+    async with _SEM:
+        _running_task_id = task_id
+        _running_since = time.monotonic()
+        _running_progress = None
+        tracker = notifier = None
+        observed_nodes: set[str] = set()
+
+        async def publish_progress(owner: int) -> None:
+            sent = None
+            while (pending := _running_progress) is not None and pending != sent:
+                await ws_manager.broadcast_task_progress(owner, {"comfy": pending})
+                sent = pending
+
+        def track(event: dict) -> None:
+            global _running_progress
+            nonlocal notifier
+            node_id = event.get("node")
+            if node_id is not None:
+                observed_nodes.add(str(node_id))
+            node = graph.get(node_id, {})
+            title = (node.get("_meta") or {}).get("title") or node.get("class_type")
+            progress = {**event, **({"label": title} if title else {})}
+            if progress == _running_progress:
+                return
+            _running_progress = progress
+            if task_id is not None and (notifier is None or notifier.done()):
+                notifier = asyncio.create_task(publish_progress(int(task_id)))
+
+        try:
+            # cancel-race 复查(C1):本任务可能在排队等信号量期间被取消
+            # ——真正 submit 给 ComfyUI 前再查一次 DB,取消了就不渲染。
+            if task_id is not None and await _task_is_cancelled(task_id):
+                raise ComfyError("任务已取消,渲染跳过")
+            track({"phase": "submitting"})
+            prompt_id = await client.submit(graph)
+            track({"phase": "queued"})
+            watch = getattr(client, "watch_progress", None)
+            if task_id is not None and watch is not None:
+                tracker = asyncio.create_task(watch(prompt_id, track))
+            timeout_s = float(os.getenv("NOUS_COMFY_TIMEOUT", "14400"))
+            history = await client.wait(
+                prompt_id, timeout_s=timeout_s, should_abort=should_abort)
+        finally:
+            try:
+                if tracker is not None:
+                    tracker.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await tracker
+                if notifier is not None:
+                    notifier.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await notifier
+            finally:
+                _running_task_id = None
+                _running_since = None
+                _running_progress = None
+        return history, observed_nodes
+
+
 @register("comfyui_workflow")
 class ComfyUIWorkflowNode:
     """Bridge node: patch exposed params into the ComfyUI graph, run it on
@@ -304,75 +382,7 @@ class ComfyUIWorkflowNode:
                     template_id, key, node_id,
                 )
 
-        # 渲染期间的取消探测(2026-09-03 事故):`/interrupt` 只在 ComfyUI 的节点边界
-        # 生效,卡在某个节点内部(比如等一个连接已 CLOSE_WAIT 的 HF 下载)时救不回来,
-        # 于是 wait() 会一直等到 NOUS_COMFY_TIMEOUT(默认 4 小时)、全程占着 `_SEM`。
-        # 让 wait 自己按低频(默认每 10s)复查 DB 状态,cancelled 就立刻抛错退出、
-        # 释放信号量。抛出的 ComfyError 一路冒到 workflow_runner 的 except 分支,那里
-        # 先 `SELECT … FOR UPDATE` 重读状态,已是 cancelled 就不覆盖成 failed
-        # (honor-cancelled,见 workflow_runner.py)—— 终态仍是 canceled。
-        should_abort = None
-        if task_id is not None:
-            async def should_abort() -> bool:
-                return await _task_is_cancelled(task_id)
-
-        global _running_task_id, _running_since, _running_progress
-        async with _SEM:
-            _running_task_id = task_id
-            _running_since = time.monotonic()
-            _running_progress = None
-            tracker = notifier = None
-            observed_nodes: set[str] = set()
-
-            async def publish_progress(owner: int) -> None:
-                sent = None
-                while (pending := _running_progress) is not None and pending != sent:
-                    await ws_manager.broadcast_task_progress(owner, {"comfy": pending})
-                    sent = pending
-
-            def track(event: dict) -> None:
-                global _running_progress
-                nonlocal notifier
-                node_id = event.get("node")
-                if node_id is not None:
-                    observed_nodes.add(str(node_id))
-                node = graph.get(node_id, {})
-                title = (node.get("_meta") or {}).get("title") or node.get("class_type")
-                progress = {**event, **({"label": title} if title else {})}
-                if progress == _running_progress:
-                    return
-                _running_progress = progress
-                if task_id is not None and (notifier is None or notifier.done()):
-                    notifier = asyncio.create_task(publish_progress(int(task_id)))
-
-            try:
-                # cancel-race 复查(C1):本任务可能在排队等信号量期间被取消
-                # ——真正 submit 给 ComfyUI 前再查一次 DB,取消了就不渲染。
-                if task_id is not None and await _task_is_cancelled(task_id):
-                    raise ComfyError("任务已取消,渲染跳过")
-                track({"phase": "submitting"})
-                prompt_id = await client.submit(graph)
-                track({"phase": "queued"})
-                watch = getattr(client, "watch_progress", None)
-                if task_id is not None and watch is not None:
-                    tracker = asyncio.create_task(watch(prompt_id, track))
-                timeout_s = float(os.getenv("NOUS_COMFY_TIMEOUT", "14400"))
-                history = await client.wait(
-                    prompt_id, timeout_s=timeout_s, should_abort=should_abort)
-            finally:
-                try:
-                    if tracker is not None:
-                        tracker.cancel()
-                        with suppress(asyncio.CancelledError):
-                            await tracker
-                    if notifier is not None:
-                        notifier.cancel()
-                        with suppress(asyncio.CancelledError):
-                            await notifier
-                finally:
-                    _running_task_id = None
-                    _running_since = None
-                    _running_progress = None
+        history, observed_nodes = await render_serialized(client, graph, task_id)
 
         if task_id is not None:
             try:
