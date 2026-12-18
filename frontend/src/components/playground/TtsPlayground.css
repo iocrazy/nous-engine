@@ -77,3 +77,9 @@
   .tts-line select { grid-column: 1 / -1; }
 }
 .tts-playground input[type='file'] { color: var(--muted); font-size: 11px; }
+.tts-advanced { display: grid; gap: 6px; color: var(--muted); }
+.tts-advanced[open] summary { margin-bottom: 6px; }
+.tts-advanced summary { cursor: pointer; color: var(--text); }
+.tts-advanced label { display: grid; gap: 3px; margin-top: 6px; }
+.tts-advanced label.tts-check { display: flex; align-items: center; gap: 6px; color: var(--text); }
+.tts-advanced input:disabled { opacity: 0.5; }

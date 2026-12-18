@@ -72,6 +72,26 @@ def _number(data: dict, key: str, low: float, high: float) -> float | None:
     return float(value)
 
 
+def _integer(data: dict, key: str, low: int, high: int) -> int | None:
+    value = data.get(key)
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise SuiteInputError(f"{key}: 需要整数")
+    if not low <= value <= high:
+        raise SuiteInputError(f"{key}: 取值范围 {low}–{high}")
+    return value
+
+
+def _flag(data: dict, key: str) -> bool | None:
+    value = data.get(key)
+    if value is None or value == "":
+        return None
+    if not isinstance(value, bool):
+        raise SuiteInputError(f"{key}: 需要 true 或 false")
+    return value
+
+
 def parse_request(data: dict) -> SuiteRequest:
     """节点收到的入参 → 校验过的请求。不合法抛 SuiteInputError。"""
     mode = _clean(data.get("mode")) or MODE_READ
@@ -136,6 +156,14 @@ def parse_request(data: dict) -> SuiteRequest:
     top_p = _number(data, "top_p", 0.1, 1.0)
     if top_p is not None:
         sampling["top_p"] = top_p
+    # top_k 下限是 1:0 在服务端表示「不设上限」,只有启动时开了参考音采样才合法,否则是 400。
+    for key, low, high in (("top_k", 1, 200), ("max_new_tokens", 64, 2048)):
+        number = _integer(data, key, low, high)
+        if number is not None:
+            sampling[key] = number
+    # 服务端还收 chunk_length 和 normalize,但 2026-12-18 真机对比它们对 Drama 3 的输出逐字节无影响,不开放。
+    if _flag(data, "single_chunk"):
+        sampling["single_chunk"] = True
     seed = data.get("seed")
     if seed is not None and seed != "":
         if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
@@ -206,6 +234,9 @@ def exposed_inputs() -> list[dict]:
         _input("temperature", "温度", "number", default=0.7, min=0.1, max=1.0, step=0.05),
         _input("top_p", "Top P", "number", default=0.7, min=0.1, max=1.0, step=0.05),
         _input("seed", "随机种子", "integer", min=0),
+        _input("top_k", "Top K(留空 = 30)", "integer", min=1, max=200),
+        _input("max_new_tokens", "每块最多生成的帧数(留空 = 模型默认;太小会把音频截断)", "integer", min=64, max=2048),
+        _input("single_chunk", "整段一次生成(不切块,语气更连贯,文本长时更占显存)", "boolean"),
     ]
 
 

@@ -162,3 +162,34 @@ def test_a_float_wav_clip_is_accepted_and_an_overlong_one_is_refused():
     assert check_clip("a.wav", _riff(3, 24000, 32, 3.5), "稿")[1] == pytest.approx(3.5)
     with pytest.raises(VoiceLibraryError, match="最长"):
         check_clip("a.wav", _riff(3, 8000, 32, 61.0), "稿")
+
+
+def test_advanced_options_reach_the_model_only_when_set():
+    plain = ts.parse_request({"text": "你好"})
+    assert ts.build_fish_payload(plain, {}) == {"text": "你好", "format": "wav"}
+
+    req = ts.parse_request({"text": "你好", "top_k": 50, "max_new_tokens": 512, "single_chunk": False})
+    assert req.sampling == {"top_k": 50, "max_new_tokens": 512}
+
+    req = ts.parse_request({"text": "你好", "single_chunk": True})
+    assert req.sampling == {"single_chunk": True}
+    assert ts.build_fish_payload(req, {})["single_chunk"] is True
+
+
+@pytest.mark.parametrize("patch, needle", [
+    ({"top_k": 0}, "top_k"), ({"top_k": 201}, "top_k"), ({"top_k": 1.5}, "top_k"), ({"top_k": True}, "top_k"),
+    ({"max_new_tokens": 10}, "max_new_tokens"), ({"max_new_tokens": 4096}, "max_new_tokens"),
+    ({"max_new_tokens": "512"}, "max_new_tokens"), ({"single_chunk": "yes"}, "single_chunk"),
+])
+def test_advanced_options_out_of_range_or_of_the_wrong_type_are_refused(patch, needle):
+    with pytest.raises(ts.SuiteInputError, match=needle):
+        ts.parse_request({"text": "你好", **patch})
+
+
+def test_the_contract_declares_the_options_that_change_the_audio_and_no_others():
+    declared = {i["key"]: i for i in ts.exposed_inputs()}
+    assert {"top_k", "max_new_tokens", "single_chunk"} <= set(declared)
+    assert declared["top_k"]["constraints"] == {"min": 1, "max": 200}
+    assert declared["single_chunk"]["type"] == "boolean"
+    # 真机对比过:这两个对 Drama 3 的输出没有影响,不给调用方一个没用的开关。
+    assert not {"chunk_length", "normalize"} & set(declared)
