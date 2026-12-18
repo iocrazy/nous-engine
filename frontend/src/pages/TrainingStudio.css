@@ -94,3 +94,12 @@
 
 .training-resolution, .training-samples { display: grid; gap: .5rem; border: 1px solid var(--border); border-radius: 6px; padding: .65rem; margin: .65rem 0 0; }
 .training-resolution legend { padding: 0 .35rem; }
+.training-samples-scroll { overflow-x: auto; }
+.training-samples-grid table { border-collapse: collapse; }
+.training-samples-grid th, .training-samples-grid td { padding: .25rem; vertical-align: top; text-align: left; font-weight: normal; }
+.training-samples-grid thead th { font-weight: 600; white-space: nowrap; }
+.training-samples-grid tbody th { max-width: 14rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.training-samples-grid td img { display: block; width: 120px; height: 120px; object-fit: cover; border-radius: 4px; }
+.training-samples-grid td button { padding: 0; border: 0; background: none; cursor: pointer; }
+.training-samples-empty { display: grid; place-items: center; width: 120px; height: 120px; border: 1px dashed var(--border); border-radius: 4px; color: var(--text-muted, inherit); }
+.training-notice { color: var(--text-muted, inherit); }

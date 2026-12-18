@@ -38,3 +38,9 @@ describe('runModeBadge', () => {
     expect(runModeBadge(run('p2', { kind: 'preview', source_run: 'gone' }), runs)).toBeNull()
   })
 })
+
+describe('runModeBadge for sample runs', () => {
+  it('marks a samples run 样图', () => {
+    expect(runModeBadge(run('s1', { kind: 'samples', source_run: 't1' }), [])).toBe('样图')
+  })
+})

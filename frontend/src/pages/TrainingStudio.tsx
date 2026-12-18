@@ -5,6 +5,7 @@ import ModelsTab from './training/ModelsTab'
 import PreviewTab from './training/PreviewTab'
 import RunsTab from './training/RunsTab'
 import { TABS, type Tab } from './training/api'
+import type { SamplePair } from './training/samples'
 import { orderPickedForLaunch } from './training/dataset/selection'
 import './TrainingStudio.css'
 
@@ -18,6 +19,16 @@ export default function TrainingStudio() {
   const [jobId, setJobId] = useState('')
   const [status, setStatus] = useState('')
   const [divider, setDivider] = useState(50)
+  // A sample-grid cell opened for comparison; any other job pick drops it.
+  const [pair, setPair] = useState<SamplePair | null>(null)
+  const pickJob = () => { setDivider(50); setPair(null) }
+  const openSample = (next: SamplePair) => {
+    setDivider(50)
+    setPair(next)
+    setJobId(next.source)
+    setStatus('')
+    setTab('效果预览')
+  }
   const [errors, setErrors] = useState<Partial<Record<Tab, Error | null>>>({})
   // One stable reporter per tab so every tab can stay mounted and its error survives tab switches.
   const report = useMemo(() => Object.fromEntries(TABS.map(name => [
@@ -50,12 +61,12 @@ export default function TrainingStudio() {
       </div>
       <div hidden={hide('训练记录')}>
         <RunsTab active={tab === '训练记录'} viewing={viewing} jobId={jobId} setJobId={setJobId} setTab={setTab}
-          setStatus={setStatus} onPick={() => setDivider(50)} onError={report['训练记录']} />
+          setStatus={setStatus} onPick={pickJob} onOpenSample={openSample} onError={report['训练记录']} />
       </div>
       <div hidden={hide('效果预览')}>
         <PreviewTab active={tab === '效果预览'} viewing={viewing} jobId={jobId} setJobId={setJobId}
           setStatus={setStatus} divider={divider} setDivider={setDivider}
-          onPick={() => setDivider(50)} onError={report['效果预览']} />
+          pair={pair} onPick={pickJob} onError={report['效果预览']} />
       </div>
     </main>
   )

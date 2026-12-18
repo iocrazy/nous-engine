@@ -9,6 +9,7 @@ import {
   emptyInput, previewBlockReason, previewBody, syncInput, uploadCountError, withGroup, withUpload, withUploadError,
 } from './previewInput'
 import { sourceMode } from './runMode'
+import { checkpointLabel, sampleName, type SamplePair } from './samples'
 
 type Props = {
   active: boolean
@@ -17,17 +18,24 @@ type Props = {
   setJobId: (id: string) => void
   setStatus: (status: string) => void
   divider: number
+  pair: SamplePair | null
   setDivider: (value: number) => void
   onPick: () => void
   onError: (error: Error | null) => void
 }
 
-export default function PreviewTab({ active, viewing, jobId, setJobId, setStatus, divider, setDivider, onPick, onError }: Props) {
+export default function PreviewTab({ active, viewing, jobId, setJobId, setStatus, divider, setDivider, pair, onPick, onError }: Props) {
   const client = useQueryClient()
   const [checkpoint, setCheckpoint] = useState('')
   const [previewPrompt, setPreviewPrompt] = useState('')
   const [seed, setSeed] = useState(42)
   const [filename, setFilename] = useState('')
+  // Opening a sample-grid cell preselects its checkpoint; adjusted during render so it applies once per pair.
+  const [seenPair, setSeenPair] = useState(pair)
+  if (pair !== seenPair) {
+    setSeenPair(pair)
+    if (pair) setCheckpoint(pair.checkpoint)
+  }
   const [rawInput, setInput] = useState(() => emptyInput(jobId))
   // Selecting another run drops the chosen group / uploaded token (also one that arrives late for the old run).
   const input = syncInput(rawInput, jobId)
@@ -108,6 +116,19 @@ export default function PreviewTab({ active, viewing, jobId, setJobId, setStatus
               </>
             ) : (
               <>
+                {pair && pair.source === run.id && (
+                  <>
+                    <p>{checkpointLabel(pair.checkpoint)} · 提示词 {pair.index + 1}:{pair.prompt}</p>
+                    <div className="training-compare">
+                      <img src={`${ROOT}/runs/${pair.samplesRun}/samples/${sampleName(null, pair.index)}`} alt="底模样图" />
+                      <img src={`${ROOT}/runs/${pair.samplesRun}/samples/${sampleName(pair.checkpoint, pair.index)}`}
+                        alt="LoRA 样图" style={{ clipPath: `inset(0 0 0 ${divider}%)` }} />
+                      <span aria-hidden style={{ left: `${divider}%` }} />
+                    </div>
+                    <label>底模 / LoRA 对比<input type="range" min={0} max={100} value={divider}
+                      onChange={e => setDivider(e.target.valueAsNumber)} /></label>
+                  </>
+                )}
                 <h3>Checkpoint</h3>
                 <ul>{run.artifacts.map(name => <li key={name}><a href={`${ROOT}/runs/${run.id}/artifacts/${name}`}>{name}</a></li>)}</ul>
                 {!run.artifacts.length && <p>暂无产物</p>}
