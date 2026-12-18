@@ -270,7 +270,7 @@ def test_preview_rejects_empty_unknown_or_misshapen_lora_weights():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("free", "ready"), [(96444, True), (94700, False), (36000, False)])
+@pytest.mark.parametrize(("free", "ready"), [(96444, True), (95614, True), (93000, False), (36000, False)])
 async def test_preflight_allows_idle_cuda_overhead_only(tmp_path, monkeypatch, free, ready):
     trainer = tmp_path / "trainer"
     python = trainer / ".venv/bin/python"

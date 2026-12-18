@@ -36,7 +36,10 @@ ARTIFACT = re.compile(r"(?:step|epoch)-[0-9]+\.safetensors")
 SAMPLE_IMAGE = re.compile(r"^(?:base|(?:step|epoch)-[0-9]+)-p[0-3]\.png$")
 GPU_UUID = re.compile(r"GPU-[0-9a-fA-F-]{36}")
 MIN_FREE_MIB = 40 * 1024
-IDLE_VRAM_OVERHEAD_MIB = 2 * 1024
+# 「空闲」允许的已占用量(总量 − 空闲,含驱动自身预留约 0.6 GiB)。训练卡与 ComfyUI 共用:ComfyUI 托管过
+# Drama 3 之后,空闲时自己的 CUDA 上下文约 1.6 GiB(2026-12-18 实测,合计 2.2 GiB),2 GiB 的旧值会让队列永远等待。
+# 真有模型在卡上时占用是几十 GiB,另有 MIN_FREE_MIB 兜住训练所需的空闲量。
+IDLE_VRAM_OVERHEAD_MIB = 4 * 1024
 PREVIEW_INPUTS = "preview-inputs"
 PREVIEW_INPUT_TOKEN = re.compile(r"[0-9a-f]{32}")
 PREVIEW_INPUT_FILE = re.compile(r"([1-4])\.(?:png|jpg|webp)")
