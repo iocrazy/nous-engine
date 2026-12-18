@@ -207,3 +207,43 @@ async def test_vllm_active_requests_without_base_url_is_unknown():
     adapter = VLLMAdapter(paths={"main": "/m/x"})
     assert adapter.base_url is None
     assert await adapter.active_requests() is None
+
+
+@pytest.mark.asyncio
+async def test_yield_refuses_when_someone_is_queued_for_the_lock(mm):
+    """release() 之后同一拍:locked() 已是 False,但被唤醒的排队者还没跑。此时 yield_model
+    若去 acquire 会排在它后面等 —— 正是加载方向拿着模型锁等渲染锁的死锁形状。必须立即 False。"""
+    import asyncio
+
+    _put(mm, "a")
+    lock = mm._lock_for("a")
+    await lock.acquire()
+    hold = asyncio.Event()
+
+    async def queued_loader():
+        async with lock:
+            await hold.wait()
+
+    task = asyncio.create_task(queued_loader())
+    await asyncio.sleep(0)  # 让它排进 _waiters
+    lock.release()
+    assert not lock.locked()
+    try:
+        assert await asyncio.wait_for(mm.yield_model("a", "x"), timeout=0.5) is False
+    finally:
+        hold.set()
+        await task
+    assert mm.is_loaded("a")
+
+
+@pytest.mark.asyncio
+async def test_vllm_active_requests_without_matching_samples_is_unknown():
+    """200 但没有 running/waiting 样本(升级改名、空 body)→ None,不能当成 0(= 确定闲着)。"""
+    adapter = VLLMAdapter(paths={"main": "/m/x"}, vllm_port=18123)
+    body = 'vllm:kv_cache_usage_perc{model_name="x"} 0.5\n'
+    adapter._client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda r: httpx.Response(200, text=body)))
+    assert await adapter.active_requests() is None
+    adapter._client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda r: httpx.Response(200, text="")))
+    assert await adapter.active_requests() is None

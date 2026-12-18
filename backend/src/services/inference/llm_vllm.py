@@ -883,11 +883,15 @@ class VLLMAdapter(InferenceAdapter):
             resp = await self._client.get(f"{self.base_url}/metrics", timeout=2)
             resp.raise_for_status()
             total = 0.0
+            matched = False
             for line in resp.text.splitlines():
                 m = _ACTIVE_REQUESTS_LINE.match(line)
                 if m is not None:
                     total += float(m.group("value"))
-            return int(total)
+                    matched = True
+            # 一个样本都没有(升级改名、格式变了、空 body)= 不知道,不是 0:
+            # 0 意味着「确定闲着」、跳过 last_used 宽限,忙着的模型会被让位卸掉。
+            return int(total) if matched else None
         except Exception:  # noqa: BLE001 — 报不了就是「不知道」,不是错误
             return None
 

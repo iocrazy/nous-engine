@@ -1106,9 +1106,11 @@ class ModelManager:
         不闲 → False;否则非 force 卸载,成功则记让位说明、写 info 日志、通知状态变化。
         """
         lock = self._lock_for(model_id)
-        if lock.locked():
+        # 只看 locked() 不够:release() 后同一拍 locked() 已 False,但被唤醒的排队者还没跑,
+        # 此时 acquire 会排到它后面等(它可能是拿到锁就去等渲染锁的 load_model → 死锁)。
+        # 有人排队也算占着。锁空着且无人排队时 acquire 不挂起,即「只试一次」。
+        if lock.locked() or any(not w.cancelled() for w in (getattr(lock, "_waiters", None) or ())):
             return False
-        # 锁空着且无人排队时 acquire 不挂起,即「只试一次」。
         await lock.acquire()
         try:
             entry = self._models.get(model_id)
