@@ -30,7 +30,7 @@ export default function RunsTab({ active, viewing, jobId, setJobId, setTab, setS
 
   return (
     <JobShell active={active} viewing={viewing} jobId={jobId} setJobId={setJobId} setStatus={setStatus} onError={onError} onSelect={onPick}
-      error={manageRun.error}>
+      error={manageRun.error} showMode>
       {run => (
         <>
           {ACTIVE.includes(run.status) && <button disabled={manageRun.isPending || run.status === 'cancelling'}

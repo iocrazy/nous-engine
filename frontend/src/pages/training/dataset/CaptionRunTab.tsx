@@ -6,13 +6,19 @@ import { runPool } from './pool'
 
 type Counts = { saved: number; skipped: number; failed: number; total: number }
 
-export default function CaptionRunTab({ ctx, model, onBusy }: {
+export const IMAGE_INSTRUCTION = '描述画面主体、环境、构图和光线，输出适用于图片训练的简洁描述。'
+
+export default function CaptionRunTab({ ctx, model, onBusy, defaultInstruction = IMAGE_INSTRUCTION, listFailures = false }: {
   ctx: BatchContext
   /** Caption model identifier, or null when the host has none configured. */
   model: string | null
   onBusy: (busy: boolean) => void
+  defaultInstruction?: string
+  /** List each failed sample with the server's message (edit datasets: incomplete inputs are not stored as caption_error). */
+  listFailures?: boolean
 }) {
-  const [instruction, setInstruction] = useState('描述画面主体、环境、构图和光线，输出适用于图片训练的简洁描述。')
+  const [instruction, setInstruction] = useState(defaultInstruction)
+  const [failures, setFailures] = useState<string[]>([])
   const [overwrite, setOverwrite] = useState(false)
   const [concurrency, setConcurrency] = useState(1)
   const [running, setRunning] = useState(false)
@@ -35,15 +41,19 @@ export default function CaptionRunTab({ ctx, model, onBusy }: {
     setRunning(true)
     onBusy(true)
     onFail(null)
+    // Plain datasets never show the list (their failures are stored as caption_error), so do not collect it.
+    if (listFailures) setFailures([])
     setCounts({ ...progress })
+    const names = new Map(ctx.samples.map(sample => [sample.id, sample.name]))
     try {
       await runPool(ids, safeConcurrency, async id => {
         try {
           const result = await request<{ state: 'saved' | 'skipped' }>(
             `/datasets/${datasetId}/samples/${id}/caption`, 'POST', { instruction, overwrite })
           progress[result.state === 'saved' ? 'saved' : 'skipped']++
-        } catch {
+        } catch (err) {
           progress.failed++
+          if (listFailures) setFailures(current => [...current, `${names.get(id) ?? id} · ${(err as Error).message}`])
         }
         setCounts({ ...progress })
       }, abort.signal)
@@ -77,9 +87,12 @@ export default function CaptionRunTab({ ctx, model, onBusy }: {
         <button disabled={blocked || !ids.length} onClick={() => void run(ids)}>标注所选 {ids.length} 张</button>
         <button disabled={!running} onClick={() => controller.current?.abort()}>停止</button>
         <button disabled={blocked || !failedIds.length} onClick={retryFailed}>仅重试失败项（{failedIds.length}）</button>
-        {!ids.length && <small>{NEED_PICK}</small>}
+        {!ids.length && <small>{ctx.needPick ?? NEED_PICK}</small>}
       </div>
       {counts && <p role="status">已标注 {counts.saved} · 跳过 {counts.skipped} · 失败 {counts.failed} / {counts.total}</p>}
+      {listFailures && failures.length > 0 && (
+        <ul aria-label="反推失败明细" className="training-error">{failures.map((line, index) => <li key={index}>{line}</li>)}</ul>
+      )}
     </div>
   )
 }

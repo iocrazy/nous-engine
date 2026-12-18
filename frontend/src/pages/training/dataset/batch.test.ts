@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { NousApiError } from '../../../api/errors'
-import { errorDetail, previewNames } from './batch'
+import { defaultDedupeChecked, errorDetail, previewNames } from './batch'
 
 describe('previewNames', () => {
   it('numbers in order, zero-pads and keeps the original extension', () => {
@@ -23,5 +23,15 @@ describe('errorDetail', () => {
   it('returns an empty object for ordinary errors', () => {
     expect(errorDetail(new Error('x'))).toEqual({})
     expect(errorDetail(new NousApiError({ error: { message: 'm' } }, 400))).toEqual({})
+  })
+})
+
+describe('defaultDedupeChecked', () => {
+  const groups = [['a', 'b', 'c'], ['d', 'e']]
+  it('pre-checks all but the first of each group in a plain dataset', () => {
+    expect([...defaultDedupeChecked(groups, false)]).toEqual(['b', 'c', 'e'])
+  })
+  it('pre-checks nothing in an edit dataset (inputs may be shared by groups)', () => {
+    expect(defaultDedupeChecked(groups, true).size).toBe(0)
   })
 })

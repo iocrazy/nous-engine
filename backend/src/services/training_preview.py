@@ -29,6 +29,7 @@ def validate_lora_targets(module, weights) -> int:
 
 def main() -> None:
     import torch
+    from PIL import Image
     from diffsynth.pipelines.qwen_image_21 import ModelConfig, QwenImage21Pipeline
     from safetensors.torch import load_file
 
@@ -55,6 +56,9 @@ def main() -> None:
         "height": config["size"],
         "num_inference_steps": config["steps"],
     }
+    edit_images = [Image.open(path).convert("RGB") for path in config["edit_images"]]
+    if edit_images:
+        arguments["edit_image"] = edit_images
     pipe(config["prompt"], **arguments).save(output / "base.png")
     pipe.load_lora(pipe.dit, state_dict=converted, hotload=False)
     pipe(config["prompt"], **arguments).save(output / "lora.png")

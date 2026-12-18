@@ -121,7 +121,7 @@ async def test_get_dataset_shape_is_backward_compatible(db_client, tmp_path, mon
     assert [s["position"] for s in body["samples"]] == [0, 1]
     assert body["folders"] == []
     listed = (await db_client.get("/api/v1/training/datasets")).json()
-    assert {"id": dataset_id, "name": "形状", "count": 2} in listed
+    assert {"id": dataset_id, "name": "形状", "count": 2, "mode": "image", "slots": None} in listed
 
 
 @pytest.mark.asyncio

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
 import time
@@ -9,13 +10,16 @@ import zipfile
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 
+import httpx
 from anyio import to_thread
 from PIL import Image, ImageOps
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.config import get_settings
 from src.models.database import get_session_factory
 from src.models.training import TrainingDataset, TrainingRun, TrainingSample
+from src.services.training_groups import MISSING_CAPTION, build_groups, trainable
 
 logger = logging.getLogger(__name__)
 NAME_LIMIT = 255
@@ -61,6 +65,7 @@ def sample_view(row: TrainingSample) -> dict:
         "id": row.id, "file": row.file, "name": row.name, "caption": row.caption, "origin": row.origin,
         "type": row.type, "width": row.width, "height": row.height, "folder_id": row.folder_id,
         "position": row.position, "size": row.size, "caption_error": row.caption_error,
+        "slot": row.slot, "group_key": row.group_key, "stem": row.stem,
         "created_at": row.created_at.isoformat() if row.created_at else None,
     }
 
@@ -103,9 +108,31 @@ def edit_caption(caption: str, *, prefix: str = "", suffix: str = "", find: str 
 
 
 async def referenced_files(session: AsyncSession, dataset_id: str) -> set[str]:
-    """该数据集所有 run(任何状态)快照里引用的磁盘文件。预览 run 没有 samples。"""
+    """该数据集所有 run(任何状态)快照里引用的磁盘文件,编辑 run 的输入图(edit_files)也算。
+    预览 run 没有 samples。"""
     specs = await session.scalars(select(TrainingRun.spec).where(TrainingRun.dataset_id == dataset_id))
-    return {item["file"] for spec in specs for item in spec.get("samples", [])}
+    return {path for spec in specs for item in spec.get("samples", [])
+            for path in (item["file"], *item.get("edit_files", []))}
+
+
+def edit_snapshot(views: list[dict], slot_count: int, keys: list[str], *,
+                  allow_blank: bool) -> tuple[list[dict], list[dict]]:
+    """编辑 run 的训练快照:按 keys 顺序,每组取输出图的视图,加 group 与按分类顺序的 edit_files。
+
+    返回 (快照, 不能训练的组)。后者每项 {"key", "problems"},problems 只列挡住训练的问题;
+    不存在的组键记为「样本组不存在」。后者非空时调用方必须拒绝提交。"""
+    groups = {group.key: group for group in build_groups(views, slot_count)}
+    samples, rejected = [], []
+    for key in keys:
+        group = groups.get(key)
+        if group is None:
+            rejected.append({"key": key, "problems": ["样本组不存在"]})
+        elif not trainable(group, allow_blank=allow_blank):
+            rejected.append({"key": key, "problems": [
+                p for p in group.problems if not (allow_blank and p == MISSING_CAPTION)]})
+        else:
+            samples.append({**group.output, "group": key, "edit_files": [item["file"] for item in group.inputs]})
+    return samples, rejected
 
 
 async def ensure_fingerprints(session: AsyncSession, dataset_id: str, root: Path) -> None:
@@ -246,6 +273,29 @@ def _archive_path(folder: str | None, name: str) -> str | None:
     return None if path.startswith("/") or "\\" in path or ".." in path.split("/") else path
 
 
+def _export_image(archive: zipfile.ZipFile, root: Path, row: TrainingSample, folder: str | None,
+                  stems: set[str]) -> str | None:
+    """把一张素材写进 archive 的 folder 目录,返回包内路径;路径不安全或磁盘缺文件 → None。
+
+    显示名不以图片扩展名结尾时补上存储文件的扩展名;同一目录内 stem 撞车的按 unique_name 加后缀。
+    写入成功才把 stem 记进 stems。"""
+    name = row.name
+    if split_name(name)[1].lower() not in IMAGE_SUFFIXES:
+        suffix = Path(row.file).suffix
+        name = name[: NAME_LIMIT - len(suffix)] + suffix  # 先裁 stem,补上的扩展名不被 255 截掉
+    name = unique_name(stems, name)
+    path = _archive_path(folder, name)
+    if path is None:
+        logger.warning("export skipped sample %s: unsafe archive path for name %r", row.id, row.name)
+        return None
+    source = root / row.file
+    if not source.is_file():
+        return None
+    stems.add(split_name(name)[0])
+    archive.write(source, path)
+    return path
+
+
 def write_export(target: Path, root: Path, samples: list[TrainingSample], folders: dict[str, str]) -> int:
     """素材 + 同名 .txt 描述写成不压缩 ZIP。磁盘缺文件或路径不安全的跳过;返回写入的图片数。
 
@@ -256,22 +306,11 @@ def write_export(target: Path, root: Path, samples: list[TrainingSample], folder
     with zipfile.ZipFile(target, "w", zipfile.ZIP_STORED) as archive:
         for row in samples:
             folder = folders.get(row.folder_id) if row.folder_id else None
-            name = row.name
-            if split_name(name)[1].lower() not in IMAGE_SUFFIXES:
-                suffix = Path(row.file).suffix
-                name = name[: NAME_LIMIT - len(suffix)] + suffix  # 先裁 stem,补上的扩展名不被 255 截掉
             stems = taken.setdefault(folder, set())
-            name = unique_name(stems, name)
-            path = _archive_path(folder, name)
-            source = root / row.file
+            path = _export_image(archive, root, row, folder, stems)
             if path is None:
-                logger.warning("export skipped sample %s: unsafe archive path for name %r", row.id, row.name)
                 continue
-            if not source.is_file():
-                continue
-            stem = split_name(name)[0]
-            stems.add(stem)
-            archive.write(source, path)
+            stem = split_name(PurePosixPath(path).name)[0]
             written += 1
             if row.caption:
                 caption_path = _archive_path(folder, stem + ".txt")
@@ -280,3 +319,52 @@ def write_export(target: Path, root: Path, samples: list[TrainingSample], folder
                 else:
                     archive.writestr(caption_path, row.caption.encode("utf-8"))
     return written
+
+
+def write_edit_export(target: Path, root: Path, samples: list[TrainingSample], slot_count: int) -> int:
+    """编辑数据集导出:输出图进 output/,第 n 路输入进 input_<n>/,根目录 metadata.json。
+
+    图片沿用 _export_image 的名字规则与安全检查(文件夹不参与布局);metadata.json 只列
+    allow_blank 口径可训练、且组内每张图都写进了包的组,行格式与训练用 metadata 相同,路径相对包根。
+    返回写入的图片数。"""
+    rows = [row for row in samples if row.slot is not None and 0 <= row.slot <= slot_count]
+    views = [sample_view(row) for row in rows]
+    paths: dict[str, str] = {}
+    taken: dict[int, set[str]] = {}
+    with zipfile.ZipFile(target, "w", zipfile.ZIP_STORED) as archive:
+        for row in rows:
+            folder = "output" if row.slot == 0 else f"input_{row.slot}"
+            path = _export_image(archive, root, row, folder, taken.setdefault(row.slot, set()))
+            if path is not None:
+                paths[row.id] = path
+        metadata = []
+        for group in build_groups(views, slot_count):
+            members = [group.output, *group.inputs]
+            if not trainable(group, allow_blank=True) or any(m["id"] not in paths for m in members):
+                continue
+            metadata.append({"image": paths[group.output["id"]],
+                             "edit_image": [paths[m["id"]] for m in group.inputs],
+                             "prompt": group.output["caption"]})
+        archive.writestr("metadata.json", json.dumps(metadata, ensure_ascii=False).encode("utf-8"))
+    return len(paths)
+
+
+async def caption_images(images: list[str], question: str, model: str) -> str:
+    """多图反推:请求体同 understand.call_vllm,content 里按顺序放多张 image_url,最后是指令。
+
+    非 200 抛 httpx.HTTPStatusError(上游正文只进日志,由调用方决定对外怎么说)。"""
+    settings = get_settings()
+    content = [{"type": "image_url", "image_url": {"url": url}} for url in images]
+    if len(images) > 1:  # 告诉模型哪张是目标:输入在前、输出在最后
+        question = f"前 {len(images) - 1} 张是输入图,最后一张是输出图。{question}"
+    content.append({"type": "text", "text": question})
+    async with httpx.AsyncClient(proxy=None) as client:
+        resp = await client.post(
+            f"{settings.VLLM_BASE_URL}/v1/chat/completions",
+            json={"model": model, "messages": [{"role": "user", "content": content}]},
+            timeout=120.0,
+        )
+        if resp.status_code != 200:
+            logger.warning("VL backend %s returned %s: %s", settings.VLLM_BASE_URL, resp.status_code, resp.text[:200])
+            raise httpx.HTTPStatusError(f"VL backend returned {resp.status_code}", request=resp.request, response=resp)
+        return resp.json()["choices"][0]["message"]["content"]

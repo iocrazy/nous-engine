@@ -11,18 +11,29 @@ export const RUN_STATUS: Record<string, string> = {
 }
 export const ACTIVE = ['queued', 'preparing', 'running', 'cancelling']
 
-export type Dataset = { id: string; name: string; count: number }
+export type DatasetMode = 'image' | 'edit'
+export type Dataset = { id: string; name: string; count: number; mode: DatasetMode; slots: string[] | null }
 export type Folder = { id: string; name: string; count: number }
 export type Sample = {
   id: string; name: string; caption: string; width: number; height: number;
   folder_id: string | null; position: number; size: number | null; caption_error: string | null;
   created_at: string;
+  /** Edit datasets: 0 = output, 1..n = input slot; null in plain datasets. */
+  slot: number | null; group_key: string | null; stem: string;
 }
-export type DatasetDetail = Dataset & { samples: Sample[]; folders: Folder[] }
+/** One edit-dataset group as the server derives it; `problems` are ready-to-display reasons. */
+export type Group = { key: string; output: Sample | null; inputs: (Sample | null)[]; problems: string[] }
+export type DatasetDetail = Dataset & { samples: Sample[]; folders: Folder[]; groups?: Group[] }
 export type Run = {
   id: string; name: string; status: string; total_steps: number; error: string | null;
   started_at: string | null; finished_at: string | null; kind: 'training' | 'preview';
   checkpoint: string | null; prompt: string | null; seed: number | null; published: string | null;
+  /** Preview: the training run it compares; retried training: the run it was retried from. */
+  source_run: string | null;
+  /** A preview reports `image` itself; its source run tells whether it belongs to an edit training. */
+  mode: DatasetMode;
+  /** Edit training runs: group keys in snapshot order; [] for every other run. */
+  groups: string[];
 }
 export type RunDetail = Run & { step: number; log: string; artifacts: string[]; loss: { step: number; loss: number }[] }
 export type Download = {

@@ -7,6 +7,7 @@ import {
 
 const sample = (id: string, name: string, position: number, created_at = '2026-12-17T00:00:00+00:00'): Sample => ({
   id, name, caption: '', width: 1, height: 1, folder_id: null, position, size: null, caption_error: null, created_at,
+  slot: null, group_key: null, stem: name,
 })
 
 describe('selection', () => {

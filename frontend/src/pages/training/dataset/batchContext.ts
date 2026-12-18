@@ -19,6 +19,8 @@ export type BatchContext = {
   setSortMode: (mode: SortMode) => void
   refresh: () => Promise<unknown>
   onFail: (error: Error | null) => void
+  /** Hint shown when `targets` is empty; defaults to NEED_PICK. */
+  needPick?: string
 }
 
 export const NEED_PICK = '先选择素材'

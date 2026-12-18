@@ -30,7 +30,7 @@ export default function CaptionEditTab({ ctx }: { ctx: BatchContext }) {
       <div className="training-toolbar">
         <span>将修改 {ids.length} 份素材</span>
         <button disabled={!ids.length || !valid || edit.isPending} onClick={() => edit.mutate()}>应用到所选素材</button>
-        {!ids.length && <small>{NEED_PICK}</small>}
+        {!ids.length && <small>{ctx.needPick ?? NEED_PICK}</small>}
       </div>
     </div>
   )

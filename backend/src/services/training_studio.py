@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import signal
+import time
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -30,6 +31,10 @@ ARTIFACT = re.compile(r"(?:step|epoch)-[0-9]+\.safetensors")
 GPU_UUID = re.compile(r"GPU-[0-9a-fA-F-]{36}")
 MIN_FREE_MIB = 40 * 1024
 IDLE_VRAM_OVERHEAD_MIB = 2 * 1024
+PREVIEW_INPUTS = "preview-inputs"
+PREVIEW_INPUT_TOKEN = re.compile(r"[0-9a-f]{32}")
+PREVIEW_INPUT_FILE = re.compile(r"([1-4])\.(?:png|jpg|webp)")
+PREVIEW_INPUT_TTL = 24 * 3600
 
 
 @dataclass(frozen=True)
@@ -146,26 +151,87 @@ def weight_paths(model: Path) -> list:
     return [paths[0], paths[1], paths[2][0]]
 
 
+def prune_preview_inputs(data: Path) -> None:
+    """尽力删掉超过 24 小时的预览输入图目录;出错一律忽略(下次上传再试)。"""
+    deadline = time.time() - PREVIEW_INPUT_TTL
+    try:
+        for entry in (data / PREVIEW_INPUTS).iterdir():
+            if PREVIEW_INPUT_TOKEN.fullmatch(entry.name) and entry.lstat().st_mtime < deadline:
+                shutil.rmtree(entry, ignore_errors=True)
+    except OSError:
+        pass
+
+
+def save_preview_inputs(data: Path, images: list[tuple[str, bytes]]) -> str:
+    """把已校验过的 (扩展名, 内容) 依次存成 preview-inputs/<token>/<序号>.<扩展名>;失败不留半个目录。"""
+    token = os.urandom(16).hex()
+    directory = data / PREVIEW_INPUTS / token
+    data.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory.parent.mkdir(exist_ok=True)
+    directory.mkdir()
+    try:
+        for index, (suffix, content) in enumerate(images, start=1):
+            (directory / f"{index}.{suffix}").write_bytes(content)
+    except BaseException:
+        shutil.rmtree(directory, ignore_errors=True)
+        raise
+    return token
+
+
+def preview_input_paths(data: Path, token: str) -> list[str] | None:
+    """token 目录里的输入图(相对 data 的路径,按序号);目录不存在或没有图 → None。"""
+    if not PREVIEW_INPUT_TOKEN.fullmatch(token):
+        return None
+    directory = data / PREVIEW_INPUTS / token
+    if directory.is_symlink() or not directory.is_dir():
+        return None
+    found = sorted((int(match[1]), path.name) for path in directory.iterdir()
+                   if (match := PREVIEW_INPUT_FILE.fullmatch(path.name)) and path.is_file() and not path.is_symlink())
+    return [f"{PREVIEW_INPUTS}/{token}/{name}" for _, name in found] or None
+
+
+def _edit_image_paths(config: TrainingConfig, spec: dict) -> list[str]:
+    root = config.data.resolve()
+    paths = []
+    for item in spec.get("edit_images", []):
+        path = (root / item).resolve()
+        if not path.is_relative_to(root) or not path.is_file():
+            raise ValueError("预览输入图不存在")
+        paths.append(str(path))
+    return paths
+
+
 def preview_command(config: TrainingConfig, model: Path, output: Path, spec: dict) -> list[str]:
     assert config.trainer is not None
     checkpoint = config.data / "runs" / spec["source_run"] / spec["checkpoint"]
     if not checkpoint.is_file() or checkpoint.is_symlink():
         raise ValueError("选定的 checkpoint 不存在")
+    edit_images = _edit_image_paths(config, spec)
     config_file = output / "preview.json"
     config_file.write_text(json.dumps({
         **{key: spec[key] for key in ("prompt", "seed", "size", "steps")},
         "checkpoint": str(checkpoint), "output": str(output),
         "processor": str(model / "processor"), "weights": weight_paths(model),
+        "edit_images": edit_images,
     }, ensure_ascii=False), encoding="utf-8")
     return [str(config.trainer / ".venv/bin/python"), str(PREVIEW_SCRIPT), str(config_file)]
 
 
+def metadata_rows(spec: dict) -> list[dict]:
+    """训练用 metadata.json 的行。没有 mode 键的快照是普通图片 run,行格式与一期逐字节一致。"""
+    if spec.get("mode") == "edit":
+        return [{"image": sample["file"], "edit_image": sample["edit_files"], "prompt": sample["caption"]}
+                for sample in spec["samples"]]
+    return [{"image": sample["file"], "prompt": sample["caption"]} for sample in spec["samples"]]
+
+
 def training_command(config: TrainingConfig, model: Path, dataset: Path, directory: Path, spec: dict) -> list[str]:
     assert config.trainer is not None
+    edit = spec.get("mode") == "edit"
     return [
         str(config.trainer / ".venv/bin/python"), str(config.trainer / TRAINER_SCRIPT),
         "--dataset_base_path", str(dataset), "--dataset_metadata_path", str(directory / "metadata.json"),
-        "--data_file_keys", "image", "--model_paths", json.dumps(weight_paths(model)),
+        "--data_file_keys", "image,edit_image" if edit else "image", "--model_paths", json.dumps(weight_paths(model)),
         "--processor_path", str(model / "processor"), "--output_path", str(directory),
         "--max_pixels", str(spec["max_pixels"]), "--dataset_repeat", str(spec["repeat"]),
         "--num_epochs", str(spec["epochs"]), "--learning_rate", str(spec["learning_rate"]),
@@ -173,6 +239,7 @@ def training_command(config: TrainingConfig, model: Path, dataset: Path, directo
         "--lora_base_model", "dit", "--lora_target_modules", "",
         "--use_gradient_checkpointing", "--enable_csv_log",
         *(["--save_steps", str(spec["save_steps"])] if spec["save_steps"] else []),
+        *(["--extra_inputs", "edit_image"] if edit else []),
     ]
 
 
@@ -250,7 +317,7 @@ async def _execute(config: TrainingConfig, run: TrainingRun, lease: int) -> None
         if preview:
             command = preview_command(config, model, output, run.spec)
         else:
-            metadata = [{"image": sample["file"], "prompt": sample["caption"]} for sample in run.spec["samples"]]
+            metadata = metadata_rows(run.spec)
             (output / "metadata.json").write_text(json.dumps(metadata, ensure_ascii=False), encoding="utf-8")
             command = training_command(config, model, dataset, output, run.spec)
         if not await _update(run.id, {"status": "running"}, ("preparing",)):

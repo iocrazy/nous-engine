@@ -13,6 +13,10 @@ class TrainingDataset(Base):
     name: Mapped[str] = mapped_column(String(120))
     # 旧的素材 JSON 列:素材已迁到 training_samples,这里只留给启动迁移读取,搬完写成 []。
     legacy_samples: Mapped[list[dict]] = mapped_column("samples", JSON, default=list)
+    # 建后不可改:'image' 普通数据集,'edit' 编辑数据集(1–4 路输入 → 一路输出)。
+    mode: Mapped[str] = mapped_column(String(8), default="image", server_default="image")
+    # 输入分类名列表(编辑模式);普通模式为 NULL。
+    slots: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
@@ -48,6 +52,10 @@ class TrainingSample(Base):
     caption_model: Mapped[str | None] = mapped_column(Text)
     caption_instruction: Mapped[str | None] = mapped_column(Text)
     caption_error: Mapped[str | None] = mapped_column(Text)
+    # NULL = 普通模式,0 = 输出,1..n = 第 n 路输入。
+    slot: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # NULL = 用 stem 推导的组键;手动归组时写入。
+    group_key: Mapped[str | None] = mapped_column(String(255), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 

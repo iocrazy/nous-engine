@@ -2,10 +2,10 @@ import { useState } from 'react'
 import { useMutation } from '@tanstack/react-query'
 import { confirmDialog } from '../../../stores/confirm'
 import { ROOT, request } from '../api'
-import { postBatch } from './batch'
+import { defaultDedupeChecked, postBatch } from './batch'
 import type { BatchContext } from './batchContext'
 
-export default function DedupeTab({ ctx }: { ctx: BatchContext }) {
+export default function DedupeTab({ ctx, edit = false }: { ctx: BatchContext; edit?: boolean }) {
   const [groups, setGroups] = useState<string[][] | null>(null)
   const [checked, setChecked] = useState<Set<string>>(new Set())
   const byId = new Map(ctx.samples.map(sample => [sample.id, sample]))
@@ -18,7 +18,7 @@ export default function DedupeTab({ ctx }: { ctx: BatchContext }) {
     onError: ctx.onFail,
     onSuccess: result => {
       setGroups(result.groups)
-      setChecked(new Set(result.groups.flatMap(group => group.slice(1))))
+      setChecked(defaultDedupeChecked(result.groups, edit))
     },
   })
   const remove = useMutation({
@@ -57,6 +57,7 @@ export default function DedupeTab({ ctx }: { ctx: BatchContext }) {
           <button disabled={!ids.length || remove.isPending} onClick={() => void confirmRemove()}>删除所勾选（{ids.length}）</button>
         )}
       </div>
+      {edit && <small>编辑数据集里同一张输入图可被多组共用,删除会让对应组缺输入</small>}
       {ctx.active && live.map((group, index) => (
         <div key={group.join()} className="training-dupes" role="group" aria-label={`相似组 ${index + 1}`}>
           {group.map(id => {
