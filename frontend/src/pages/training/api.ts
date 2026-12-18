@@ -26,7 +26,7 @@ export type Group = { key: string; output: Sample | null; inputs: (Sample | null
 export type DatasetDetail = Dataset & { samples: Sample[]; folders: Folder[]; groups?: Group[] }
 export type Run = {
   id: string; name: string; status: string; total_steps: number; error: string | null;
-  started_at: string | null; finished_at: string | null; kind: 'training' | 'preview';
+  started_at: string | null; finished_at: string | null; kind: 'training' | 'preview' | 'samples';
   checkpoint: string | null; prompt: string | null; seed: number | null; published: string | null;
   /** Preview: the training run it compares; retried training: the run it was retried from. */
   source_run: string | null;
@@ -34,6 +34,10 @@ export type Run = {
   mode: DatasetMode;
   /** Edit training runs: group keys in snapshot order; [] for every other run. */
   groups: string[];
+  /** Training runs: the LoRA rank, the checkpoint it resumed from, and its latest auto-sample run. */
+  rank: number | null; resume: { run: string; checkpoint: string } | null; samples_run: string | null;
+  /** Sample runs: the prompts and the checkpoints (training order) they render. */
+  prompts?: string[]; checkpoints?: string[];
 }
 export type RunDetail = Run & { step: number; log: string; artifacts: string[]; loss: { step: number; loss: number }[] }
 export type Download = {
@@ -41,7 +45,7 @@ export type Download = {
   bytes: number; total_bytes: number; available_bytes: number | null; target: string | null;
 }
 export type Environment = {
-  can_queue: boolean; recipe: string; revision: string; model_path: string | null; missing: string[];
+  can_queue: boolean; recipe: string; trainer: string; revision: string; model_path: string | null; missing: string[];
   trainer_path: string | null; trainer_error: string | null; gpu_error: string | null;
   storage_error: string | null; free_bytes: number | null;
   gpu: { name: string; free_mib: number; total_mib: number } | null;

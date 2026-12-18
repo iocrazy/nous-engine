@@ -1,21 +1,66 @@
 import { describe, expect, it } from 'vitest'
 import type { GroupRow } from './dataset/groups'
-import { launchBlocked, launchDisabledReason, rejectedGroups, runBody } from './launch'
+import {
+  ADVANCED_DEFAULTS, SAMPLE_DEFAULTS, launchBlocked, launchDisabledReason, paramsProblem, rejectedGroups, resolutionProblem,
+  runBody, sampleProblem,
+} from './launch'
 import { NousApiError } from '../../api/errors'
 
 const PARAMS = { epochs: 3, repeat: 1, rank: 32, learning_rate: 0.0001, max_pixels: 1048576, save_steps: 0 }
+const NEW_DEFAULTS = {
+  gradient_accumulation_steps: 1, warm_up_steps: 5, weight_decay: 0.01,
+  gradient_checkpointing_offload: false, model_cpu_offload: false,
+}
 const row = (key: string, problems: string[] = []): GroupRow => ({ key, cells: [[], []], problems })
 
 describe('runBody', () => {
   it('sends sample ids for a plain dataset, exactly as before', () => {
     const body = runBody(false, PARAMS, 'job', 'd1', ['a', 'b'], false)
-    expect(body).toEqual({ ...PARAMS, name: 'job', dataset_id: 'd1', sample_ids: ['a', 'b'], allow_blank: false })
-    expect(Object.keys(body)).toEqual([...Object.keys(PARAMS), 'name', 'dataset_id', 'sample_ids', 'allow_blank'])
+    expect(body).toEqual({ ...PARAMS, ...NEW_DEFAULTS, name: 'job', dataset_id: 'd1', sample_ids: ['a', 'b'], allow_blank: false })
+    expect(Object.keys(body)).toEqual([...Object.keys(PARAMS), ...Object.keys(NEW_DEFAULTS), 'name', 'dataset_id', 'sample_ids', 'allow_blank'])
+  })
+
+  it('sends the default value of every new field, and no resolution, resume or samples', () => {
+    const body = runBody(false, PARAMS, 'job', 'd1', ['a'], false)
+    expect(body).toMatchObject(NEW_DEFAULTS)
+    for (const key of ['height', 'width', 'min_pixels', 'resume_run', 'resume_checkpoint', 'auto_samples']) {
+      expect(key in body).toBe(false)
+    }
+  })
+
+  it('sends height and width but never min_pixels for a fixed resolution', () => {
+    const body = runBody(false, PARAMS, 'job', 'd1', ['a'], false,
+      { ...ADVANCED_DEFAULTS, fixed: true, height: 768, width: 1024, min_pixels: 65536 })
+    expect(body).toMatchObject({ height: 768, width: 1024 })
+    expect('min_pixels' in body).toBe(false)
+    expect('fixed' in body).toBe(false)
+  })
+
+  it('stops sending height and width once back on dynamic, keeping min_pixels', () => {
+    const body = runBody(false, PARAMS, 'job', 'd1', ['a'], false,
+      { ...ADVANCED_DEFAULTS, fixed: false, height: 768, width: 1024, min_pixels: 65536 })
+    expect('height' in body || 'width' in body).toBe(false)
+    expect(body).toMatchObject({ min_pixels: 65536 })
+  })
+
+  it('sends the resume pair', () => {
+    const body = runBody(false, PARAMS, 'job', 'd1', ['a'], false, ADVANCED_DEFAULTS,
+      { run: 'r1', checkpoint: 'step-500.safetensors', rank: 32 })
+    expect(body).toMatchObject({ resume_run: 'r1', resume_checkpoint: 'step-500.safetensors' })
+  })
+
+  it('sends auto_samples with a group only for an edit dataset', () => {
+    const samples = { ...SAMPLE_DEFAULTS, enabled: true, prompts: [' a cat ', 'dog'], group: '9' }
+    const plain = runBody(false, PARAMS, 'job', 'd1', ['a'], false, ADVANCED_DEFAULTS, null, samples)
+    expect(plain).toMatchObject({ auto_samples: { prompts: ['a cat', 'dog'], seed: 42, size: 768, steps: 25 } })
+    expect('group' in (plain.auto_samples ?? {})).toBe(false)
+    const edit = runBody(true, PARAMS, 'job', 'd1', ['2', '3'], false, ADVANCED_DEFAULTS, null, samples)
+    expect(edit.auto_samples).toMatchObject({ group: '2' }) // 9 is no longer picked: falls back to the first
   })
 
   it('sends group keys and no sample ids for an edit dataset', () => {
     const body = runBody(true, PARAMS, 'job', 'd1', ['2', '10'], true)
-    expect(body).toEqual({ ...PARAMS, name: 'job', dataset_id: 'd1', group_keys: ['2', '10'], allow_blank: true })
+    expect(body).toEqual({ ...PARAMS, ...NEW_DEFAULTS, name: 'job', dataset_id: 'd1', group_keys: ['2', '10'], allow_blank: true })
     expect('sample_ids' in body).toBe(false)
   })
 })
@@ -78,5 +123,47 @@ describe('rejectedGroups', () => {
     expect(rejectedGroups(new Error('x'))).toEqual([])
     expect(rejectedGroups(null)).toEqual([])
     expect(rejectedGroups(new NousApiError({ detail: { message: 'm' } }, 422))).toEqual([])
+  })
+})
+
+describe('resolutionProblem', () => {
+  const fixed = { ...ADVANCED_DEFAULTS, fixed: true, height: 1024, width: 768 }
+
+  it('accepts dynamic and a complete multiple-of-32 fixed resolution', () => {
+    expect(resolutionProblem(ADVANCED_DEFAULTS, 1048576)).toBe('')
+    expect(resolutionProblem(fixed, 1048576)).toBe('')
+  })
+
+  it('refuses a half-filled fixed resolution', () => {
+    expect(resolutionProblem({ ...fixed, width: null }, 1048576)).toBe('固定分辨率需要同时填写宽和高')
+    expect(resolutionProblem({ ...fixed, height: null, width: null }, 1048576)).toBe('固定分辨率需要同时填写宽和高')
+  })
+
+  it('refuses sizes that are not multiples of 32 or are out of range', () => {
+    expect(resolutionProblem({ ...fixed, width: 770 }, 1048576)).toBe('固定分辨率的宽和高必须是 32 的倍数')
+    expect(resolutionProblem({ ...fixed, width: 128 }, 1048576)).toBe('固定分辨率的宽和高须在 256–2048 之间')
+  })
+
+  it('ignores blank height and width on dynamic, and checks min against max pixels', () => {
+    expect(resolutionProblem({ ...ADVANCED_DEFAULTS, height: null }, 1048576)).toBe('')
+    expect(resolutionProblem({ ...ADVANCED_DEFAULTS, min_pixels: 2000000 }, 1048576)).toBe('最小像素数不能大于最大像素数')
+  })
+})
+
+describe('launch settings reasons', () => {
+  it('reports blank sample prompts only while auto samples are on', () => {
+    expect(sampleProblem(SAMPLE_DEFAULTS)).toBe('')
+    expect(sampleProblem({ ...SAMPLE_DEFAULTS, enabled: true })).toBe('样图提示词不能为空')
+    expect(sampleProblem({ ...SAMPLE_DEFAULTS, enabled: true, prompts: ['x'] })).toBe('')
+  })
+
+  it('asks for the checkpoint of a chosen resume run', () => {
+    expect(paramsProblem(ADVANCED_DEFAULTS, 1048576, { run: 'r', checkpoint: '' }, SAMPLE_DEFAULTS)).toBe('选择续训的 checkpoint')
+  })
+
+  it('keeps 开始训练 disabled with that reason, after the name', () => {
+    const ready = { canQueue: true, loading: false, count: 2, name: 'job', edit: false, blocked: [] }
+    expect(launchDisabledReason({ ...ready, problem: '固定分辨率需要同时填写宽和高' })).toBe('固定分辨率需要同时填写宽和高')
+    expect(launchDisabledReason({ ...ready, name: '', problem: 'x' })).toBe('填写任务名称')
   })
 })

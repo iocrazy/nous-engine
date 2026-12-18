@@ -6,7 +6,7 @@ function run(id: string, extra: Partial<Run> = {}): Run {
   return {
     id, name: id, status: 'completed', total_steps: 1, error: null, started_at: null, finished_at: null,
     kind: 'training', checkpoint: null, prompt: null, seed: null, published: null, source_run: null,
-    mode: 'image', groups: [], ...extra,
+    mode: 'image', groups: [], rank: null, resume: null, samples_run: null, ...extra,
   }
 }
 

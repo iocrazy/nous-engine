@@ -91,3 +91,6 @@
 .training-launch-groups li[data-problem] { box-shadow: inset 3px 0 var(--error); }
 .training-launch-groups :is(img, .training-missing) { width: 56px; height: 56px; object-fit: cover; border-radius: 4px; display: grid; place-items: center; font-size: .75rem; }
 .training-preview-inputs { display: grid; gap: .5rem; border: 1px solid var(--border); border-radius: 6px; padding: .5rem .75rem; }
+
+.training-resolution, .training-samples { display: grid; gap: .5rem; border: 1px solid var(--border); border-radius: 6px; padding: .65rem; margin: .65rem 0 0; }
+.training-resolution legend { padding: 0 .35rem; }
