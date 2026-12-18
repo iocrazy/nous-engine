@@ -61,6 +61,7 @@ def sample_view(row: TrainingSample) -> dict:
         "id": row.id, "file": row.file, "name": row.name, "caption": row.caption, "origin": row.origin,
         "type": row.type, "width": row.width, "height": row.height, "folder_id": row.folder_id,
         "position": row.position, "size": row.size, "caption_error": row.caption_error,
+        "slot": row.slot, "group_key": row.group_key, "stem": row.stem,
         "created_at": row.created_at.isoformat() if row.created_at else None,
     }
 

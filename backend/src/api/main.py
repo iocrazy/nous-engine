@@ -80,6 +80,11 @@ _MICRO_MIGRATIONS: tuple[str, ...] = (
     # 环境(测试临时库 / 老部署)也能有这一列。
     "ALTER TABLE model_runtime_overrides ADD COLUMN IF NOT EXISTS params JSONB",
     "ALTER TABLE comfy_templates ADD COLUMN IF NOT EXISTS canvas_layout JSONB",
+    # 训练工坊编辑数据集(与 alembic a3f8c2d71e56 双写)。
+    "ALTER TABLE training_datasets ADD COLUMN IF NOT EXISTS mode VARCHAR(8) NOT NULL DEFAULT 'image'",
+    "ALTER TABLE training_datasets ADD COLUMN IF NOT EXISTS slots JSON",
+    "ALTER TABLE training_samples ADD COLUMN IF NOT EXISTS slot INTEGER",
+    "ALTER TABLE training_samples ADD COLUMN IF NOT EXISTS group_key VARCHAR(255)",
 )
 
 
