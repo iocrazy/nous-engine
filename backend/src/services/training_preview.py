@@ -8,6 +8,19 @@ LORA_A = ".lora_A.weight"
 LORA_B = ".lora_B.weight"
 
 
+def flatten_rgb(path):
+    """读成 RGB;带透明通道的图先铺白底,否则透明区域会露出像素里残留的颜色。"""
+    from PIL import Image
+
+    with Image.open(path) as source:
+        if source.mode == "RGB":
+            return source.copy()
+        image = source.convert("RGBA")
+    canvas = Image.new("RGBA", image.size, "white")
+    canvas.alpha_composite(image)
+    return canvas.convert("RGB")
+
+
 def validate_lora_targets(module, weights) -> int:
     targets = dict(module.named_modules())
     names = {key.removesuffix(LORA_A) for key in weights if key.endswith(LORA_A)}
@@ -29,7 +42,6 @@ def validate_lora_targets(module, weights) -> int:
 
 def main() -> None:
     import torch
-    from PIL import Image
     from diffsynth.pipelines.qwen_image_21 import ModelConfig, QwenImage21Pipeline
     from safetensors.torch import load_file
 
@@ -56,7 +68,7 @@ def main() -> None:
         "height": config["size"],
         "num_inference_steps": config["steps"],
     }
-    edit_images = [Image.open(path).convert("RGB") for path in config["edit_images"]]
+    edit_images = [flatten_rgb(path) for path in config["edit_images"]]
     if edit_images:
         arguments["edit_image"] = edit_images
     pipe(config["prompt"], **arguments).save(output / "base.png")
