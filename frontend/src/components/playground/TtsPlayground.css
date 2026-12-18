@@ -37,7 +37,7 @@
 .tts-model { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 6px; align-items: center; }
 .tts-model small { grid-column: 1 / -1; }
 .tts-badge { padding: 1px 7px; border-radius: 10px; border: 1px solid var(--border); color: var(--muted); font-size: 11px; white-space: nowrap; }
-.tts-badge[data-state='loaded'] { color: var(--ok); border-color: currentColor; }
+.tts-badge[data-state='loaded'], .tts-badge[data-state='hosted'] { color: var(--ok); border-color: currentColor; }
 .tts-badge[data-state='loading'] { color: var(--warn); border-color: currentColor; }
 .tts-badge[data-state='failed'] { color: var(--error); border-color: currentColor; }
 

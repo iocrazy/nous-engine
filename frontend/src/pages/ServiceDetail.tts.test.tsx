@@ -22,6 +22,7 @@ vi.mock('../api/voiceLibrary', () => ({
   MAX_CLIPS_PER_VOICE: 4,
   clipAudioUrl: () => '',
   useVoiceLibrary: () => ({ data: [], isError: false }),
+  useTtsComfyHosting: () => ({ data: {} }),
   useSaveClip: () => ({ mutate: vi.fn(), isPending: false, isError: false }),
   useDeleteVoice: () => ({ mutate: vi.fn(), isError: false }),
   useDeleteClip: () => ({ mutate: vi.fn(), isError: false }),

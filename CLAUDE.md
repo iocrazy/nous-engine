@@ -352,9 +352,10 @@ The UI route `/api-keys` is the React Router path users see; the backend endpoin
 - 走 `/v1/services/{name}/predictions`(`prediction_submit._SUBMITTABLE_SOURCE_TYPES` 含 `builtin`),快照只有
   一个 `tts_suite` 节点(`nodes/tts_suite.py`,主进程内 inline 执行,不经 TTS runner)。产物经
   `image_output_storage.write_image` 落盘,返回里必须带 `items[].url`(产物回收靠它认引用)。
-- **节点不按需加载模型**(用 `get_adapter`,不是 `get_loaded_adapter`):没加载 → 任务失败,错误以
-  `model_not_ready` 开头。GPU 1 上 Drama 3 与 ComfyUI 二选一,加载时机是人的决定。
-  `tests/test_tts_all_in_one_api.py` 锁住这一点。
+- **节点不加载引擎里的模型**(用 `get_adapter`,不是 `get_loaded_adapter`):引擎里已加载 → 直接用;否则 ComfyUI
+  里有 `NousDrama3Speak` 节点 → 交给 ComfyUI(`services/tts_comfy.py`,经桥的 `render_serialized`,和出图同一条队);
+  两边都没有 → 任务失败,错误以 `model_not_ready` 开头。引擎那一份独占 GPU 1,加载时机是人的决定。
+  `tests/test_tts_all_in_one_api.py` 锁住这三条。
 - `tts_suite.MODELS` 是「模型 → 支持的模式」清单,**只登记真机验证过的**。2026-12-17 只有 `fishaudio_drama3`
   (`read` / `clone` / `dialog`);其余 TTS 模型的 Python 包在生产环境没装(cosyvoice / indextts / qwen_tts /
   voxcpm),MOSS-TTS 没验证。加模型后跑 `uv run python tests/manual/verify_tts_all_in_one.py`。
@@ -365,7 +366,7 @@ The UI route `/api-keys` is the React Router path users see; the backend endpoin
   `source_type === 'builtin' && name === 'nous-tts-all-in-one'` 挂载)。表单校验在 `ttsRequest.ts`,与后端
   `tts_suite.parse_request` 是同一套规则的两份 —— 改一边要改另一边。服务的 category 是 `app` 不是 `tts`:
   前端和 key 页把 `tts` 当「走 `/v1/audio/speech` 的模型服务」。
-- 请求在节点里用一把进程内锁排队,一次只放一条进模型(加载后 GPU 1 只剩 2–6 GiB,不叠加显存)。前提同 ComfyUI 桥:后端单进程。
+- 引擎直连时请求在节点里用一把进程内锁排队,一次只放一条进模型(加载后 GPU 1 只剩 2–6 GiB,不叠加显存)。前提同 ComfyUI 桥:后端单进程。
 
 ## 镜头边界 (shot boundary)
 

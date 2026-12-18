@@ -31,6 +31,17 @@ export function useVoiceLibrary() {
   return useQuery({ queryKey: KEY, queryFn: () => apiFetch<LibraryVoice[]>(BASE), staleTime: 30_000 })
 }
 
+/** 引擎里没加载模型时,语音请求还能不能交给 ComfyUI(模型名 → 那边装了它的节点且连得上)。 */
+export function useTtsComfyHosting() {
+  return useQuery({
+    queryKey: ['tts-backends'],
+    queryFn: () => apiFetch<{ comfyui: Record<string, boolean> }>('/api/v1/tts-all-in-one/backends'),
+    select: d => d.comfyui,
+    staleTime: 30_000,
+    retry: false,
+  })
+}
+
 /** 往音色里存一段参考音;`voiceId` 不给就先用 `name` 新建音色。 */
 export function useSaveClip() {
   const qc = useQueryClient()

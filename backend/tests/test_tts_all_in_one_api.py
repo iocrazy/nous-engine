@@ -8,8 +8,9 @@ import wave
 import pytest
 
 from src.models.database import get_session_factory
-from src.services import tts_suite, tts_suite_service
+from src.services import tts_comfy, tts_suite, tts_suite_service
 from src.services import workflow_executor as we
+from src.services.comfy.client import ComfyError
 from src.services.inference.tts_fish import FishSpeechError
 from src.services.nodes import tts_suite as node
 
@@ -216,10 +217,134 @@ async def test_an_unloaded_model_fails_fast_instead_of_loading(client, monkeypat
         async def get_loaded_adapter(self, model_id):  # 走到这里 = 在请求路径上加载了模型
             raise AssertionError("the service must not load models")
 
+    async def no_node(class_types):
+        return dict.fromkeys(class_types)
+
     monkeypatch.setattr(we, "_model_manager", Unloaded(None))
+    monkeypatch.setattr(node, "get_node_infos", no_node)
     await client.put("/api/v1/tts-all-in-one/service")
     done = await _run(client, {"mode": "read", "text": "a"})
     assert done["status"] == "failed" and "model_not_ready" in done["error"]
+
+
+NODE_INFO = {"input": {"required": {
+    "text": ["STRING", {"multiline": True, "default": ""}],
+    "seed": ["INT", {"default": 0, "min": 0, "max": 2**31 - 1}],
+    "temperature": ["FLOAT", {"default": 0.7}], "top_p": ["FLOAT", {"default": 0.7}],
+    "top_k": ["INT", {"default": 30}], "max_new_tokens": ["INT", {"default": 0}],
+    "single_chunk": ["BOOLEAN", {"default": False}]}}}
+
+
+class FakeComfy:
+    """ComfyUI 的替身:记下上传与提交的图,`history` 是它对这张图的回答。"""
+
+    def __init__(self, history: dict | None = None):
+        self.uploads, self.graphs, self.downloads = [], [], []
+        self.history = history or {"status": {"status_str": "success", "completed": True}, "outputs": {
+            "1": {"audio": [{"filename": "nous_drama3_ab.wav", "subfolder": "", "type": "temp"}]}}}
+
+    async def upload_image(self, filename, content, mime="image/png"):
+        self.uploads.append((filename, content, mime))
+        return filename
+
+    async def submit(self, graph):
+        self.graphs.append(graph)
+        return "prompt-1"
+
+    async def wait(self, prompt_id, *, timeout_s, should_abort=None):
+        return self.history
+
+    async def download(self, item):
+        self.downloads.append(item)
+        return wav(3.0)
+
+
+@pytest.fixture
+def comfy_hosted(monkeypatch):
+    """引擎里没加载 Drama 3,ComfyUI 里装了它的节点。"""
+    async def has_node(class_types):
+        return dict.fromkeys(class_types, NODE_INFO)
+
+    fake = FakeComfy()
+    monkeypatch.setattr(we, "_model_manager", FakeManager(None))
+    monkeypatch.setattr(node, "get_node_infos", has_node)
+    monkeypatch.setattr(node, "get_comfy_client", lambda: fake)
+    monkeypatch.setattr(node, "_write_media_sync", lambda data, **kw: {"url": FAKE_URL})
+    return fake
+
+
+async def test_without_the_engine_copy_the_request_goes_through_comfyui(client, comfy_hosted):
+    await client.put("/api/v1/tts-all-in-one/service")
+    done = await _run(client, {"mode": "read", "text": "你好", "seed": 7, "top_k": 5})
+    assert done["status"] == "succeeded", done
+    inputs = comfy_hosted.graphs[0]["1"]["inputs"]
+    assert comfy_hosted.graphs[0]["1"]["class_type"] == "NousDrama3Speak"
+    # 给了的用请求的,没给的用节点自己报的默认值。
+    assert inputs == {"text": "你好", "seed": 7, "top_k": 5, "temperature": 0.7, "top_p": 0.7,
+                      "max_new_tokens": 0, "single_chunk": False}
+    assert comfy_hosted.downloads == [{"filename": "nous_drama3_ab.wav", "subfolder": "", "type": "temp"}]
+    out = done["output"]["outputs"]["tts"]
+    assert out["backend"] == "comfyui" and out["duration_seconds"] == pytest.approx(3.0)
+    assert out["audio_url"] == FAKE_URL and out["items"] == [{"url": FAKE_URL, "kind": "audio"}]
+
+
+async def test_comfyui_gets_library_clips_as_uploaded_files_per_speaker(client, comfy_hosted):
+    await client.put("/api/v1/tts-all-in-one/service")
+    await _new_voice(client, "甲", clips=2)
+    await _new_voice(client, "乙", clips=1)
+    done = await _run(client, {"mode": "dialog", "voices": "甲,乙",
+                               "text": "<|speaker:0|>一<|speaker:1|>二"})
+    assert done["status"] == "succeeded", done
+    import json
+    refs = json.loads(comfy_hosted.graphs[0]["1"]["inputs"]["references"])
+    assert [(r["speaker"], r["text"]) for r in refs] == [(0, "第0段。"), (0, "第1段。"), (1, "第0段。")]
+    assert [r["file"] for r in refs] == [name for name, _, _ in comfy_hosted.uploads]
+    # 三段内容相同 → 同一个文件名:参考音在 ComfyUI 的输入目录里不会越积越多。
+    assert len({name for name, _, _ in comfy_hosted.uploads}) == 1
+    assert all(name.startswith("nous_tts_") and "/" not in name for name, _, _ in comfy_hosted.uploads)
+
+
+async def test_a_loaded_engine_copy_wins_over_comfyui(client, drama3, monkeypatch):
+    async def never(class_types):
+        raise AssertionError("ComfyUI must not be asked while the engine copy is loaded")
+
+    monkeypatch.setattr(node, "get_node_infos", never)
+    await client.put("/api/v1/tts-all-in-one/service")
+    done = await _run(client, {"mode": "read", "text": "a"})
+    assert done["status"] == "succeeded" and done["output"]["outputs"]["tts"]["backend"] == "engine"
+
+
+@pytest.mark.parametrize("history, needle", [
+    ({"status": {"status_str": "error", "completed": False, "messages": [
+        ["execution_error", {"node_id": "1", "node_type": "NousDrama3Speak",
+                             "exception_message": "CUDA out of memory"}]]}, "outputs": {}},
+     "CUDA out of memory"),
+    ({"status": {"status_str": "success", "completed": True}, "outputs": {}}, "没有产出音频"),
+])
+async def test_a_comfyui_failure_fails_the_task_with_its_reason(client, comfy_hosted, history, needle):
+    comfy_hosted.history = history
+    await client.put("/api/v1/tts-all-in-one/service")
+    done = await _run(client, {"mode": "read", "text": "a"})
+    assert done["status"] == "failed" and needle in done["error"], done
+
+
+async def test_comfyui_rejecting_the_graph_fails_the_task(client, comfy_hosted, monkeypatch):
+    async def refuse(graph):
+        raise ComfyError("ComfyUI 拒绝了工作流", status_code=422)
+
+    monkeypatch.setattr(comfy_hosted, "submit", refuse)
+    await client.put("/api/v1/tts-all-in-one/service")
+    done = await _run(client, {"mode": "read", "text": "a"})
+    assert done["status"] == "failed" and "拒绝了工作流" in done["error"]
+
+
+def test_the_comfyui_graph_always_carries_a_seed_the_node_accepts():
+    req = tts_suite.parse_request({"mode": "read", "text": "a"})
+    seeds = {tts_comfy.build_graph(req, [], NODE_INFO)["1"]["inputs"]["seed"] for _ in range(4)}
+    assert len(seeds) > 1 and all(0 <= s < 2**31 for s in seeds)   # 没给种子 → 每次抽一个
+    big = tts_suite.parse_request({"mode": "read", "text": "a", "seed": 2**40 + 5})
+    assert tts_comfy.build_graph(big, [], NODE_INFO)["1"]["inputs"]["seed"] == 5
+    assert "references" not in tts_comfy.build_graph(req, [], NODE_INFO)["1"]["inputs"]
 
 
 async def test_a_server_error_fails_the_task_and_releases_the_model(client, monkeypatch):
@@ -255,3 +380,15 @@ async def test_requests_reach_the_model_one_at_a_time(client, drama3):
     results = await asyncio.gather(*[_run(client, {"mode": "read", "text": f"第{i}句"})
                                      for i in range(3)])
     assert [r["status"] for r in results] == ["succeeded"] * 3 and peak == 1
+
+
+@pytest.mark.parametrize("installed", [True, False])
+async def test_the_admin_can_see_whether_comfyui_can_take_requests(client, monkeypatch, installed):
+    from src.api.routes import tts_suite as route
+
+    async def infos(class_types):
+        return dict.fromkeys(class_types, NODE_INFO if installed else None)
+
+    monkeypatch.setattr(route, "get_node_infos", infos)
+    r = await client.get("/api/v1/tts-all-in-one/backends")
+    assert r.status_code == 200 and r.json() == {"comfyui": {"fishaudio_drama3": installed}}

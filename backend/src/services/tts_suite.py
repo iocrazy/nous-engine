@@ -173,15 +173,16 @@ def parse_request(data: dict) -> SuiteRequest:
                         inline_reference=inline, sampling=sampling)
 
 
-def build_fish_payload(req: SuiteRequest, voices: dict[str, list[Reference]]) -> dict:
-    """请求 + 已取出的音色 → Fish 服务端 `/v1/tts` 的 JSON 请求体(音频是 base64)。
+def collect_references(req: SuiteRequest,
+                       voices: dict[str, list[Reference]]) -> list[tuple[Reference, int | None]]:
+    """这条请求用到的参考片段,按顺序,每段带它属于哪个角色(只有对白模式才有)。
 
     `voices`:音色名 → 它的参考片段。名字不在里面 = 音色库里没有,抛 SuiteInputError。
+    两条加载路径(引擎直连 / ComfyUI 托管)都从这里取,参考音的规则只有这一份。
     """
-    references: list[dict] = []
+    references: list[tuple[Reference, int | None]] = []
     if req.inline_reference is not None:
-        references.append({"audio": base64.b64encode(req.inline_reference.audio).decode(),
-                           "text": req.inline_reference.text})
+        references.append((req.inline_reference, None))
     for index, name in enumerate(req.voice_names):
         if not name:
             continue
@@ -190,11 +191,18 @@ def build_fish_payload(req: SuiteRequest, voices: dict[str, list[Reference]]) ->
             raise SuiteInputError(f"音色库里没有「{name}」")
         if not clips:
             raise SuiteInputError(f"音色「{name}」还没有参考片段")
-        for clip in clips:
-            ref: dict = {"audio": base64.b64encode(clip.audio).decode(), "text": clip.text}
-            if req.mode == MODE_DIALOG:
-                ref["speaker"] = index
-            references.append(ref)
+        references.extend((clip, index if req.mode == MODE_DIALOG else None) for clip in clips)
+    return references
+
+
+def build_fish_payload(req: SuiteRequest, voices: dict[str, list[Reference]]) -> dict:
+    """请求 + 已取出的音色 → Fish 服务端 `/v1/tts` 的 JSON 请求体(音频是 base64)。"""
+    references: list[dict] = []
+    for clip, speaker in collect_references(req, voices):
+        ref: dict = {"audio": base64.b64encode(clip.audio).decode(), "text": clip.text}
+        if speaker is not None:
+            ref["speaker"] = speaker
+        references.append(ref)
     payload: dict = {"text": req.text, "format": "wav", **req.sampling}
     if references:
         payload["references"] = references
