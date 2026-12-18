@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import signal
+import subprocess
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -152,6 +153,60 @@ async def preflight(config: TrainingConfig, *, probe_trainer: bool = False) -> d
         "missing": missing, "trainer_path": str(config.trainer) if config.trainer else None,
         "trainer_error": trainer_error, "gpu": gpu_info, "gpu_error": gpu_error,
         "storage_error": storage_error, "free_bytes": free_bytes,
+    }
+
+
+MEMINFO = Path("/proc/meminfo")
+HARDWARE_GPU_FIELDS = (
+    ("name", "name", str), ("temperature_c", "temperature.gpu", int), ("utilization_percent", "utilization.gpu", int),
+    ("power_w", "power.draw", float), ("power_limit_w", "power.limit", float), ("fan_percent", "fan.speed", int),
+    ("memory_used_mib", "memory.used", int), ("memory_total_mib", "memory.total", int),
+)
+
+
+def _hardware_gpu(gpu: str) -> dict | None:
+    if not GPU_UUID.fullmatch(gpu):
+        return None
+    try:
+        result = subprocess.run(
+            ["nvidia-smi", "--id", gpu, "--query-gpu=" + ",".join(field for _, field, _ in HARDWARE_GPU_FIELDS),
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=8, check=True,
+        )
+        row = next(csv.reader([result.stdout.strip()], skipinitialspace=True))
+        if len(row) != len(HARDWARE_GPU_FIELDS):
+            raise ValueError("nvidia-smi 输出列数不符")
+        return {
+            key: None if value.strip() in ("[N/A]", "N/A", "[Not Supported]") else cast(value.strip())
+            for (key, _, cast), value in zip(HARDWARE_GPU_FIELDS, row)
+        }
+    except (OSError, ValueError, StopIteration, subprocess.SubprocessError):
+        return None
+
+
+def _hardware_memory() -> dict | None:
+    try:
+        values = {}
+        for line in MEMINFO.read_text().splitlines():
+            key, _, rest = line.partition(":")
+            if key in ("MemTotal", "MemAvailable"):
+                values[key] = int(rest.split()[0])  # kB
+        total, available = values["MemTotal"], values["MemAvailable"]
+    except (OSError, ValueError, IndexError, KeyError):
+        return None
+    return {"used_mib": (total - available) // 1024, "total_mib": total // 1024}
+
+
+def hardware(config: TrainingConfig) -> dict:
+    """训练卡、CPU、内存的即时读数;读不到的部分为 None,不抛异常。"""
+    try:
+        load = os.getloadavg()[0]
+    except OSError:
+        load = 0.0
+    return {
+        "gpu": _hardware_gpu(config.gpu),
+        "cpu": {"load_1m": float(load), "cores": os.cpu_count() or 1},
+        "memory": _hardware_memory(),
     }
 
 

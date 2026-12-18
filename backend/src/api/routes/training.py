@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
 from tempfile import NamedTemporaryFile
@@ -162,7 +163,7 @@ def _run_view(run: TrainingRun, samples_run: str | None = None) -> dict:
     return {
         "id": run.id, "dataset_id": run.dataset_id, "name": run.name, "status": run.status,
         "created_at": run.created_at, "started_at": run.started_at, "finished_at": run.finished_at,
-        "error": run.error, "kind": kind,
+        "error": run.error, "kind": kind, "notes": run.notes,
         "total_steps": _total_steps(run.spec),
         "source_run": run.spec.get("source_run"),
         "resume": run.spec.get("resume"), "rank": run.spec.get("rank"),
@@ -365,6 +366,53 @@ async def get_run(run_id: str, session: AsyncSession = Depends(get_async_session
         metrics["artifacts"] = []
     samples = (await _samples_runs(session, [run.id])).get(run.id) if kind == "training" else None
     return {**_run_view(run, samples), **metrics}
+
+
+NOTES_MAX = 4000
+
+
+class NotesInput(BaseModel):
+    notes: str  # 长度在路由里校验:超长要显式 422,pydantic 的 max_length 会被全局处理器变成 400
+
+
+@router.patch("/runs/{run_id}")
+async def update_run_notes(run_id: str, body: NotesInput, session: AsyncSession = Depends(get_async_session)):
+    if len(body.notes) > NOTES_MAX:
+        raise HTTPException(422, f"备注最多 {NOTES_MAX} 个字符")
+    if "\x00" in body.notes:  # PostgreSQL 的 text 存不了 NUL,不拦会是 500
+        raise HTTPException(422, "备注不能包含 NUL 字符")
+    run = await _run(session, run_id)
+    run.notes = body.notes or None  # 原样保存:不裁剪空白,换行、引号、反斜杠往返一致
+    await session.commit()
+    kind = run.spec.get("kind", "training")
+    samples = (await _samples_runs(session, [run.id])).get(run.id) if kind == "training" else None
+    return _run_view(run, samples)
+
+
+def _training_args(directory: Path) -> dict | None:
+    path = directory / "training_args.json"
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+@router.get("/runs/{run_id}/config")
+async def get_run_config(run_id: str, session: AsyncSession = Depends(get_async_session)):
+    run = await _run(session, run_id)
+    spec = dict(run.spec)
+    if "samples" in spec:
+        spec["samples"] = {"count": len(spec["samples"])}
+    arguments = await to_thread.run_sync(_training_args, studio.settings().data / "runs" / run.id)
+    return {"spec": spec, "arguments": arguments}
+
+
+@router.get("/hardware")
+async def get_hardware():
+    return await to_thread.run_sync(studio.hardware, studio.settings())
 
 
 def _count_samples(directory: Path) -> int:
