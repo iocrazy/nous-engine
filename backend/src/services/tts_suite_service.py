@@ -50,7 +50,9 @@ async def ensure(session: AsyncSession) -> tuple[ServiceInstance, bool]:
         svc = ServiceInstance(
             name=tts_suite.SERVICE_NAME, type="workflow", status="active",
             source_type=tts_suite.SOURCE_TYPE, source_name=tts_suite.SOURCE_NAME,
-            category="tts", meter_dim="calls", snapshot_schema_version=1, version=0,
+            # category 用 "app"(与 ComfyUI 模板服务同类):"tts" 在前端和 key 页代表
+            # 「走 /v1/audio/speech 的模型服务」,这个服务走 predictions。
+            category="app", meter_dim="calls", snapshot_schema_version=1, version=0,
             workflow_snapshot={}, exposed_inputs=[], exposed_outputs=[])
         _apply_contract(svc)
         session.add(svc)

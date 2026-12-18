@@ -225,7 +225,11 @@ export function paramSlot(p: ExposedParam): string | undefined {
   return p.input_name ?? p.param_key
 }
 
-export function endpointFor(svc: Pick<ServiceRow, 'name' | 'category'>): string {
+export function endpointFor(
+  svc: Pick<ServiceRow, 'name' | 'category'> & Partial<Pick<ServiceRow, 'source_type'>>,
+): string {
+  // 契约写在后端代码里的服务(nous-tts-all-in-one)只走 predictions。
+  if (svc.source_type === 'builtin') return `POST /v1/services/${svc.name}/predictions`
   // model-backed 服务按 category 给对应 OpenAI 兼容端点(2026-06-21:此前非 llm 全误落
   // /v1/apps/.../run —— embedding/tts/image/asr 服务卡显示的端点都是错的)。与 keys.ts
   // 的 endpointsFor 口径一致。workflow/app 类无 category 走 /v1/apps/.../run。

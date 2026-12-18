@@ -159,6 +159,7 @@ async def test_creating_the_service_is_idempotent(client):
     assert (again["id"], again["version"]) == (first["id"], 1)
     assert first["models"] == {"fishaudio_drama3": ["read", "clone", "dialog"]}
     schema = (await client.get(f"{SERVICE}/schema")).json()
+    assert (schema["category"], schema["source_type"]) == ("app", "builtin")
     assert schema["input_schema"]["properties"]["mode"]["enum"] == ["read", "clone", "dialog"]
 
 

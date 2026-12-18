@@ -348,6 +348,10 @@ The UI route `/api-keys` is the React Router path users see; the backend endpoin
 - 音色库 = `library_voices` + `library_voice_clips`(参考音字节存库,列表查询不捞),管理面
   `/api/v1/voice-library/*`,数据面 `GET /v1/voices` 只给名字。与旧的 `voice_presets`(`/api/v1/voices`,
   绑定单个引擎的参数预设)无关。音色名不能含逗号(`voices` 入参用逗号分隔各角色)。
+- 专用 Playground:`frontend/src/components/playground/TtsPlayground.tsx`(服务页按
+  `source_type === 'builtin' && name === 'nous-tts-all-in-one'` 挂载)。表单校验在 `ttsRequest.ts`,与后端
+  `tts_suite.parse_request` 是同一套规则的两份 —— 改一边要改另一边。服务的 category 是 `app` 不是 `tts`:
+  前端和 key 页把 `tts` 当「走 `/v1/audio/speech` 的模型服务」。
 - 请求在节点里用一把进程内锁排队,一次只放一条进模型(加载后 GPU 1 只剩 2–6 GiB,不叠加显存)。前提同 ComfyUI 桥:后端单进程。
 
 ## 镜头边界 (shot boundary)

@@ -1,0 +1,79 @@
+.tts-playground { display: grid; gap: 10px; min-width: 0; font-size: 12px; color: var(--text); }
+.tts-playground button, .tts-playground select, .tts-playground input:not([type='range']):not([type='file']), .tts-playground textarea {
+  min-height: 30px; padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px;
+  color: var(--text); background: var(--bg); font: inherit; max-width: 100%; min-width: 0;
+}
+.tts-playground textarea { width: 100%; resize: vertical; line-height: 1.55; }
+.tts-playground select, .tts-playground input[type='file'] { width: 100%; }
+.tts-playground button { display: inline-flex; align-items: center; justify-content: center; gap: 5px; }
+.tts-playground button:not(:disabled) { cursor: pointer; }
+.tts-playground button:disabled { opacity: .55; }
+.tts-playground button[aria-pressed='true'] {
+  color: var(--type-tts, var(--accent)); border-color: var(--type-tts, var(--accent));
+  background: color-mix(in srgb, var(--type-tts, var(--accent)) 14%, var(--bg));
+}
+.tts-playground .tts-primary { background: var(--accent); color: var(--on-accent, #101117); border-color: var(--accent); font-weight: 600; }
+.tts-playground .tts-icon { min-height: 24px; padding: 3px 5px; color: var(--muted); flex: none; }
+.tts-playground .tts-link { justify-content: flex-start; border: 0; background: none; padding: 0; min-height: 0; color: var(--text); font-weight: 600; text-align: left; overflow-wrap: anywhere; }
+.tts-playground :is(button, select, input, textarea, summary):focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+.tts-modes { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.tts-modes .tts-hint { margin-inline-start: 6px; }
+.tts-workspace { display: grid; grid-template-columns: minmax(210px, 270px) minmax(0, 1fr) minmax(200px, 250px); gap: 10px; align-items: start; }
+.tts-panel { min-width: 0; background: var(--card); border: 1px solid var(--border); border-radius: 8px; }
+.tts-block { display: grid; gap: 7px; padding: 10px; min-width: 0; }
+.tts-block + .tts-block, .tts-panel > footer { border-top: 1px solid var(--border); }
+.tts-block h3 { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; margin: 0; font-size: 12px; font-weight: 600; }
+.tts-block h3 small, .tts-voice-row small, .tts-model small { color: var(--muted); font-weight: 400; }
+.tts-block h3 small[data-over='true'] { color: var(--error); }
+.tts-block > summary { cursor: pointer; color: var(--muted); }
+.tts-block pre { margin: 0; padding: 8px; overflow: auto; max-height: 260px; background: var(--bg); border-radius: 6px; font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.tts-hint { margin: 0; color: var(--muted); line-height: 1.5; }
+.tts-error { margin: 0; color: var(--error); line-height: 1.5; overflow-wrap: anywhere; }
+.tts-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.tts-meta { justify-content: space-between; color: var(--muted); }
+.tts-meta a { display: inline-flex; align-items: center; gap: 4px; color: var(--accent); }
+
+.tts-model { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 6px; align-items: center; }
+.tts-model small { grid-column: 1 / -1; }
+.tts-badge { padding: 1px 7px; border-radius: 10px; border: 1px solid var(--border); color: var(--muted); font-size: 11px; white-space: nowrap; }
+.tts-badge[data-state='loaded'] { color: var(--ok); border-color: currentColor; }
+.tts-badge[data-state='loading'] { color: var(--warn); border-color: currentColor; }
+.tts-badge[data-state='failed'] { color: var(--error); border-color: currentColor; }
+
+.tts-voices { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; max-height: 260px; overflow-y: auto; }
+.tts-voice-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 6px; }
+.tts-clip { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 3px 6px; align-items: start; margin-top: 5px; padding: 6px; background: var(--bg); border-radius: 6px; }
+.tts-clip audio { grid-column: 1 / -1; }
+.tts-clip p { margin: 0; color: var(--muted); overflow-wrap: anywhere; }
+.tts-playground audio { width: 100%; height: 34px; }
+.tts-save { display: grid; gap: 6px; padding-top: 8px; border-top: 1px dashed var(--border); }
+.tts-drop { display: flex; align-items: center; gap: 6px; padding: 8px; border: 1px dashed var(--border); border-radius: 6px; color: var(--muted); cursor: pointer; overflow-wrap: anywhere; }
+.tts-drop:focus-within { outline: 2px solid var(--accent); }
+.tts-drop input { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); }
+.tts-speaker { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 6px; color: var(--muted); }
+
+.tts-line { display: grid; grid-template-columns: minmax(90px, 150px) minmax(0, 1fr) auto; gap: 5px; align-items: center; }
+.tts-line input { width: 100%; }
+.tts-tags { display: flex; flex-wrap: wrap; gap: 4px; }
+.tts-playground .tts-tags button { min-height: 24px; padding: 2px 7px; font-family: ui-monospace, monospace; font-size: 11px; color: var(--muted); }
+.tts-center details > :not(summary) { margin-top: 6px; }
+
+.tts-slider { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 6px; color: var(--muted); }
+.tts-slider input { grid-column: 1 / -1; width: 100%; accent-color: var(--accent); }
+.tts-slider output { color: var(--text); font-variant-numeric: tabular-nums; }
+.tts-seed { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 5px; align-items: end; }
+.tts-seed label { display: grid; gap: 3px; color: var(--muted); }
+.tts-seed input { width: 100%; }
+.tts-panel > footer { display: grid; gap: 6px; padding: 10px; }
+
+@media (max-width: 1000px) {
+  .tts-workspace { grid-template-columns: minmax(0, 1fr) minmax(200px, 250px); }
+  .tts-left { grid-column: 1 / -1; }
+}
+@media (max-width: 670px) {
+  .tts-workspace { grid-template-columns: minmax(0, 1fr); }
+  .tts-line { grid-template-columns: minmax(0, 1fr) auto; }
+  .tts-line select { grid-column: 1 / -1; }
+}
+.tts-playground input[type='file'] { color: var(--muted); font-size: 11px; }

@@ -75,6 +75,13 @@ curl "$BASE/v1/voices" -H "Authorization: Bearer sk-..."
 片段限制:WAV / MP3 / FLAC / OGG,每段最大 10 MB、最长 60 秒(时长只对 WAV 检查),名字不能含逗号。
 旧的 `/api/v1/voices`(绑定单个引擎的参数预设)是另一回事,没有动。
 
+## Playground
+
+服务详情页的 Playground 是专用界面(`frontend/src/components/playground/TtsPlayground.tsx`):
+左栏是模型(加载 / 卸载,ComfyUI 在出图时不让加载)、当前模式的声音设置和音色库(试听、删除、存入新片段);
+中间是文本(对白模式逐句选角色,也可以粘贴带 `<|speaker:N|>` 的整段剧本)、结果和请求预览;右栏是温度、Top P、种子。
+表单里拦的规则与后端一致(`ttsRequest.ts` 对应 `tts_suite.parse_request`),改一边要改另一边。
+
 ## 加一个模型
 
 1. 让它在生产环境真的能加载、能出声(2026-12-17 时,CosyVoice 2 / IndexTTS-2 / Qwen3-TTS / VoxCPM 2
