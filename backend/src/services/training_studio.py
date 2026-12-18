@@ -428,9 +428,27 @@ def live_samples_enabled(spec: dict) -> bool:
     return (spec.get("auto_samples") or {}).get("when") == "during"
 
 
+LIVE_SAMPLES_MAX_CHECKPOINTS = 30  # 训练中样图最多出这么多列 checkpoint(不含底模)
+
+
+def live_checkpoint_count(spec: dict) -> int:
+    """训练器将保存的 checkpoint 个数,按算术求,不列名字(步数可能极大)。"""
+    every = spec.get("save_steps") or 0
+    if not every:
+        return spec["epochs"]
+    total = total_steps(spec)
+    return total // every + (1 if total % every else 0)
+
+
+def live_sample_has_base(spec: dict) -> bool:
+    """续训的模型在训练开始时已载入原 checkpoint:那时出的图不是底模,不出 base 列。"""
+    return not spec.get("resume")
+
+
 def live_sample_stems(spec: dict) -> list[str]:
-    """训练中样图的各列:底模 + 训练器将保存的每个 checkpoint(名字按训练器规则由步数推出)。
-    设了 save_steps 只写 step-N,末尾不整除时补一个 step-<总步数>;否则每轮一个 epoch-<i>(从 0 起)。"""
+    """训练中样图的各列:底模(续训没有)+ 训练器将保存的每个 checkpoint(名字按训练器规则由步数推出)。
+    设了 save_steps 只写 step-N,末尾不整除时补一个 step-<总步数>;否则每轮一个 epoch-<i>(从 0 起)。
+    调用方先用 live_checkpoint_count 确认个数在上限内:这里会逐个列出。"""
     every = spec.get("save_steps") or 0
     if every:
         total = total_steps(spec)
@@ -440,7 +458,7 @@ def live_sample_stems(spec: dict) -> list[str]:
         names = [f"step-{step}" for step in steps]
     else:
         names = [f"epoch-{index}" for index in range(spec["epochs"])]
-    return ["base", *names]
+    return [*(["base"] if live_sample_has_base(spec) else []), *names]
 
 
 def live_sample_images(spec: dict) -> list[str]:
@@ -478,6 +496,7 @@ def training_command(config: TrainingConfig, model: Path, dataset: Path, directo
     live.write_text(json.dumps({
         **{key: auto[key] for key in ("prompts", "seed", "size", "steps")},
         "edit_images": _live_edit_images(dataset, spec), "output": str(directory),
+        "base": live_sample_has_base(spec),
     }, ensure_ascii=False), encoding="utf-8")
     return [python, str(ENTRY_SCRIPT), str(live), script, *arguments]
 

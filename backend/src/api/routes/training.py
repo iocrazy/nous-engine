@@ -176,6 +176,8 @@ def _live_samples(run: TrainingRun) -> dict | None:
     """训练中样图的网格:各提示词、应有的各列与已写好的图数(只数应有的文件名,正在写的 .半张 不算)。"""
     if not studio.live_samples_enabled(run.spec):
         return None
+    if studio.live_checkpoint_count(run.spec) > studio.LIVE_SAMPLES_MAX_CHECKPOINTS:
+        return None  # 提交时已拒;异常行不在列表视图里列出巨量名字
     expected = set(studio.live_sample_images(run.spec))
     try:  # 列表页每行都会走到这里:列一次目录,不逐个文件 stat
         with os.scandir(studio.settings().data / "runs" / run.id) as entries:
@@ -387,6 +389,10 @@ async def create_run(body: RunInput, session: AsyncSession = Depends(get_async_s
         spec["mode"] = "edit"
     else:
         samples = _image_snapshot(body, rows)
+    if body.auto_samples is not None and body.auto_samples.when == "during" and studio.live_checkpoint_count(
+            {**spec, "samples": samples}) > studio.LIVE_SAMPLES_MAX_CHECKPOINTS:
+        raise HTTPException(422, f"训练中出样图最多支持 {studio.LIVE_SAMPLES_MAX_CHECKPOINTS} 个 checkpoint,"
+                                 "请调大保存间隔或改为训练完成后")
     return await _enqueue(session, data.id, body.name.strip(), {**spec, "samples": samples}, environment)
 
 

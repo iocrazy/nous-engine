@@ -55,7 +55,8 @@ def test_during_mode_wraps_trainer_script(tmp_path):
     assert Path(argv[2]) == tmp_path / "out" / "live_samples.json"
     written = json.loads(Path(argv[2]).read_text())
     assert written == {"prompts": AUTO["prompts"], "seed": AUTO["seed"], "size": AUTO["size"],
-                       "steps": AUTO["steps"], "edit_images": [], "output": str(tmp_path / "out")}
+                       "steps": AUTO["steps"], "edit_images": [], "output": str(tmp_path / "out"),
+                       "base": True}
 
 
 def test_live_sample_names_follow_trainer_naming():
@@ -214,19 +215,25 @@ EVENTS.append("trainer done")
 """
 
 
-def fake_training(tmp_path, monkeypatch, *, fail_on=None):
-    """装好假 torch / diffsynth;返回 (events, 训练器脚本, 配置文件, 输出目录)。fail_on:第几次出图调用抛 OOM。"""
+def fake_training(tmp_path, monkeypatch, *, fail_on=None, fail_save=None, fail_restore=None, base=None):
+    """装好假 torch / diffsynth;返回 (events, 训练器脚本, 输出目录)。fail_on:第几次出图调用抛 OOM;
+    fail_save:写到这个文件名时先写一半再抛错;fail_restore:第几次 set_timesteps 抛错;base:写进配置的 base 键。"""
     events = []
-    calls = {"n": 0}
+    calls = {"n": 0, "restore": 0}
 
     class Result:
         def save(self, path):
             Path(path).write_bytes(b"png")
             events.append(("save", Path(path).name))
+            if Path(path).name == fail_save:
+                raise OSError("No space left on device")
 
     class Scheduler:
         def set_timesteps(self, steps, training=False):
+            calls["restore"] += 1
             events.append(("set_timesteps", steps, training))
+            if calls["restore"] == fail_restore:
+                raise RuntimeError("scheduler broken")
 
     class Pipe:
         scheduler = Scheduler()
@@ -253,13 +260,21 @@ def fake_training(tmp_path, monkeypatch, *, fail_on=None):
 
     torch = ModuleType("torch")
     torch.no_grad = nullcontext
+    torch.cuda = SimpleNamespace(is_available=lambda: True, empty_cache=lambda: events.append("empty_cache"))
     diffsynth = ModuleType("diffsynth")
     diffusion = ModuleType("diffsynth.diffusion")
     logger = ModuleType("diffsynth.diffusion.logger")
     runner = ModuleType("diffsynth.diffusion.runner")
     logger.ModelLogger = ModelLogger
     runner.launch_training_task = launch_training_task
-    diffusion.logger, diffusion.runner = logger, runner
+
+    def submodule(name):  # `from diffsynth.diffusion import logger, runner` 时记下当时的 sys.path[0]
+        if name not in ("logger", "runner"):
+            raise AttributeError(name)
+        events.append(("import", name, sys.path[0]))
+        return {"logger": logger, "runner": runner}[name]
+
+    diffusion.__getattr__ = submodule
     diffusion.launch_training_task = launch_training_task
     diffusion.EVENTS, diffusion.ACCELERATOR, diffusion.MODEL = events, accelerator, model
     diffusion.__all__ = ["launch_training_task", "EVENTS", "ACCELERATOR", "MODEL"]
@@ -277,8 +292,11 @@ def fake_training(tmp_path, monkeypatch, *, fail_on=None):
     output = tmp_path / "out"
     output.mkdir()
     config_file = output / "live_samples.json"
-    config_file.write_text(json.dumps({"prompts": ["p0", "p1"], "seed": 3, "size": 512, "steps": 5,
-                                       "edit_images": [str(edit)], "output": str(output)}))
+    config = {"prompts": ["p0", "p1"], "seed": 3, "size": 512, "steps": 5,
+              "edit_images": [str(edit)], "output": str(output)}
+    if base is not None:
+        config["base"] = base
+    config_file.write_text(json.dumps(config))
     monkeypatch.setattr(sys, "path", list(sys.path))
     monkeypatch.setattr(sys, "argv", ["training_entry.py", str(config_file), str(trainer), "--output_path", "x"])
     return events, trainer, output
@@ -288,10 +306,12 @@ def test_entry_script_renders_after_each_save_and_restores_training_mode(tmp_pat
     events, trainer, output = fake_training(tmp_path, monkeypatch)
     training_entry.main()
 
-    assert events[0] == ("argv", [str(trainer), "--output_path", "x"])
+    assert events[:2] == [("import", "logger", str(trainer.parent)), ("import", "runner", str(trainer.parent))]
+    assert events[2] == ("argv", [str(trainer), "--output_path", "x"])
+    assert "empty_cache" not in events
     shape = [event if isinstance(event, str) else
              (event[0], event[1]) if event[0] in ("render", "checkpoint", "save") else
-             event if event[0] == "set_timesteps" else event[0] for event in events[1:]]
+             event if event[0] == "set_timesteps" else event[0] for event in events[3:]]
     stem_block = lambda stem: [("render", "p0"), ("save", f".{stem}-p0.png"),  # noqa: E731
                                ("render", "p1"), ("save", f".{stem}-p1.png"), ("set_timesteps", 1000, True)]
     assert shape == [*stem_block("base"), "launch",
@@ -322,6 +342,7 @@ def test_entry_script_survives_render_failure(tmp_path, monkeypatch, capsys, fai
         "step-3.safetensors", "step-6.safetensors"]
     # 每个 checkpoint 之后都切回了训练态,包括出图失败的那一次
     assert events.count(("set_timesteps", 1000, True)) == 3
+    assert events.count("empty_cache") == 1
     captured = capsys.readouterr()
     assert f"[samples] {stem} failed: CUDA out of memory" in captured.out
     assert "Traceback" in captured.err and "RuntimeError: CUDA out of memory" in captured.err
@@ -335,3 +356,92 @@ def test_entry_script_runs_trainer_with_its_own_directory_first_on_path(tmp_path
     _events, trainer, _output = fake_training(tmp_path, monkeypatch)
     training_entry.main()
     assert sys.path[0] == str(trainer.parent)
+
+
+def test_entry_script_removes_partial_file_when_save_fails(tmp_path, monkeypatch, capsys):
+    events, _trainer, output = fake_training(tmp_path, monkeypatch, fail_save=".step-3-p0.png")
+    training_entry.main()
+    assert events[-1] == "trainer done"
+    names = {path.name for path in output.iterdir()}
+    assert ".step-3-p0.png" not in names and "step-3-p0.png" not in names
+    assert {"step-6-p0.png", "step-6-p1.png"} <= names
+    assert "[samples] step-3 failed: No space left on device" in capsys.readouterr().out
+    assert events.count("empty_cache") == 1
+
+
+def test_entry_script_fails_training_when_scheduler_cannot_be_restored(tmp_path, monkeypatch, capsys):
+    """切不回训练态就不能继续训:异常往外抛,训练进程失败,原因进日志。"""
+    events, _trainer, _output = fake_training(tmp_path, monkeypatch, fail_restore=2)  # step-3 之后那一次
+    with pytest.raises(training_entry.TrainingModeLost, match="scheduler broken"):
+        training_entry.main()
+    assert "trainer done" not in events
+    assert ("checkpoint", "step-6.safetensors") not in events
+    assert "[samples] step-3 failed" not in capsys.readouterr().out
+
+
+def test_entry_script_skips_base_when_config_says_so(tmp_path, monkeypatch):
+    events, _trainer, output = fake_training(tmp_path, monkeypatch, base=False)
+    training_entry.main()
+    kinds = [event if isinstance(event, str) else event[0] for event in events]
+    assert kinds.index("launch") < kinds.index("render")
+    assert not any(path.name.startswith("base") for path in output.iterdir())
+    assert {"step-3-p0.png", "step-6-p1.png"} <= {path.name for path in output.iterdir()}
+
+
+# ---------------------------------------------------------------- 续训不出 base、checkpoint 上限
+
+
+def test_resume_run_has_no_base_column(tmp_path):
+    resume = {"run": "0" * 32, "checkpoint": "epoch-0.safetensors"}
+    spec = {**SPEC, "save_steps": 0, "auto_samples": DURING, "resume": resume}
+    assert studio.live_sample_stems(spec) == ["epoch-0", "epoch-1"]
+    assert studio.live_sample_images(spec)[0] == "epoch-0-p0.png"
+    argv = build(tmp_path, spec)
+    assert json.loads(Path(argv[2]).read_text())["base"] is False
+    argv = build(tmp_path, {**spec, "resume": None})
+    assert json.loads(Path(argv[2]).read_text())["base"] is True
+
+
+def test_live_checkpoint_count_is_arithmetic():
+    spec = {"samples": [{}] * 10, "repeat": 1, "epochs": 3}
+    assert studio.live_checkpoint_count({**spec, "save_steps": 0}) == 3
+    assert studio.live_checkpoint_count({**spec, "save_steps": 12}) == 3
+    assert studio.live_checkpoint_count({**spec, "save_steps": 10}) == 3
+    huge = {"samples": [{}] * 2000, "repeat": 100, "epochs": 100, "save_steps": 1}
+    assert studio.live_checkpoint_count(huge) == 20_000_000  # 不建列表,瞬间算出
+
+
+CAP = "训练中出样图最多支持 30 个 checkpoint,请调大保存间隔或改为训练完成后"
+
+
+@pytest.mark.asyncio
+async def test_during_mode_caps_checkpoints(db_client, tmp_path, monkeypatch):
+    setup_trainer(tmp_path, monkeypatch)
+    dataset_id, sample_id = await create_sample(db_client)
+
+    async def post(auto, **extra):
+        return await db_client.post(RUNS, json={"name": "x", "dataset_id": dataset_id, "sample_ids": [sample_id],
+                                                "auto_samples": auto, **extra})
+
+    for extra in ({"epochs": 31}, {"epochs": 1, "repeat": 31, "save_steps": 1}):
+        response = await post(DURING, **extra)
+        assert response.status_code == 422 and CAP in response.text, extra
+    assert (await db_client.get(RUNS)).json() == []
+    for extra in ({"epochs": 30}, {"epochs": 1, "repeat": 31, "save_steps": 2}):
+        response = await post(DURING, **extra)
+        assert response.status_code == 202, response.text
+    assert (await post(SAMPLES, epochs=31)).status_code == 202  # 训练完成后出图不受此限
+
+
+@pytest.mark.asyncio
+async def test_odd_row_over_cap_lists_no_live_samples(db_client, db_session, tmp_path, monkeypatch):
+    setup_trainer(tmp_path, monkeypatch)
+    dataset_id, _ = await create_sample(db_client)
+    run = TrainingRun(id=uuid4().hex, dataset_id=dataset_id, name="异常", status="queued", spec={
+        "epochs": 100, "repeat": 100, "save_steps": 1, "samples": [{"file": "a.png", "caption": "x"}] * 2000,
+        "auto_samples": DURING,
+    })
+    db_session.add(run)
+    await db_session.commit()
+    view = next(item for item in (await db_client.get(RUNS)).json() if item["id"] == run.id)
+    assert view["live_samples"] is None
