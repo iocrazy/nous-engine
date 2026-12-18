@@ -40,6 +40,10 @@ PREVIEW_INPUTS = "preview-inputs"
 PREVIEW_INPUT_TOKEN = re.compile(r"[0-9a-f]{32}")
 PREVIEW_INPUT_FILE = re.compile(r"([1-4])\.(?:png|jpg|webp)")
 PREVIEW_INPUT_TTL = 24 * 3600
+RUN_ID = re.compile(r"[0-9a-f]{32}")
+LORA_LIBRARY = "qwen2.1"
+# LoRA 库里可被测试器引用的文件名(相对 NOUS_TRAINING_LORA_ROOT):只认 qwen2.1/ 下一层
+LORA_FILE = re.compile(r"qwen2\.1/[\w.\- \u4e00-\u9fff]+\.safetensors")
 
 
 @dataclass(frozen=True)
@@ -206,20 +210,91 @@ def _edit_image_paths(config: TrainingConfig, spec: dict) -> list[str]:
     return paths
 
 
-def preview_command(config: TrainingConfig, model: Path, output: Path, spec: dict) -> list[str]:
+def lora_root() -> Path | None:
+    """ComfyUI 的 LoRA 根目录(NOUS_TRAINING_LORA_ROOT,已解析);未配置或不是目录 → None。"""
+    value = os.getenv("NOUS_TRAINING_LORA_ROOT")
+    if not value:
+        return None
+    root = Path(value).expanduser().resolve()
+    return root if root.is_dir() else None
+
+
+def lora_library_file(name: str) -> Path | None:
+    """LoRA 库里的一个文件:名字合规、是常规文件(不是符号链接)、解析后仍在 qwen2.1/ 内;否则 None。"""
+    root = lora_root()
+    if root is None or not LORA_FILE.fullmatch(name):
+        return None
+    path = root / name
+    if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root / LORA_LIBRARY):
+        return None
+    return path
+
+
+def lora_library() -> dict:
+    """GET /loras 的内容:qwen2.1/ 下可被测试器引用的常规 .safetensors 文件,按名称排序。"""
+    root = lora_root()
+    if root is None:
+        return {"root_configured": False, "items": []}
+    items = []
+    try:
+        entries = sorted((root / LORA_LIBRARY).iterdir(), key=lambda path: path.name)
+    except OSError:
+        entries = []
+    for path in entries:
+        name = f"{LORA_LIBRARY}/{path.name}"
+        try:
+            if lora_library_file(name) is None:
+                continue
+            stat = path.stat()
+        except OSError:  # 列目录之后被删:跳过
+            continue
+        items.append({"file": name, "size": stat.st_size,
+                      "modified_at": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat()})
+    return {"root_configured": True, "items": items}
+
+
+def _write_preview_config(config: TrainingConfig, model: Path, output: Path, spec: dict,
+                          loras: list[dict]) -> list[str]:
     assert config.trainer is not None
-    checkpoint = config.data / "runs" / spec["source_run"] / spec["checkpoint"]
-    if not checkpoint.is_file() or checkpoint.is_symlink():
-        raise ValueError("选定的 checkpoint 不存在")
     edit_images = _edit_image_paths(config, spec)
     config_file = output / "preview.json"
     config_file.write_text(json.dumps({
         **{key: spec[key] for key in ("prompt", "seed", "size", "steps")},
-        "checkpoint": str(checkpoint), "output": str(output),
+        "loras": loras, "output": str(output),
         "processor": str(model / "processor"), "weights": weight_paths(model),
         "edit_images": edit_images,
     }, ensure_ascii=False), encoding="utf-8")
     return [str(config.trainer / ".venv/bin/python"), str(PREVIEW_SCRIPT), str(config_file)]
+
+
+def preview_command(config: TrainingConfig, model: Path, output: Path, spec: dict) -> list[str]:
+    checkpoint = config.data / "runs" / spec["source_run"] / spec["checkpoint"]
+    if not checkpoint.is_file() or checkpoint.is_symlink():
+        raise ValueError("选定的 checkpoint 不存在")
+    # 旧预览 spec 没有 strength:等价于强度 1
+    return _write_preview_config(config, model, output, spec,
+                                 [{"path": str(checkpoint), "strength": spec.get("strength", 1.0)}])
+
+
+def _test_lora_path(config: TrainingConfig, item: dict) -> Path:
+    """执行时重新解析测试器的一个 LoRA:排队期间文件可能被删或换成符号链接。"""
+    if "file" in item:
+        name, path = item["file"], lora_library_file(item["file"])
+    else:
+        name, path = item["checkpoint"], None
+        if RUN_ID.fullmatch(item["run"]) and ARTIFACT.fullmatch(name):
+            candidate = config.data / "runs" / item["run"] / name
+            if candidate.is_file() and not candidate.is_symlink():
+                path = candidate
+    if path is None:
+        raise ValueError(f"选定的 LoRA 文件不存在:{name}")
+    return path
+
+
+def test_command(config: TrainingConfig, model: Path, output: Path, spec: dict) -> list[str]:
+    loras = [{"path": str(_test_lora_path(config, item)), "strength": item["strength"]} for item in spec["loras"]]
+    return _write_preview_config(config, model, output, spec, loras)
+
 
 
 def sample_images(spec: dict) -> list[str]:
@@ -408,12 +483,13 @@ async def _execute(config: TrainingConfig, run: TrainingRun, lease: int) -> None
         if check["gpu_busy"]:
             await _update(run.id, {"status": "queued", "started_at": None}, ("preparing",))
             return
-        dataset = config.data / "datasets" / run.dataset_id
         output = config.data / "runs" / run.id
         output.mkdir(parents=True, exist_ok=False)
         model = Path(check["model_path"])
         if kind == "preview":
             command = preview_command(config, model, output, run.spec)
+        elif kind == "test":
+            command = test_command(config, model, output, run.spec)
         elif kind == "samples":
             command = samples_command(config, model, output, run.spec)
         else:
@@ -424,6 +500,7 @@ async def _execute(config: TrainingConfig, run: TrainingRun, lease: int) -> None
                 source = config.data / "runs" / resume["run"] / resume["checkpoint"]
                 if not source.is_file() or source.is_symlink():
                     raise ValueError("续训所用的 checkpoint 已不存在")
+            dataset = config.data / "datasets" / run.dataset_id  # 只有训练任务属于数据集
             command = training_command(config, model, dataset, output, run.spec)
         if not await _update(run.id, {"status": "running"}, ("preparing",)):
             return
@@ -442,7 +519,7 @@ async def _execute(config: TrainingConfig, run: TrainingRun, lease: int) -> None
                 return
         if process.returncode != 0:
             raise ValueError(f"训练器退出，状态码 {process.returncode}。请查看日志。")
-        if kind == "preview":
+        if kind in ("preview", "test"):
             if not all((output / name).is_file() for name in ("base.png", "lora.png")):
                 raise ValueError("训练器未生成完整的对比样图")
         elif kind == "samples":

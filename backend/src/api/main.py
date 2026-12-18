@@ -85,6 +85,9 @@ _MICRO_MIGRATIONS: tuple[str, ...] = (
     "ALTER TABLE training_datasets ADD COLUMN IF NOT EXISTS slots JSON",
     "ALTER TABLE training_samples ADD COLUMN IF NOT EXISTS slot INTEGER",
     "ALTER TABLE training_samples ADD COLUMN IF NOT EXISTS group_key VARCHAR(255)",
+    # 训练工坊 LoRA 测试器与任务备注(与 alembic c7e4f1a92b30 双写)。DROP NOT NULL 本身幂等。
+    "ALTER TABLE training_runs ALTER COLUMN dataset_id DROP NOT NULL",
+    "ALTER TABLE training_runs ADD COLUMN IF NOT EXISTS notes TEXT",
 )
 
 

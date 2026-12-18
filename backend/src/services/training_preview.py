@@ -54,14 +54,20 @@ def main() -> None:
         model_configs=[ModelConfig(path=path) for path in config["weights"]],
         processor_config=ModelConfig(path=config["processor"]),
     )
-    checkpoint = load_file(config["checkpoint"], device="cpu")
+    # 旧配置只有 checkpoint 一项:等价于强度 1 的单个 LoRA
+    loras = config["loras"] if "loras" in config else [{"path": config["checkpoint"], "strength": 1.0}]
     loader = pipe.lora_loader(device=pipe.device, torch_dtype=pipe.torch_dtype)
-    try:
-        converted = loader.convert_state_dict(checkpoint)
-    except KeyError as exc:
-        raise ValueError("Checkpoint 的 LoRA 权重不完整") from exc
-    matched = validate_lora_targets(pipe.dit, converted)
-    print(f"已验证 {matched} 个 LoRA 参数目标与底模匹配")
+    converted = []
+    for index, lora in enumerate(loras, start=1):  # 出图前全部校验完:有问题就不浪费一次底模出图
+        try:
+            state = loader.convert_state_dict(load_file(lora["path"], device="cpu"))
+            matched = validate_lora_targets(pipe.dit, state)
+        except KeyError as exc:
+            raise ValueError(f"第 {index} 个 LoRA:Checkpoint 的 LoRA 权重不完整") from exc
+        except ValueError as exc:
+            raise ValueError(f"第 {index} 个 LoRA:{exc}") from exc
+        print(f"第 {index} 个 LoRA:已验证 {matched} 个参数目标与底模匹配")
+        converted.append((state, lora["strength"]))
     arguments = {
         "seed": config["seed"],
         "width": config["size"],
@@ -72,7 +78,8 @@ def main() -> None:
     if edit_images:
         arguments["edit_image"] = edit_images
     pipe(config["prompt"], **arguments).save(output / "base.png")
-    pipe.load_lora(pipe.dit, state_dict=converted, hotload=False)
+    for state, strength in converted:  # 逐个按强度融合进权重
+        pipe.load_lora(pipe.dit, state_dict=state, alpha=strength, hotload=False)
     pipe(config["prompt"], **arguments).save(output / "lora.png")
 
 

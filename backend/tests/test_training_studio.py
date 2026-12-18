@@ -128,7 +128,9 @@ import json, pathlib, sys
 config = json.loads(pathlib.Path(sys.argv[1]).read_text())
 assert config["prompt"] == "同样的构图"
 assert config["seed"] == 37
-assert pathlib.Path(config["checkpoint"]).read_bytes() == b"checkpoint fixture"
+(lora,) = config["loras"]
+assert lora["strength"] == 1.0
+assert pathlib.Path(lora["path"]).read_bytes() == b"checkpoint fixture"
 output = pathlib.Path(config["output"])
 for name in ("base", "lora"):
     (output / f"{name}.png").write_bytes(name.encode())

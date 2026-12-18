@@ -109,6 +109,25 @@ class PreviewInput(BaseModel):
     steps: int = Field(default=25, ge=5, le=50)
     group: str | None = Field(default=None, min_length=1, max_length=255)  # 编辑任务:快照里的组
     inputs_token: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")  # 编辑任务:上传的输入图
+    strength: float = Field(default=1.0, ge=0, le=2)
+
+
+class TestLora(BaseModel):
+    """测试器的一个 LoRA:要么某次训练的 checkpoint(run + checkpoint),要么 LoRA 库文件(file)。"""
+    run: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    checkpoint: str | None = Field(default=None, pattern=r"^(?:step|epoch)-[0-9]+\.safetensors$")
+    file: str | None = Field(default=None, min_length=1, max_length=300)  # 名字规则在路由里校验(422)
+    strength: float = Field(default=1.0, ge=0, le=2)  # 0 = 对照
+
+
+class TestInput(Named):
+    loras: list[TestLora] = Field(min_length=1, max_length=3)
+    prompt: str = Field(min_length=1, max_length=2000, pattern=r"\S")
+    seed: int = Field(default=42, ge=0, le=2**32 - 1)
+    size: Literal[512, 768, 1024] = 768
+    steps: int = Field(default=25, ge=5, le=50)
+    inputs_token: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    inputs_run: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")  # 上传输入图时所属的编辑训练任务
 
 
 class PublishInput(BaseModel):
@@ -124,7 +143,7 @@ async def _run(session: AsyncSession, run_id: str, *, lock: bool = False) -> Tra
 
 def _total_steps(spec: dict) -> int:
     kind = spec.get("kind", "training")
-    if kind == "preview":
+    if kind in ("preview", "test"):
         return 2
     if kind == "samples":
         return len(spec["prompts"]) * (len(spec["checkpoints"]) + 1)
@@ -138,6 +157,8 @@ def _run_view(run: TrainingRun, samples_run: str | None = None) -> dict:
         extra["samples_run"] = samples_run
     elif kind == "samples":
         extra.update(prompts=run.spec["prompts"], checkpoints=run.spec["checkpoints"])
+    elif kind == "test":
+        extra["loras"] = run.spec["loras"]
     return {
         "id": run.id, "dataset_id": run.dataset_id, "name": run.name, "status": run.status,
         "created_at": run.created_at, "started_at": run.started_at, "finished_at": run.finished_at,
@@ -238,11 +259,13 @@ async def _environment() -> dict:
     return environment
 
 
-async def _enqueue(session: AsyncSession, dataset_id: str, name: str, spec: dict,
+async def _enqueue(session: AsyncSession, dataset_id: str | None, name: str, spec: dict,
                    environment: dict | None = None) -> dict:
+    """dataset_id 为 None:不属于数据集的任务(测试器)。"""
     environment = environment or await _environment()
     run = TrainingRun(id=uuid4().hex, dataset_id=dataset_id, name=name, status="queued", spec={
-        **spec, **({} if spec.get("kind") in ("preview", "samples") else {"trainer": studio.RECIPE["trainer"]}),
+        **spec,
+        **({} if spec.get("kind") in ("preview", "samples", "test") else {"trainer": studio.RECIPE["trainer"]}),
         "recipe_revision": studio.TRAINER_REVISION, "gpu": environment["gpu"]["uuid"],
         "model_path": environment["model_path"],
     })
@@ -333,7 +356,7 @@ async def get_run(run_id: str, session: AsyncSession = Depends(get_async_session
     directory = studio.settings().data / "runs" / run_id
     if run.status == "completed":
         metrics["step"] = _total_steps(run.spec)
-    if kind == "preview" and run.status == "running":
+    if kind in ("preview", "test") and run.status == "running":
         metrics["step"] = int((directory / "base.png").is_file())
     if kind == "samples" and run.status != "completed":
         # 运行中与中途停下的样图任务都按已出的图计数:界面只请求序号小于 step 的格子
@@ -417,12 +440,16 @@ async def start_preview(run_id: str, body: PreviewInput, session: AsyncSession =
     return await _enqueue(session, run.dataset_id, f"{run.name[:105]} · 效果预览", spec)
 
 
+def _takes_preview_inputs(run: TrainingRun) -> bool:
+    return run.spec.get("mode") == "edit" and run.spec.get("kind") != "preview"
+
+
 @router.post("/runs/{run_id}/preview-inputs", status_code=201)
 async def upload_preview_inputs(run_id: str, files: list[UploadFile] | None = File(default=None),
                                 session: AsyncSession = Depends(get_async_session)):
     files = files or []  # 一张都没给也是 422(必填的 File() 会被全局处理器压成 400)
     run = await _run(session, run_id)
-    if run.spec.get("mode") != "edit" or run.spec.get("kind") == "preview":
+    if not _takes_preview_inputs(run):
         raise HTTPException(409, "只有编辑训练任务的预览需要输入图")
     if not 1 <= len(files) <= 4:
         raise HTTPException(422, "预览输入图需要 1–4 张")
@@ -442,12 +469,67 @@ async def upload_preview_inputs(run_id: str, files: list[UploadFile] | None = Fi
 async def get_preview(run_id: str, variant: Literal["base", "lora"],
                       session: AsyncSession = Depends(get_async_session)):
     run = await _run(session, run_id)
-    if run.status != "completed" or run.spec.get("kind") != "preview":
+    if run.status != "completed" or run.spec.get("kind") not in ("preview", "test"):
         raise HTTPException(404, "对比样图尚未生成")
     path = studio.settings().data / "runs" / run_id / f"{variant}.png"
     if not path.is_file() or path.is_symlink():
         raise HTTPException(404, "样图不存在")
     return FileResponse(path, media_type="image/png", headers={"Cache-Control": "private, max-age=3600"})
+
+
+@router.get("/loras")
+async def list_loras():
+    return await to_thread.run_sync(studio.lora_library)
+
+
+async def _test_loras(session: AsyncSession, loras: list[TestLora]) -> list[dict]:
+    """先做全部结构与文件名校验(422),再逐个查任务与文件;返回写进 spec 的 LoRA 列表。"""
+    for item in loras:
+        from_run = item.run is not None and item.checkpoint is not None and item.file is None
+        from_file = item.file is not None and item.run is None and item.checkpoint is None
+        if not (from_run or from_file):
+            raise HTTPException(422, "每个 LoRA 要么选训练任务的 checkpoint,要么选 LoRA 库文件")
+        if from_file and not studio.LORA_FILE.fullmatch(item.file):
+            raise HTTPException(422, "LoRA 库文件只能是 qwen2.1/ 下的 .safetensors 文件")
+    data = studio.settings().data
+    result = []
+    for item in loras:
+        if item.file is not None:
+            if studio.lora_root() is None:
+                raise HTTPException(409, "尚未配置 ComfyUI 的 LoRA 根目录")
+            if await to_thread.run_sync(studio.lora_library_file, item.file) is None:
+                raise HTTPException(404, f"LoRA 文件不存在:{item.file}")
+            result.append({"file": item.file, "strength": item.strength})
+            continue
+        source = await session.get(TrainingRun, item.run)
+        if source is None:
+            raise HTTPException(404, "训练任务不存在")
+        if source.spec.get("kind", "training") != "training":
+            raise HTTPException(422, "只能测试训练任务产出的 checkpoint")
+        path = data / "runs" / item.run / item.checkpoint
+        if not path.is_file() or path.is_symlink():
+            raise HTTPException(404, "Checkpoint 不存在")
+        result.append({"run": item.run, "checkpoint": item.checkpoint, "strength": item.strength})
+    return result
+
+
+@router.post("/tests", status_code=202)
+async def create_test(body: TestInput, session: AsyncSession = Depends(get_async_session)):
+    if (body.inputs_token is None) != (body.inputs_run is None):
+        raise HTTPException(422, "上传的输入图需要同时给出它所属的编辑训练任务")
+    loras = await _test_loras(session, body.loras)
+    edit_images = []
+    if body.inputs_token is not None:
+        owner = await _run(session, body.inputs_run)
+        if not _takes_preview_inputs(owner):
+            raise HTTPException(422, "输入图所属的任务必须是编辑训练任务")
+        images = await to_thread.run_sync(studio.preview_input_paths, studio.settings().data, body.inputs_token)
+        if images is None:
+            raise HTTPException(404, "预览输入图不存在或已过期，请重新上传")
+        edit_images = images
+    spec = {"kind": "test", "loras": loras, **body.model_dump(include={"prompt", "seed", "size", "steps"}),
+            "edit_images": edit_images}
+    return await _enqueue(session, None, body.name.strip(), spec)
 
 
 @router.get("/runs/{run_id}/samples/{name}")
