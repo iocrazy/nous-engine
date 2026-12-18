@@ -1,0 +1,209 @@
+"""ModelManager 判断「闲着」并让位(spec 2026-12-18 gpu1-yield,Task 1)。
+
+沿用 test_model_manager_in_use.py 的替身:空 registry + 假 adapter,直接塞 LoadedModel。
+不起真推理、不碰 GPU;vLLM `/metrics` 用 httpx.MockTransport 替身。
+"""
+from __future__ import annotations
+
+import time
+
+import httpx
+import pytest
+
+from src.services.gpu_allocator import GPUAllocator
+from src.services.inference.base import InferenceAdapter
+from src.services.inference.llm_vllm import VLLMAdapter
+from src.services.inference.registry import ModelRegistry, ModelSpec
+from src.services.model_manager import LoadedModel, ModelManager
+
+
+class _EmptyRegistry(ModelRegistry):
+    def __init__(self):
+        self._config_path = ""
+        self._specs = {}
+
+
+class _FakeAdapter(InferenceAdapter):
+    modality = None
+    estimated_vram_mb = 0
+
+    def __init__(self, active: int | None = 0):
+        self._model = object()
+        self._active = active
+
+    async def load(self, device):  # pragma: no cover
+        self._model = object()
+
+    async def infer(self, req):  # pragma: no cover
+        raise NotImplementedError
+
+    def unload(self):
+        self._model = None
+
+    async def active_requests(self) -> int | None:
+        return self._active
+
+
+def _put(mm: ModelManager, mid: str, *, gpu: int = 1, last_used: float | None = None,
+         active: int | None = 0, resident: bool = False, vram_mb: int = 1000,
+         stashed: bool = False) -> _FakeAdapter:
+    adapter = _FakeAdapter(active)
+    spec = ModelSpec(id=mid, model_type="llm", adapter_class="fake",
+                     paths={"main": "/m/x"}, vram_mb=vram_mb, resident=resident)
+    entry = LoadedModel(spec=spec, adapter=adapter, gpu_index=gpu, stashed=stashed)
+    if last_used is not None:
+        entry.last_used = last_used
+    mm._models[mid] = entry
+    mm._references.setdefault(mid, set())
+    return adapter
+
+
+@pytest.fixture
+def mm():
+    return ModelManager(registry=_EmptyRegistry(), allocator=GPUAllocator())
+
+
+@pytest.mark.asyncio
+async def test_idle_models_are_listed_oldest_first(mm):
+    _put(mm, "a", gpu=1, last_used=100)
+    _put(mm, "b", gpu=1, last_used=50)
+    _put(mm, "c", gpu=0, last_used=10)
+    assert await mm.idle_models_on(1) == ["b", "a"]
+
+
+@pytest.mark.asyncio
+async def test_busy_models_are_not_idle(mm):
+    _put(mm, "resident", resident=True)
+    _put(mm, "referenced")
+    mm.add_reference("referenced", "wf-1")
+    in_use = _put(mm, "in_use")
+    mm.mark_adapter_in_use(in_use)
+    _put(mm, "stashed", stashed=True)
+    _put(mm, "serving", active=2)
+    _put(mm, "free")
+    assert await mm.idle_models_on(1) == ["free"]
+
+
+@pytest.mark.asyncio
+async def test_model_whose_lock_is_held_is_not_idle(mm):
+    """锁被占 = 正在加载/卸载,不算闲着。"""
+    _put(mm, "a")
+    async with mm._lock_for("a"):
+        assert await mm.idle_models_on(1) == []
+
+
+@pytest.mark.asyncio
+async def test_unknown_activity_falls_back_to_last_used(mm):
+    now = time.monotonic()
+    _put(mm, "recent", active=None, last_used=now - 30)
+    _put(mm, "old", active=None, last_used=now - 90)
+    assert mm.IDLE_GRACE_SECONDS == 60.0
+    assert await mm.idle_models_on(1) == ["old"]
+
+
+@pytest.mark.asyncio
+async def test_yield_skips_a_model_whose_lock_is_held(mm):
+    _put(mm, "a")
+    async with mm._lock_for("a"):
+        assert await mm.yield_model("a", "x") is False
+    assert mm.is_loaded("a")
+
+
+@pytest.mark.asyncio
+async def test_yield_refuses_a_busy_model(mm):
+    _put(mm, "a", active=1)
+    assert await mm.yield_model("a", "x") is False
+    assert mm.is_loaded("a")
+    assert mm.yield_note("a") is None
+
+
+@pytest.mark.asyncio
+async def test_yield_unloads_and_leaves_a_note(mm):
+    _put(mm, "a")
+    calls: list[int] = []
+    mm.on_state_change = lambda: calls.append(1)
+    assert await mm.yield_model("a", "为 ComfyUI 渲染让出 GPU 1") is True
+    assert not mm.is_loaded("a")
+    note = mm.yield_note("a")
+    assert note is not None and note.startswith("为 ComfyUI 渲染让出 GPU 1 · ")
+    assert len(note.rsplit(" · ", 1)[1]) == 5  # HH:MM
+    assert calls == [1]
+
+
+@pytest.mark.asyncio
+async def test_successful_load_clears_the_yield_note(mm):
+    spec = ModelSpec(id="a", model_type="llm", adapter_class="fake",
+                     paths={"main": "/m/x"}, vram_mb=0)
+    mm._registry._specs["a"] = spec
+    mm._yields["a"] = ("为 ComfyUI 渲染让出 GPU 1", time.time())
+    await mm.load_model("a", adapter_factory=lambda s: _FakeAdapter())
+    assert mm.is_loaded("a")
+    assert mm.yield_note("a") is None
+
+
+def test_held_gb_sums_models_on_the_card(mm):
+    _put(mm, "a", gpu=1, vram_mb=38912)
+    _put(mm, "b", gpu=1, vram_mb=44000)
+    _put(mm, "c", gpu=0, vram_mb=9000)
+    _put(mm, "s", gpu=1, vram_mb=5000, stashed=True)
+    assert mm.held_gb(1) == pytest.approx((38912 + 44000) / 1024)
+
+
+def test_load_wait_seconds(mm):
+    assert mm.load_wait_seconds("a") is None
+    mm._load_waits["a"] = time.monotonic() - 12.4
+    assert mm.load_wait_seconds("a") == 12
+
+
+def test_defaults(mm):
+    assert mm.coordinate_with_comfy is False
+    assert mm.on_state_change is None
+
+
+@pytest.mark.asyncio
+async def test_base_adapter_reports_unknown_activity():
+    class _Plain(InferenceAdapter):
+        async def load(self, device):  # pragma: no cover
+            pass
+
+        async def infer(self, req):  # pragma: no cover
+            raise NotImplementedError
+
+    assert await _Plain(paths={}).active_requests() is None
+
+
+_METRICS = """\
+# HELP vllm:num_requests_running Number of requests in model execution batches.
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{engine="0",model_name="x"} 1.0
+# TYPE vllm:num_requests_waiting gauge
+vllm:num_requests_waiting{engine="0",model_name="x"} 2.0
+vllm:kv_cache_usage_perc{engine="0",model_name="x"} 0.5
+"""
+
+
+@pytest.mark.asyncio
+async def test_vllm_active_requests_reads_metrics():
+    adapter = VLLMAdapter(paths={"main": "/m/x"}, vllm_port=18123)
+    seen: list[str] = []
+
+    def ok(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return httpx.Response(200, text=_METRICS)
+
+    adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(ok))
+    assert await adapter.active_requests() == 3
+    assert seen == ["http://localhost:18123/metrics"]
+
+    def down(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused", request=request)
+
+    adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(down))
+    assert await adapter.active_requests() is None
+
+
+@pytest.mark.asyncio
+async def test_vllm_active_requests_without_base_url_is_unknown():
+    adapter = VLLMAdapter(paths={"main": "/m/x"})
+    assert adapter.base_url is None
+    assert await adapter.active_requests() is None
