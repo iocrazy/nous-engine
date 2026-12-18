@@ -670,6 +670,19 @@ async def _prepare_samples(config: TrainingConfig, run: TrainingRun) -> tuple[Tr
         return None, f"{SAMPLES_NOT_QUEUED}{str(exc) or type(exc).__name__}"
 
 
+def script_failure(log: Path) -> str | None:
+    """预览 / 测试 / 样图脚本用 ValueError 报可读原因(第几个 LoRA、哪个参数不匹配);取日志里最后一条。"""
+    try:
+        with log.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, handle.tell() - 8192))
+            tail = handle.read().decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    reasons = [line[len("ValueError: "):].strip() for line in tail.splitlines() if line.startswith("ValueError: ")]
+    return reasons[-1][:500] if reasons else None
+
+
 async def _execute(config: TrainingConfig, run: TrainingRun, lease: int) -> None:
     status, error = "failed", None
     samples = None
@@ -717,7 +730,8 @@ async def _execute(config: TrainingConfig, run: TrainingRun, lease: int) -> None
                 await _stop(process)
                 return
         if process.returncode != 0:
-            raise ValueError(f"训练器退出，状态码 {process.returncode}。请查看日志。")
+            reason = script_failure(output / "train.log") if kind in ("preview", "test", "samples") else None
+            raise ValueError(reason or f"训练器退出，状态码 {process.returncode}。请查看日志。")
         if kind in ("preview", "test"):
             if not all((output / name).is_file() for name in ("base.png", "lora.png")):
                 raise ValueError("训练器未生成完整的对比样图")

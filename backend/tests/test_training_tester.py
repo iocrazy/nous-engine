@@ -467,6 +467,66 @@ def test_preview_script_names_the_mismatched_lora(tmp_path, monkeypatch):
     assert not any(call[0] == "load_lora" for call in calls)
 
 
+class _Rows:
+    """只支持 shape 与按行切片的假张量:测试环境不装 torch。"""
+
+    def __init__(self, rows, cols, tag="w"):
+        self.shape, self.tag = (rows, cols), tag
+
+    def __getitem__(self, key):
+        start, stop, _ = key.indices(self.shape[0])
+        return _Rows(stop - start, self.shape[1], f"{self.tag}[{start}:{stop}]")
+
+
+def test_normalize_strips_comfyui_and_diffusers_prefixes():
+    from src.services import training_preview as preview
+    state = {
+        "diffusion_model.transformer_blocks.0.attn.to_k.lora_A.weight": _Rows(4, 8),
+        "diffusion_model.transformer_blocks.0.attn.to_k.lora_B.weight": _Rows(8, 4),
+        "transformer.img_in.lora_A.weight": _Rows(4, 8),
+        "transformer.modulation.1.lora_B.weight": _Rows(8, 4),
+        "transformer_blocks.1.attn.to_q.lora_A.weight": _Rows(4, 8),
+    }
+    assert sorted(preview.normalize_lora_keys(state)) == [
+        "img_in.lora_A.weight", "modulation.1.lora_B.weight",
+        "transformer_blocks.0.attn.to_k.lora_A.weight", "transformer_blocks.0.attn.to_k.lora_B.weight",
+        "transformer_blocks.1.attn.to_q.lora_A.weight",
+    ]
+
+
+def test_normalize_splits_fused_gate_up_into_gate_layer_then_proj():
+    # ComfyUI 把 gate_layer 与 proj 按行拼成 gate_up(前一半 gate_layer,后一半 proj);LoRA 的 B 按行拆开、A 共用,数学上等价
+    from src.services import training_preview as preview
+    down, up = _Rows(32, 4096, "A"), _Rows(24576, 32, "B")
+    out = preview.normalize_lora_keys({
+        "diffusion_model.transformer_blocks.3.img_mlp.gate_up.lora_A.weight": down,
+        "diffusion_model.transformer_blocks.3.img_mlp.gate_up.lora_B.weight": up,
+    })
+    block = "transformer_blocks.3.img_mlp."
+    assert set(out) == {block + "gate_layer.lora_A.weight", block + "gate_layer.lora_B.weight",
+                        block + "proj.lora_A.weight", block + "proj.lora_B.weight"}
+    assert out[block + "gate_layer.lora_A.weight"] is down and out[block + "proj.lora_A.weight"] is down
+    assert out[block + "gate_layer.lora_B.weight"].tag == "B[0:12288]"
+    assert out[block + "proj.lora_B.weight"].tag == "B[12288:24576]"
+
+
+def test_normalize_leaves_odd_gate_up_for_validation_to_reject():
+    from src.services import training_preview as preview
+    key = "transformer_blocks.0.img_mlp.gate_up.lora_B.weight"
+    assert list(preview.normalize_lora_keys({"diffusion_model." + key: _Rows(7, 4)})) == [key]
+
+
+def test_failed_script_reason_is_read_from_the_log(tmp_path):
+    from src.services import training_studio as studio
+    log = tmp_path / "train.log"
+    log.write_text("Loading models\nTraceback (most recent call last):\n  File x\n"
+                   "ValueError: 第 1 个 LoRA:LoRA 参数与底模不匹配:transformer_blocks.0.img_mlp.gate_up\n", encoding="utf-8")
+    assert studio.script_failure(log) == "第 1 个 LoRA:LoRA 参数与底模不匹配:transformer_blocks.0.img_mlp.gate_up"
+    log.write_text("RuntimeError: CUDA out of memory\n", encoding="utf-8")
+    assert studio.script_failure(log) is None
+    assert studio.script_failure(tmp_path / "missing.log") is None
+
+
 # ---------------------------------------------------------------- 迁移
 
 @pytest.mark.asyncio
