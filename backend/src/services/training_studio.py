@@ -10,7 +10,6 @@ import os
 import re
 import shutil
 import signal
-import subprocess
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -164,23 +163,47 @@ HARDWARE_GPU_FIELDS = (
 )
 
 
-def _hardware_gpu(gpu: str) -> dict | None:
-    if not GPU_UUID.fullmatch(gpu):
-        return None
+# nvidia-smi 卡在 D 态时(2026-09-02 驱动事故)子进程永远不退:读数走异步子进程不占工作线程,
+# 且同一时刻最多一个在跑 —— 前一个未结束时新的调用直接得到 gpu: None,不叠加进程。
+HARDWARE_WAIT = 10  # 调用方最多等这么久(秒);超时后读数仍在后台,占着「在跑」的名额
+_gpu_reading: asyncio.Task | None = None
+
+
+def _parse_gpu_row(output: str) -> dict | None:
     try:
-        result = subprocess.run(
-            ["nvidia-smi", "--id", gpu, "--query-gpu=" + ",".join(field for _, field, _ in HARDWARE_GPU_FIELDS),
-             "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, timeout=8, check=True,
-        )
-        row = next(csv.reader([result.stdout.strip()], skipinitialspace=True))
+        row = next(csv.reader([output.strip()], skipinitialspace=True))
         if len(row) != len(HARDWARE_GPU_FIELDS):
             raise ValueError("nvidia-smi 输出列数不符")
         return {
             key: None if value.strip() in ("[N/A]", "N/A", "[Not Supported]") else cast(value.strip())
             for (key, _, cast), value in zip(HARDWARE_GPU_FIELDS, row)
         }
-    except (OSError, ValueError, StopIteration, subprocess.SubprocessError):
+    except (ValueError, StopIteration):
+        return None
+
+
+async def _read_gpu(gpu: str) -> dict | None:
+    try:
+        output = await _read_command(
+            "nvidia-smi", "--id", gpu, "--query-gpu=" + ",".join(field for _, field, _ in HARDWARE_GPU_FIELDS),
+            "--format=csv,noheader,nounits",
+        )
+    except (OSError, ValueError, TimeoutError):
+        return None
+    return _parse_gpu_row(output)
+
+
+async def _hardware_gpu(gpu: str) -> dict | None:
+    global _gpu_reading
+    if not GPU_UUID.fullmatch(gpu):
+        return None
+    loop = asyncio.get_running_loop()
+    if _gpu_reading is not None and not _gpu_reading.done() and _gpu_reading.get_loop() is loop:
+        return None  # 上一次读数还没结束
+    task = _gpu_reading = loop.create_task(_read_gpu(gpu))
+    try:
+        return await asyncio.wait_for(asyncio.shield(task), timeout=HARDWARE_WAIT)
+    except TimeoutError:
         return None
 
 
@@ -197,14 +220,14 @@ def _hardware_memory() -> dict | None:
     return {"used_mib": (total - available) // 1024, "total_mib": total // 1024}
 
 
-def hardware(config: TrainingConfig) -> dict:
+async def hardware(config: TrainingConfig) -> dict:
     """训练卡、CPU、内存的即时读数;读不到的部分为 None,不抛异常。"""
     try:
         load = os.getloadavg()[0]
     except OSError:
         load = 0.0
     return {
-        "gpu": _hardware_gpu(config.gpu),
+        "gpu": await _hardware_gpu(config.gpu),
         "cpu": {"load_1m": float(load), "cores": os.cpu_count() or 1},
         "memory": _hardware_memory(),
     }

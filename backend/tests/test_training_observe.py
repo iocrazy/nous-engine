@@ -1,7 +1,7 @@
 """训练观测:任务备注、配置视图、硬件读数。"""
 
+import asyncio
 import json
-import subprocess
 from uuid import uuid4
 
 import pytest
@@ -139,16 +139,19 @@ def hw_config(tmp_path, gpu=GPU) -> studio.TrainingConfig:
     return studio.TrainingConfig(tmp_path / "storage", None, None, gpu)
 
 
-def fake_smi(monkeypatch, output=None, error=None):
+def fake_smi(monkeypatch, output=None, error=None, gate=None):
+    """假的 studio._read_command:记录 argv;gate 给定时卡在那里,模拟挂住的 nvidia-smi。"""
     calls = []
 
-    def run(args, **kwargs):
+    async def read(*args, **kwargs):
         calls.append((args, kwargs))
+        if gate is not None:
+            await gate.wait()
         if error is not None:
             raise error
-        return subprocess.CompletedProcess(args, 0, stdout=output, stderr="")
+        return output
 
-    monkeypatch.setattr(studio.subprocess, "run", run)
+    monkeypatch.setattr(studio, "_read_command", read)
     return calls
 
 
@@ -159,54 +162,90 @@ def fake_meminfo(tmp_path, monkeypatch, content=None):
     monkeypatch.setattr(studio, "MEMINFO", path)
 
 
-def test_hardware_parses_nvidia_smi_row(tmp_path, monkeypatch):
+@pytest.mark.asyncio
+async def test_hardware_parses_nvidia_smi_row(tmp_path, monkeypatch):
     calls = fake_smi(monkeypatch, "NVIDIA RTX PRO 6000, 61, 97, 285.40, 600.00, [N/A], 38012, 97887\n")
     fake_meminfo(tmp_path, monkeypatch, "MemTotal:       131072000 kB\nMemFree:  1 kB\nMemAvailable:   65536000 kB\n")
     monkeypatch.setattr(studio.os, "getloadavg", lambda: (3.5, 2.0, 1.0))
     monkeypatch.setattr(studio.os, "cpu_count", lambda: 48)
-    result = studio.hardware(hw_config(tmp_path))
+    result = await studio.hardware(hw_config(tmp_path))
     assert result["gpu"] == {
         "name": "NVIDIA RTX PRO 6000", "temperature_c": 61, "utilization_percent": 97, "power_w": 285.4,
         "power_limit_w": 600.0, "fan_percent": None, "memory_used_mib": 38012, "memory_total_mib": 97887}
     assert result["cpu"] == {"load_1m": 3.5, "cores": 48}
     assert result["memory"] == {"used_mib": (131072000 - 65536000) // 1024, "total_mib": 131072000 // 1024}
     (args, kwargs), = calls
-    assert args == ["nvidia-smi", "--id", GPU, "--query-gpu=name,temperature.gpu,utilization.gpu,power.draw,"
-                    "power.limit,fan.speed,memory.used,memory.total", "--format=csv,noheader,nounits"]
-    assert kwargs.get("timeout")
+    assert args == ("nvidia-smi", "--id", GPU, "--query-gpu=name,temperature.gpu,utilization.gpu,power.draw,"
+                    "power.limit,fan.speed,memory.used,memory.total", "--format=csv,noheader,nounits")
 
 
-@pytest.mark.parametrize("error", [FileNotFoundError("nvidia-smi"), subprocess.TimeoutExpired("nvidia-smi", 8),
-                                   subprocess.CalledProcessError(9, "nvidia-smi")])
-def test_hardware_without_gpu_or_meminfo(tmp_path, monkeypatch, error):
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [FileNotFoundError("nvidia-smi"), TimeoutError(), ValueError("命令返回失败")])
+async def test_hardware_without_gpu_or_meminfo(tmp_path, monkeypatch, error):
     fake_smi(monkeypatch, error=error)
     fake_meminfo(tmp_path, monkeypatch)  # 文件不存在(如 macOS)
-    result = studio.hardware(hw_config(tmp_path))
+    result = await studio.hardware(hw_config(tmp_path))
     assert result["gpu"] is None and result["memory"] is None
     assert isinstance(result["cpu"]["load_1m"], float) and result["cpu"]["cores"] >= 1
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("output", ["garbage", "a, b, c, d, e, f, g, h", ""])
-def test_hardware_tolerates_unparseable_smi_output(tmp_path, monkeypatch, output):
+async def test_hardware_tolerates_unparseable_smi_output(tmp_path, monkeypatch, output):
     fake_smi(monkeypatch, output)
     fake_meminfo(tmp_path, monkeypatch, "garbage\n")
-    result = studio.hardware(hw_config(tmp_path))
+    result = await studio.hardware(hw_config(tmp_path))
     assert result["gpu"] is None and result["memory"] is None
 
 
-def test_hardware_skips_nvidia_smi_without_training_gpu(tmp_path, monkeypatch):
+@pytest.mark.asyncio
+async def test_hardware_skips_nvidia_smi_without_training_gpu(tmp_path, monkeypatch):
     calls = fake_smi(monkeypatch, "x")
     fake_meminfo(tmp_path, monkeypatch)
-    assert studio.hardware(hw_config(tmp_path, gpu=""))["gpu"] is None
-    assert studio.hardware(hw_config(tmp_path, gpu="0 --help"))["gpu"] is None
+    assert (await studio.hardware(hw_config(tmp_path, gpu="")))["gpu"] is None
+    assert (await studio.hardware(hw_config(tmp_path, gpu="0 --help")))["gpu"] is None
     assert calls == []
+
+
+ROW = "NVIDIA RTX PRO 6000, 40, 0, 20.00, 600.00, 30, 0, 97887"
+
+
+@pytest.mark.asyncio
+async def test_hardware_runs_at_most_one_nvidia_smi(tmp_path, monkeypatch):
+    gate = asyncio.Event()
+    calls = fake_smi(monkeypatch, ROW, gate=gate)
+    fake_meminfo(tmp_path, monkeypatch)
+    first = asyncio.create_task(studio.hardware(hw_config(tmp_path)))
+    await asyncio.sleep(0)
+    # 第一次还在跑:并发的调用立即得到 gpu: None,不再起第二个 nvidia-smi
+    others = await asyncio.gather(*(studio.hardware(hw_config(tmp_path)) for _ in range(5)))
+    assert [item["gpu"] for item in others] == [None] * 5 and len(calls) == 1
+    gate.set()
+    assert (await first)["gpu"]["memory_total_mib"] == 97887
+    # 结束后下一次调用照常读
+    assert (await studio.hardware(hw_config(tmp_path)))["gpu"]["fan_percent"] == 30 and len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_hardware_hung_nvidia_smi_returns_none_and_blocks_new_calls(tmp_path, monkeypatch):
+    gate = asyncio.Event()  # 永不放行:模拟卡在 D 态、超时也杀不掉的 nvidia-smi
+    calls = fake_smi(monkeypatch, ROW, gate=gate)
+    fake_meminfo(tmp_path, monkeypatch)
+    monkeypatch.setattr(studio, "HARDWARE_WAIT", 0.05)
+    result = await studio.hardware(hw_config(tmp_path))
+    assert result["gpu"] is None and set(result) == {"gpu", "cpu", "memory"}
+    for _ in range(3):
+        assert (await studio.hardware(hw_config(tmp_path)))["gpu"] is None
+    assert len(calls) == 1
+    gate.set()
+    await asyncio.sleep(0)
 
 
 @pytest.mark.asyncio
 async def test_hardware_route(db_client, tmp_path, monkeypatch):
     setup_trainer(tmp_path, monkeypatch)
     monkeypatch.setattr(studio, "settings", lambda: hw_config(tmp_path))
-    fake_smi(monkeypatch, "NVIDIA RTX PRO 6000, 40, 0, 20.00, 600.00, 30, 0, 97887")
+    fake_smi(monkeypatch, ROW)
     fake_meminfo(tmp_path, monkeypatch)
     response = await db_client.get(f"{BASE}/hardware")
     assert response.status_code == 200, response.text

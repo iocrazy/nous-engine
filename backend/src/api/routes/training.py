@@ -392,7 +392,7 @@ async def update_run_notes(run_id: str, body: NotesInput, session: AsyncSession 
 def _training_args(directory: Path) -> dict | None:
     path = directory / "training_args.json"
     try:
-        if path.is_symlink() or not path.is_file():
+        if directory.is_symlink() or path.is_symlink() or not path.is_file():
             return None
         value = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -412,7 +412,7 @@ async def get_run_config(run_id: str, session: AsyncSession = Depends(get_async_
 
 @router.get("/hardware")
 async def get_hardware():
-    return await to_thread.run_sync(studio.hardware, studio.settings())
+    return await studio.hardware(studio.settings())
 
 
 def _count_samples(directory: Path) -> int:
