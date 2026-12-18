@@ -22,7 +22,19 @@ export interface TtsDraft {
   topP: number
   /** 空串 = 不固定 */
   seed: string
+  /** 两个可选整数:空串 = 用模型默认 */
+  topK: string
+  maxNewTokens: string
+  /** 整段一次生成,不切块 */
+  singleChunk: boolean
 }
+
+export const ADVANCED_DEFAULTS = { topK: '', maxNewTokens: '', singleChunk: false }
+/** [草稿字段, 入参名, 界面名, 下限, 上限] —— 范围与后端 parse_request 一致。 */
+const INTEGER_OPTIONS = [
+  ['topK', 'top_k', 'Top K', 1, 200],
+  ['maxNewTokens', 'max_new_tokens', '最大帧数', 64, 2048],
+] as const
 
 export const MAX_TEXT_CHARS = 8000
 export const MAX_SPEAKERS = 16
@@ -89,6 +101,14 @@ export function buildInputs(d: TtsDraft): { inputs: Record<string, unknown>; pro
     if (Number.isInteger(seed) && seed >= 0) inputs.seed = seed
     else problems.push('种子要是非负整数')
   }
+  for (const [field, key, label, low, high] of INTEGER_OPTIONS) {
+    const raw = d[field].trim()
+    if (!raw) continue
+    const value = Number(raw)
+    if (Number.isInteger(value) && value >= low && value <= high) inputs[key] = value
+    else problems.push(`${label}要是 ${low}–${high} 的整数`)
+  }
+  if (d.singleChunk) inputs.single_chunk = true
   return { inputs, problems }
 }
 

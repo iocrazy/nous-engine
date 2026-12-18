@@ -137,3 +137,13 @@ it('shows the result with its length and a download link', () => {
   expect(screen.getByText('5.85 秒 · 44.1 kHz · wav')).toBeInTheDocument()
   expect(screen.getByRole('link', { name: /下载/ })).toHaveAttribute('href', '/files/images/x.wav?token=t')
 })
+
+it('sends the advanced options once they are set', () => {
+  const onRun = vi.fn()
+  render(<TtsPlayground serviceName="nous-tts-all-in-one" models={['fishaudio_drama3']} running={false} onRun={onRun} />)
+  fireEvent.change(screen.getByRole('textbox', { name: '文本' }), { target: { value: '你好。' } })
+  fireEvent.click(screen.getByRole('checkbox', { name: '整段一次生成' }))
+  fireEvent.change(screen.getByRole('textbox', { name: 'Top K' }), { target: { value: '50' } })
+  fireEvent.click(screen.getByRole('button', { name: '生成语音' }))
+  expect(onRun).toHaveBeenCalledWith({ mode: 'read', model: 'fishaudio_drama3', text: '你好。', single_chunk: true, top_k: 50 })
+})

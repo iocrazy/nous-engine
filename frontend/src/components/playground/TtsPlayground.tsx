@@ -7,7 +7,7 @@ import {
   type LibraryVoice,
 } from '../../api/voiceLibrary'
 import {
-  DEFAULT_SAMPLING, MAX_SPEAKERS, MAX_TEXT_CHARS, buildInputs, parseScript, previewRequest, requestText,
+  ADVANCED_DEFAULTS, DEFAULT_SAMPLING, MAX_SPEAKERS, MAX_TEXT_CHARS, buildInputs, parseScript, previewRequest, requestText,
   type DialogLine, type TtsDraft, type TtsMode,
 } from './ttsRequest'
 import './TtsPlayground.css'
@@ -186,7 +186,7 @@ export default function TtsPlayground({ serviceName, models, running, onRun, act
     mode: 'read', model: models[0] ?? 'fishaudio_drama3', text: '',
     lines: [{ speaker: 0, text: '' }, { speaker: 1, text: '' }], speakerVoices: ['', ''],
     voice: '', inlineAudio: '', inlineText: '',
-    temperature: DEFAULT_SAMPLING, topP: DEFAULT_SAMPLING, seed: '',
+    temperature: DEFAULT_SAMPLING, topP: DEFAULT_SAMPLING, seed: '', ...ADVANCED_DEFAULTS,
   }))
   const [inlineName, setInlineName] = useState('')
   const [script, setScript] = useState('')
@@ -390,7 +390,23 @@ export default function TtsPlayground({ serviceName, models, running, onRun, act
               <button type="button" className="tts-icon" aria-label="随机种子"
                 onClick={() => set({ seed: String(Math.floor(Math.random() * 2 ** 31)) })}><Dices size={14} /></button>
             </div>
-            <p className="tts-hint">没有语速、格式和单独的情绪指令:这个模型不支持,演绎都写在文本的方括号里。</p>
+            <details className="tts-advanced">
+              <summary>高级</summary>
+              <label className="tts-check">
+                <input type="checkbox" checked={draft.singleChunk} onChange={e => set({ singleChunk: e.target.checked })} />
+                整段一次生成
+              </label>
+              <p className="tts-hint">默认把长文本切成小块分别生成;勾上后一口气生成,语气和音色更连贯,文本长时更占显存。</p>
+              <label>Top K(留空 = 30)
+                <input aria-label="Top K" inputMode="numeric" value={draft.topK}
+                  onChange={e => set({ topK: e.target.value })} />
+              </label>
+              <label>每块最多生成的帧数(留空 = 模型默认;太小会截断)
+                <input aria-label="最大帧数" inputMode="numeric" value={draft.maxNewTokens}
+                  onChange={e => set({ maxNewTokens: e.target.value })} />
+              </label>
+            </details>
+            <p className="tts-hint">没有语速和单独的情绪指令:这个模型不支持,演绎都写在文本的方括号里。</p>
           </section>
           <footer>
             <button type="button" className="tts-primary" disabled={running || problems.length > 0}

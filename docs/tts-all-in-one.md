@@ -48,6 +48,9 @@ curl "$BASE/v1/services/nous-tts-all-in-one/predictions" -H "Authorization: Bear
 | `voices` | `dialog`:各角色的音色名,按角色 0、1、2… 的顺序用逗号分隔;某个位置留空 = 该角色用模型自己的声音。可整个不给 |
 | `temperature` / `top_p` | 可选,0.1–1.0,默认都是 0.7 |
 | `seed` | 可选,非负整数。同一个 seed + 同样的入参出同样的音频(2026-12-17 实测逐字节一致) |
+| `single_chunk` | 可选,`true` = 整段一次生成。默认把长文本切成约 300 字节的小块分别生成;打开后语气和音色更连贯,文本长时更占显存 |
+| `top_k` | 可选,1–200 的整数,默认 30 |
+| `max_new_tokens` | 可选,64–2048 的整数,每块最多生成的帧数。太小会把音频截断 |
 
 对白文本必须用 `<|speaker:N|>`(N 为 0–15)标出每一句是谁说的;`read` / `clone` 里出现两个以上角色会被拒。
 入参不合法(模式写错、缺文本)在排队前就返回 422;音色不存在、模型没加载、模型报错则任务落 `failed`,
@@ -77,6 +80,8 @@ curl "$BASE/v1/voices" -H "Authorization: Bearer sk-..."
 
 片段限制:WAV / MP3 / FLAC / OGG,每段最大 10 MB、最长 60 秒(时长只对 WAV 检查),名字不能含逗号。
 旧的 `/api/v1/voices`(绑定单个引擎的参数预设)是另一回事,没有动。
+
+服务端还接受 `chunk_length` 和 `normalize`,但 2026-12-18 真机对比它们对 Drama 3 的输出逐字节没有影响,所以不开放。
 
 ## Playground
 

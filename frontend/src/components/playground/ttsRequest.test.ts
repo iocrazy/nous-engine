@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import { buildInputs, dialogText, parseScript, previewRequest, type TtsDraft } from './ttsRequest'
+import { ADVANCED_DEFAULTS, buildInputs, dialogText, parseScript, previewRequest, type TtsDraft } from './ttsRequest'
 
 const base: TtsDraft = {
   mode: 'read', model: 'fishaudio_drama3', text: '你好。', lines: [], speakerVoices: ['', ''],
-  voice: '', inlineAudio: '', inlineText: '', temperature: 0.7, topP: 0.7, seed: '',
+  voice: '', inlineAudio: '', inlineText: '', temperature: 0.7, topP: 0.7, seed: '', ...ADVANCED_DEFAULTS,
 }
 
 describe('buildInputs', () => {
@@ -71,4 +71,19 @@ it('previewRequest shortens the inline clip but keeps the rest', () => {
   expect(text).toContain('POST /v1/services/nous-tts-all-in-one/predictions')
   expect(text).toContain('字符)')
   expect(text.length).toBeLessThan(400)
+})
+
+describe('advanced options', () => {
+  it('are left out while they hold the model defaults', () => {
+    expect(buildInputs({ ...base, text: '你好' }).inputs).toEqual({ mode: 'read', model: 'fishaudio_drama3', text: '你好' })
+  })
+  it('are sent once set', () => {
+    const { inputs, problems } = buildInputs({ ...base, text: '你好', topK: '50', maxNewTokens: '512', singleChunk: true })
+    expect(problems).toEqual([])
+    expect(inputs).toMatchObject({ top_k: 50, max_new_tokens: 512, single_chunk: true })
+  })
+  it.each([['topK', '0'], ['topK', '201'], ['topK', '1.5'], ['maxNewTokens', '10'], ['maxNewTokens', 'abc']])(
+    'refuse %s = %s', (field, value) => {
+      expect(buildInputs({ ...base, text: '你好', [field]: value }).problems).toHaveLength(1)
+    })
 })
