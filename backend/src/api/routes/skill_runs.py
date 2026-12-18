@@ -110,6 +110,7 @@ async def preview(
         session, model_mgr=model_mgr, instance=instance, api_key=api_key,
         requested_model=body.model,
     )
+    await session.close()
     chat_body = {
         **chat_body,
         "max_tokens": clamped_max_tokens(chat_body["max_tokens"], endpoint.max_model_len),

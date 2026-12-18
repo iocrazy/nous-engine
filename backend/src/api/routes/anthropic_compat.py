@@ -177,6 +177,7 @@ async def anthropic_messages(
     except VLLMNoEndpoint as e:
         raise HTTPException(500, detail=str(e)) from e
 
+    await session.close()
     openai_body: dict = {
         "model": upstream_model_name(model_mgr.get_adapter(engine_name)),
         "messages": _to_openai_messages(body),

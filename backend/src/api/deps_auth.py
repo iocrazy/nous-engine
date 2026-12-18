@@ -1,13 +1,15 @@
 """Bearer Token authentication for instance service endpoints."""
 
+import asyncio
 from datetime import datetime, timezone
 
 import bcrypt
 from fastapi import Depends, Header, HTTPException
 from sqlalchemy import select
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.errors import AuthenticationError
+from src.errors import AuthenticationError, ServiceUnavailableError
 from src.models.database import get_async_session
 from src.models.instance_api_key import InstanceApiKey
 from src.models.service_instance import ServiceInstance
@@ -74,17 +76,23 @@ async def verify_bearer_token_any(
     token = authorization[7:]
 
     key_prefix = token[:10]
-    result = await session.execute(
-        select(InstanceApiKey).where(
-            InstanceApiKey.key_prefix == key_prefix,
-            InstanceApiKey.is_active == True,  # noqa: E712
-        )
+    stmt = select(InstanceApiKey).where(
+        InstanceApiKey.key_prefix == key_prefix,
+        InstanceApiKey.is_active.is_(True),
     )
-    keys = result.scalars().all()
+    try:
+        async with asyncio.timeout(3):
+            keys = (await session.scalars(stmt)).all()
+    except (TimeoutError, PoolTimeout) as exc:
+        raise ServiceUnavailableError(
+            "Authentication database busy, retry later", code="auth_db_busy",
+        ) from exc
+    # FastAPI reuses this session for service lookup. Detach the key before CPU work and uploads.
+    await session.close()
 
     secret = _bcrypt_secret(token)
     for key in keys:
-        if bcrypt.checkpw(secret, key.key_hash.encode()):
+        if await asyncio.to_thread(bcrypt.checkpw, secret, key.key_hash.encode()):
             if _key_expired(key):
                 raise AuthenticationError(
                     "API key expired", code="api_key_expired",
@@ -93,5 +101,5 @@ async def verify_bearer_token_any(
             return None, key
 
     # Always do one bcrypt round to prevent timing-based probing.
-    bcrypt.checkpw(secret, _DUMMY_HASH.encode())
+    await asyncio.to_thread(bcrypt.checkpw, secret, _DUMMY_HASH.encode())
     raise HTTPException(401, detail="Invalid API key")

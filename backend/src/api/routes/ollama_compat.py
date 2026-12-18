@@ -84,6 +84,7 @@ async def _resolve_model_instance(
     # M:N key 在 auth 层没限流,解析出 instance 后补占坑(与 openai/anthropic 一致)。
     from src.api.deps_auth import enforce_instance_rate_limit
     await enforce_instance_rate_limit(resolved)
+    await session.close()
     return resolved
 
 

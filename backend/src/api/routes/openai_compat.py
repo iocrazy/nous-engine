@@ -213,6 +213,7 @@ async def chat_completions(
         session, model_mgr=model_mgr, instance=instance, api_key=api_key,
         requested_model=body.get("model"),
     )
+    await session.close()
     engine_name, base_url = endpoint.engine_name, endpoint.base_url
 
     body["model"] = endpoint.upstream_model
@@ -543,6 +544,7 @@ async def embeddings(
     except VLLMNoEndpoint as e:
         raise HTTPException(500, detail=str(e)) from e
 
+    await session.close()
     body["model"] = ""  # vLLM uses its own model path(同 chat)
 
     start_ms = time.monotonic()
@@ -1206,6 +1208,7 @@ async def audio_transcriptions(
     except VLLMNoEndpoint as e:
         raise HTTPException(500, detail=str(e)) from e
 
+    await session.close()
     raw = await file.read()
     if not raw:
         raise InvalidRequestError("空音频文件")

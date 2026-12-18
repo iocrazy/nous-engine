@@ -1252,6 +1252,8 @@ def _detail_to_message_and_param(detail) -> tuple[str, str | None]:
 
 def _response(err: NousError) -> JSONResponse:
     headers = {"X-Request-Id": err.request_id} if err.request_id else {}
+    if err.code == "auth_db_busy":
+        headers["Retry-After"] = "3"
     return JSONResponse(err.to_dict(), status_code=err.http_status, headers=headers)
 
 
