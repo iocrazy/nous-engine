@@ -2,8 +2,13 @@ import { useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import { confirmDialog } from '../../stores/confirm'
+import EditPreviewInputs from './EditPreviewInputs'
 import JobShell from './JobShell'
 import { ROOT, request, type Run } from './api'
+import {
+  emptyInput, previewBlockReason, previewBody, syncInput, uploadCountError, withGroup, withUpload, withUploadError,
+} from './previewInput'
+import { sourceMode } from './runMode'
 
 type Props = {
   active: boolean
@@ -23,15 +28,30 @@ export default function PreviewTab({ active, viewing, jobId, setJobId, setStatus
   const [previewPrompt, setPreviewPrompt] = useState('')
   const [seed, setSeed] = useState(42)
   const [filename, setFilename] = useState('')
+  const [rawInput, setInput] = useState(() => emptyInput(jobId))
+  // Selecting another run drops the chosen group / uploaded token (also one that arrives late for the old run).
+  const input = syncInput(rawInput, jobId)
+  if (input !== rawInput) setInput(input)
 
   const createPreview = useMutation({
-    mutationFn: (selected: string) => request<Run>(`/runs/${jobId}/preview`, 'POST', {
-      checkpoint: selected, prompt: previewPrompt, seed,
-    }),
+    mutationFn: ({ selected, edit }: { selected: string; edit: boolean }) => request<Run>(`/runs/${jobId}/preview`, 'POST',
+      previewBody({ checkpoint: selected, prompt: previewPrompt, seed }, edit, input)),
     onSuccess: async (result) => {
       setJobId(result.id)
       await client.invalidateQueries({ queryKey: ['training', 'runs'] })
     },
+  })
+
+  const upload = useMutation({
+    mutationFn: async ({ runId, files }: { runId: string; files: File[] }) => {
+      const problem = uploadCountError(files.length)
+      if (problem) throw new Error(problem)
+      const form = new FormData()
+      for (const file of files) form.append('files', file)
+      return request<{ token: string }>(`/runs/${runId}/preview-inputs`, 'POST', form)
+    },
+    onSuccess: (result, { runId, files }) => setInput(withUpload(runId, result.token, files.map(file => file.name))),
+    onError: (err, { runId }) => setInput(withUploadError(runId, err.message)),
   })
 
   const publish = useMutation({
@@ -50,8 +70,11 @@ export default function PreviewTab({ active, viewing, jobId, setJobId, setStatus
   return (
     <JobShell active={active} viewing={viewing} jobId={jobId} setJobId={setJobId} setStatus={setStatus} onError={onError}
       error={createPreview.error || publish.error} onSelect={onPick}>
-      {run => {
+      {(run, runs) => {
         const selectedCheckpoint = run.artifacts.includes(checkpoint) ? checkpoint : run.artifacts[0]
+        const edit = run.kind === 'training' && run.mode === 'edit'
+        const uploading = upload.isPending && upload.variables?.runId === run.id
+        const blockReason = previewBlockReason({ edit, input, prompt: previewPrompt, uploading })
         return (
           <>
             {run.kind === 'preview' ? (
@@ -76,6 +99,7 @@ export default function PreviewTab({ active, viewing, jobId, setJobId, setStatus
                       })) publish.mutate()
                     }}>
                       <label>发布文件名<input maxLength={100} required value={filename}
+                        placeholder={sourceMode(run, runs) === 'edit' ? '建议以 -edit 结尾，如 my-style-edit' : undefined}
                         onChange={e => setFilename(e.target.value)} /></label>
                       <button disabled={!filename.trim() || publish.isPending}>发布 LoRA</button>
                     </form>
@@ -101,15 +125,24 @@ export default function PreviewTab({ active, viewing, jobId, setJobId, setStatus
                   </div>
                 )}
                 {run.status === 'completed' && selectedCheckpoint && (
-                  <form className="training-panel" onSubmit={e => { e.preventDefault(); createPreview.mutate(selectedCheckpoint) }}>
+                  <form className="training-panel" onSubmit={e => {
+                    e.preventDefault()
+                    createPreview.mutate({ selected: selectedCheckpoint, edit })
+                  }}>
                     <label>选择 checkpoint<select value={selectedCheckpoint} onChange={e => setCheckpoint(e.target.value)}>
                       {run.artifacts.map(name => <option key={name}>{name}</option>)}
                     </select></label>
+                    {edit && <EditPreviewInputs groups={run.groups} input={input} uploading={uploading}
+                      onGroup={key => setInput(key ? withGroup(run.id, key) : emptyInput(run.id))}
+                      onUpload={files => upload.mutate({ runId: run.id, files })} />}
                     <label>对比提示词<textarea required maxLength={2000} value={previewPrompt}
                       onChange={e => setPreviewPrompt(e.target.value)} /></label>
                     <label>固定种子<input required type="number" min={0} max={4294967295} value={seed}
                       onChange={e => setSeed(e.target.valueAsNumber)} /></label>
-                    <button disabled={!previewPrompt.trim() || createPreview.isPending}>生成底模与 LoRA 对比</button>
+                    <div className="training-toolbar">
+                      <button disabled={Boolean(blockReason) || createPreview.isPending}>生成底模与 LoRA 对比</button>
+                      {blockReason && <small>{blockReason}</small>}
+                    </div>
                   </form>
                 )}
               </>

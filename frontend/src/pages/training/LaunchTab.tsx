@@ -1,7 +1,10 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
+import EditLaunchGroups from './EditLaunchGroups'
 import EnvironmentPanel from './EnvironmentPanel'
 import { ROOT, request, useDatasetDetail, useEnvironment, useReportError, type Run, type Tab } from './api'
+import { groupRows } from './dataset/groups'
+import { launchBlocked, launchDisabledReason, rejectedGroups, runBody } from './launch'
 
 const DEFAULTS = { epochs: 3, repeat: 1, rank: 32, learning_rate: 0.0001, max_pixels: 1048576, save_steps: 0 }
 const SETTINGS: { key: keyof typeof DEFAULTS; label: string; min: number; max: number; step: number }[] = [
@@ -17,6 +20,7 @@ type Props = {
   active: boolean
   envActive: boolean
   datasetId: string
+  /** Sample ids (plain dataset) or group keys (edit dataset), in display order. */
   picked: string[]
   setTab: (tab: Tab) => void
   setJobId: (id: string) => void
@@ -30,11 +34,20 @@ export default function LaunchTab({ active, envActive, datasetId, picked, setTab
   const [allowBlank, setAllowBlank] = useState(false)
   const check = useEnvironment(envActive)
   const dataset = useDatasetDetail(datasetId)
+  const edit = dataset.data?.mode === 'edit'
+  const slots = useMemo(() => dataset.data?.slots ?? [], [dataset.data?.slots])
+
+  // One training sample per group, so counts and the steps estimate below are in groups for edit datasets.
+  const rows = useMemo(() => {
+    if (!edit || !dataset.data) return []
+    const byKey = new Map(groupRows(dataset.data.groups ?? [], dataset.data.samples, slots.length)
+      .map(row => [row.key, row]))
+    return picked.flatMap(key => byKey.get(key) ?? [])
+  }, [edit, dataset.data, slots.length, picked])
+  const blocked = edit ? launchBlocked(rows, picked, allowBlank) : []
 
   const submit = useMutation({
-    mutationFn: () => request<Run>('/runs', 'POST', {
-      ...params, name: jobName, dataset_id: datasetId, sample_ids: picked, allow_blank: allowBlank,
-    }),
+    mutationFn: () => request<Run>('/runs', 'POST', runBody(edit, params, jobName, datasetId, picked, allowBlank)),
     onSuccess: async (result) => {
       setJobId(result.id)
       setTab('训练记录')
@@ -44,18 +57,25 @@ export default function LaunchTab({ active, envActive, datasetId, picked, setTab
   useReportError(onError, dataset.error || check.error || submit.error)
 
   const samplesById = new Map((dataset.data?.samples ?? []).map(sample => [sample.id, sample]))
+  const rejected = rejectedGroups(submit.error)
+  const reason = launchDisabledReason({
+    canQueue: Boolean(check.data?.can_queue), count: picked.length, name: jobName, edit, blocked,
+  })
 
   return (
     <>
       <EnvironmentPanel check={check} />
       <form className="training-panel" onSubmit={e => { e.preventDefault(); submit.mutate() }}>
-        <p>{dataset.data?.name ?? '尚未选择数据集'} · {picked.length} 张已选</p>
-        {active && picked.length > 0 && (
-          <div className="training-selected" aria-label="已选训练素材">
-            {picked.map(id => <img key={id} loading="lazy"
-              src={`${ROOT}/datasets/${datasetId}/samples/${id}`} alt={samplesById.get(id)?.name ?? '训练素材'} />)}
-          </div>
-        )}
+        <h2>Qwen-Image-2.1 · {edit ? '编辑 LoRA' : '文生图 LoRA'}</h2>
+        <p>{dataset.data?.name ?? '尚未选择数据集'} · {picked.length} {edit ? '组' : '张'}已选</p>
+        {active && picked.length > 0 && (edit
+          ? <EditLaunchGroups datasetId={datasetId} slots={slots} rows={rows} blocked={blocked} />
+          : (
+            <div className="training-selected" aria-label="已选训练素材">
+              {picked.map(id => <img key={id} loading="lazy"
+                src={`${ROOT}/datasets/${datasetId}/samples/${id}`} alt={samplesById.get(id)?.name ?? '训练素材'} />)}
+            </div>
+          ))}
         <label>任务名称<input value={jobName} maxLength={120} required onChange={e => setJobName(e.target.value)} /></label>
         <details>
           <summary>高级参数</summary>
@@ -68,10 +88,17 @@ export default function LaunchTab({ active, envActive, datasetId, picked, setTab
           </div>
         </details>
         <label className="training-check"><input type="checkbox" checked={allowBlank} onChange={e => setAllowBlank(e.target.checked)} />
-          允许选中素材使用空描述</label>
+          {edit ? '允许空描述（目标图没有编辑指令的组也参与训练）' : '允许选中素材使用空描述'}</label>
         <p>预计 {picked.length * params.epochs * params.repeat} 步</p>
-        <button className="training-primary"
-          disabled={!check.data?.can_queue || !picked.length || !jobName.trim() || submit.isPending}>开始训练</button>
+        {rejected.length > 0 && (
+          <ul aria-label="不能训练的样本组" className="training-error">
+            {rejected.map(item => <li key={item.key}>组 {item.key}：{item.problems.join('、')}</li>)}
+          </ul>
+        )}
+        <div className="training-toolbar">
+          <button className="training-primary" disabled={Boolean(reason) || submit.isPending}>开始训练</button>
+          {reason && <small>{reason}</small>}
+        </div>
       </form>
     </>
   )

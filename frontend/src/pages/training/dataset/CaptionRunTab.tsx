@@ -41,7 +41,8 @@ export default function CaptionRunTab({ ctx, model, onBusy, defaultInstruction =
     setRunning(true)
     onBusy(true)
     onFail(null)
-    setFailures([])
+    // Plain datasets never show the list (their failures are stored as caption_error), so do not collect it.
+    if (listFailures) setFailures([])
     setCounts({ ...progress })
     const names = new Map(ctx.samples.map(sample => [sample.id, sample.name]))
     try {
@@ -52,7 +53,7 @@ export default function CaptionRunTab({ ctx, model, onBusy, defaultInstruction =
           progress[result.state === 'saved' ? 'saved' : 'skipped']++
         } catch (err) {
           progress.failed++
-          setFailures(current => [...current, `${names.get(id) ?? id} · ${(err as Error).message}`])
+          if (listFailures) setFailures(current => [...current, `${names.get(id) ?? id} · ${(err as Error).message}`])
         }
         setCounts({ ...progress })
       }, abort.signal)

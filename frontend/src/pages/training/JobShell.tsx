@@ -2,6 +2,7 @@ import type { ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { apiFetch } from '../../api/client'
 import { ACTIVE, ROOT, RUN_STATUS, useReportError, type Run, type RunDetail } from './api'
+import { runModeBadge } from './runMode'
 
 type Props = {
   active: boolean
@@ -14,11 +15,16 @@ type Props = {
   /** Error from the owning tab's own mutations, reported together with the job queries'. */
   error?: Error | null
   onSelect?: () => void
-  children: (run: RunDetail) => ReactNode
+  /** Mark each job row with its training mode (文生图 / 编辑). */
+  showMode?: boolean
+  /** `runs` is the loaded job list, e.g. to find a preview's source training run. */
+  children: (run: RunDetail, runs: Run[]) => ReactNode
 }
 
 /** The job list and run header shared by the 训练记录 and 效果预览 tabs. */
-export default function JobShell({ active, viewing, jobId, setJobId, setStatus, onError, error, onSelect, children }: Props) {
+export default function JobShell({
+  active, viewing, jobId, setJobId, setStatus, onError, error, onSelect, showMode = false, children,
+}: Props) {
   const jobs = useQuery({
     queryKey: ['training', 'runs'], enabled: viewing,
     queryFn: ({ signal }) => apiFetch<Run[]>(ROOT + '/runs', { signal }), refetchInterval: viewing ? 4000 : false,
@@ -36,8 +42,13 @@ export default function JobShell({ active, viewing, jobId, setJobId, setStatus, 
     <div className="training-jobs">
       <aside className="training-panel">
         <h2>训练任务</h2>
-        {jobs.data?.map(item => <button key={item.id} aria-pressed={jobId === item.id}
-          onClick={() => { setJobId(item.id); onSelect?.(); setStatus('') }}>{item.name} · {RUN_STATUS[item.status] ?? item.status}</button>)}
+        {jobs.data?.map(item => {
+          const badge = showMode ? runModeBadge(item, jobs.data) : null
+          return <button key={item.id} aria-pressed={jobId === item.id}
+            onClick={() => { setJobId(item.id); onSelect?.(); setStatus('') }}>
+            {badge && <><small className="training-badge">{badge}</small>{' '}</>}{item.name} · {RUN_STATUS[item.status] ?? item.status}
+          </button>
+        })}
         {!jobs.data?.length && !jobs.isLoading && <p>暂无训练任务</p>}
       </aside>
       {run && (
@@ -47,7 +58,7 @@ export default function JobShell({ active, viewing, jobId, setJobId, setStatus, 
           <progress aria-label="训练进度" max={run.total_steps} value={Math.min(run.step, run.total_steps)} />
           {run.error && <p role="alert">{run.error}</p>}
           {run.started_at && <p>开始于 {new Date(run.started_at).toLocaleString()}</p>}
-          {children(run)}
+          {children(run, jobs.data ?? [])}
         </section>
       )}
     </div>

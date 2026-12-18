@@ -28,6 +28,12 @@ export type Run = {
   id: string; name: string; status: string; total_steps: number; error: string | null;
   started_at: string | null; finished_at: string | null; kind: 'training' | 'preview';
   checkpoint: string | null; prompt: string | null; seed: number | null; published: string | null;
+  /** Preview: the training run it compares; retried training: the run it was retried from. */
+  source_run: string | null;
+  /** A preview reports `image` itself; its source run tells whether it belongs to an edit training. */
+  mode: DatasetMode;
+  /** Edit training runs: group keys in snapshot order; [] for every other run. */
+  groups: string[];
 }
 export type RunDetail = Run & { step: number; log: string; artifacts: string[]; loss: { step: number; loss: number }[] }
 export type Download = {

@@ -14,9 +14,13 @@ export function postBatch(datasetId: string, sampleIds: string[], body: BatchBod
   return request<{ affected: number }>(`/datasets/${datasetId}/samples/batch`, 'POST', { ...body, sample_ids: sampleIds })
 }
 
-export type ErrorDetail = { message?: string; conflicts?: string[]; duplicate_of?: string }
+export type ErrorDetail = {
+  message?: string; conflicts?: string[]; duplicate_of?: string
+  /** 422 of `POST /runs` for an edit dataset: every untrainable group with its reasons. */
+  groups?: { key: string; problems: string[] }[]
+}
 
-/** Structured `detail` of a 409 body (rename conflicts, duplicate upload); `{}` for any other error. */
+/** Structured `detail` of an error body (rename conflicts, duplicate upload, untrainable groups); `{}` otherwise. */
 export function errorDetail(error: unknown): ErrorDetail {
   if (!(error instanceof NousApiError)) return {}
   const detail = (error.body as { detail?: unknown } | null)?.detail

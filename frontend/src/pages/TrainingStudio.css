@@ -86,3 +86,8 @@
 .training-cell[data-focused] { outline: 1px dashed var(--accent); }
 .training-cell img { width: 96px; height: 96px; object-fit: cover; border-radius: 4px; display: block; }
 .training-badge { border: 1px solid var(--border-strong); border-radius: 4px; padding: 0 .3rem; font-size: .7rem; }
+.training-launch-groups { display: grid; gap: .4rem; list-style: none; padding: 0; margin: 0; max-height: 24rem; overflow-y: auto; }
+.training-launch-groups li { display: flex; gap: .4rem; align-items: center; flex-wrap: wrap; padding: .25rem .5rem; }
+.training-launch-groups li[data-problem] { box-shadow: inset 3px 0 var(--error); }
+.training-launch-groups :is(img, .training-missing) { width: 56px; height: 56px; object-fit: cover; border-radius: 4px; display: grid; place-items: center; font-size: .75rem; }
+.training-preview-inputs { display: grid; gap: .5rem; border: 1px solid var(--border); border-radius: 6px; padding: .5rem .75rem; }

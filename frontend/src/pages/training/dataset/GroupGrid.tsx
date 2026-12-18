@@ -23,7 +23,7 @@ export default function GroupGrid({
   datasetId, rows, heads, pickedKeys, pickedSamples, focusedId, onToggleGroup, onToggleSample, onFocus,
 }: Props) {
   return (
-    <table className="training-table training-groups">
+    <table className="training-groups">
       <thead><tr><th scope="col">组</th>{heads}</tr></thead>
       <tbody>
         {rows.map(row => (
