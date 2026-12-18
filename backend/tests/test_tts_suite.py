@@ -117,3 +117,48 @@ def test_the_published_schema_requires_text_and_limits_mode_and_model():
     assert validate_service_input(schema["input_schema"], {"mode": "read", "text": "a"}) == []
     assert validate_service_input(schema["input_schema"], {"mode": "edit", "text": "a"})
     assert validate_service_input(schema["input_schema"], {"mode": "read"})
+
+
+def _riff(fmt_tag: int, rate: int, bits: int, seconds: float, *, data_size: int | None = None,
+          extra: bytes = b"") -> bytes:
+    import struct
+
+    frame = bits // 8
+    body = b"\0" * int(rate * seconds) * frame
+    fmt = struct.pack("<HHIIHH", fmt_tag, 1, rate, rate * frame, frame, bits)
+    chunks = (b"fmt " + struct.pack("<I", len(fmt)) + fmt + extra
+              + b"data" + struct.pack("<I", len(body) if data_size is None else data_size) + body)
+    return b"RIFF" + struct.pack("<I", 4 + len(chunks)) + b"WAVE" + chunks
+
+
+@pytest.mark.parametrize("data, seconds", [
+    (_riff(1, 44100, 16, 2.0), 2.0),                       # 整数 PCM
+    (_riff(3, 24000, 32, 3.5), 3.5),                       # 32 位浮点:标准库 wave 读不了
+    (_riff(0xFFFE, 48000, 24, 1.0), 1.0),                  # WAVE_FORMAT_EXTENSIBLE
+    (_riff(3, 24000, 32, 1.0, extra=b"LIST\x03\0\0\0abc\0"), 1.0),  # 奇数长度的块要补齐一字节
+    (_riff(1, 16000, 16, 1.0, data_size=0xFFFFFFFF), 1.0),  # 流式写出,长度没回填
+    (_riff(1, 16000, 16, 1.0, data_size=0), 1.0),
+])
+def test_wav_seconds_reads_every_common_wav_flavour(data, seconds):
+    from src.services.voice_library import wav_seconds
+
+    assert wav_seconds(data) == pytest.approx(seconds)
+
+
+@pytest.mark.parametrize("data", [
+    b"", b"not a wav", b"RIFF\0\0\0\0WAVE", _riff(1, 44100, 16, 1.0)[:30],
+    b"RIFF\x10\0\0\0WAVEdata\x04\0\0\0abcd",          # 没有 fmt 块
+    _riff(1, 0, 16, 0.0),                                  # 采样率 0
+])
+def test_wav_seconds_is_none_for_what_is_not_a_wav(data):
+    from src.services.voice_library import wav_seconds
+
+    assert wav_seconds(data) is None
+
+
+def test_a_float_wav_clip_is_accepted_and_an_overlong_one_is_refused():
+    from src.services.voice_library import VoiceLibraryError, check_clip
+
+    assert check_clip("a.wav", _riff(3, 24000, 32, 3.5), "稿")[1] == pytest.approx(3.5)
+    with pytest.raises(VoiceLibraryError, match="最长"):
+        check_clip("a.wav", _riff(3, 8000, 32, 61.0), "稿")

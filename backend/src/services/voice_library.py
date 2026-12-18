@@ -32,16 +32,29 @@ def clean_name(name: object) -> str:
 
 
 def wav_seconds(data: bytes) -> float | None:
-    """WAV 的时长;不是 WAV 或读不出来 → None。"""
-    import io
-    import wave
+    """WAV 的时长;不是 WAV 或读不出来 → None。
 
-    try:
-        with wave.open(io.BytesIO(data)) as w:
-            rate = w.getframerate()
-            return w.getnframes() / rate if rate else None
-    except (wave.Error, EOFError):
+    自己读 RIFF 块,不用标准库 `wave`:它只认整数 PCM,而 32 位浮点(格式码 3,音频软件和
+    不少 TTS 的默认导出)在它那儿直接报错 —— 模型本身读得了这种文件。
+    """
+    import struct
+
+    if len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
         return None
+    byte_rate = None
+    pos = 12
+    while pos + 8 <= len(data):
+        chunk, size = data[pos:pos + 4], struct.unpack_from("<I", data, pos + 4)[0]
+        body = pos + 8
+        if chunk == b"fmt " and size >= 16 and body + 16 <= len(data):
+            byte_rate = struct.unpack_from("<I", data, body + 8)[0]
+        elif chunk == b"data":
+            if not byte_rate:
+                return None
+            # 流式写出的文件会把长度留成 0 或 0xFFFFFFFF,以实际剩下的字节为准。
+            return min(size or len(data), len(data) - body) / byte_rate
+        pos = body + size + (size & 1)
+    return None
 
 
 def check_clip(filename: str, data: bytes, text: object) -> tuple[str, float | None, str]:
