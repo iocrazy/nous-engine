@@ -1,12 +1,14 @@
 
 import json
+from uuid import uuid4
 
 import pytest
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from src.models.training import TrainingRun
 from src.services import training_studio as studio
 
-from .test_training_studio import create_sample, setup_trainer
+from .test_training_studio import create_sample, run_worker, setup_trainer
 
 LEGACY_SPEC = {
     "epochs": 2, "repeat": 3, "rank": 16, "learning_rate": 0.0002, "max_pixels": 1048576,
@@ -111,3 +113,120 @@ async def test_run_spec_records_trainer_and_new_params(db_client, db_session, tm
 async def test_preflight_reports_trainer(tmp_path):
     config = studio.TrainingConfig(tmp_path / "storage", None, None, "bad")
     assert (await studio.preflight(config))["trainer"] == "diffsynth"
+
+
+async def seed_source(db_session, config, dataset_id, *, status="completed", rank=32, mode=None, kind=None,
+                      checkpoint="epoch-0.safetensors"):
+    spec = {"epochs": 1, "repeat": 1, "rank": rank, "samples": [{"file": "a.png", "caption": "x"}]}
+    if mode:
+        spec["mode"] = mode
+    if kind:
+        spec["kind"] = kind
+    source = TrainingRun(id=uuid4().hex, dataset_id=dataset_id, name="源任务", status=status, spec=spec)
+    db_session.add(source)
+    await db_session.commit()
+    if checkpoint:
+        directory = config.data / "runs" / source.id
+        directory.mkdir(parents=True)
+        (directory / checkpoint).write_bytes(b"lora")
+    return source.id
+
+
+async def resume_post(client, dataset_id, sample_id, **extra):
+    return await client.post("/api/v1/training/runs", json={
+        "name": "续训", "dataset_id": dataset_id, "sample_ids": [sample_id], **extra,
+    })
+
+
+@pytest.mark.asyncio
+async def test_resume_maps_to_lora_checkpoint(db_client, db_session, tmp_path, monkeypatch):
+    config = setup_trainer(tmp_path, monkeypatch)
+    dataset_id, sample_id = await create_sample(db_client)
+    first = await seed_source(db_session, config, dataset_id)
+    response = await resume_post(db_client, dataset_id, sample_id, resume_run=first,
+                                 resume_checkpoint="epoch-0.safetensors")
+    assert response.status_code == 202, response.text
+    assert response.json()["resume"] == {"run": first, "checkpoint": "epoch-0.safetensors"}
+    assert response.json()["rank"] == 32
+    second = await db_session.get(TrainingRun, response.json()["id"])
+    assert second.spec["resume"] == {"run": first, "checkpoint": "epoch-0.safetensors"}
+    argv = command(tmp_path, second.spec)
+    assert argv[argv.index("--lora_checkpoint") + 1].endswith(f"runs/{first}/epoch-0.safetensors")
+    assert "--lora_checkpoint" not in command(tmp_path, LEGACY_SPEC)
+
+
+@pytest.mark.asyncio
+async def test_resume_rejects_rank_mismatch(db_client, db_session, tmp_path, monkeypatch):
+    config = setup_trainer(tmp_path, monkeypatch)
+    dataset_id, sample_id = await create_sample(db_client)
+    first = await seed_source(db_session, config, dataset_id, rank=16)
+    response = await resume_post(db_client, dataset_id, sample_id, rank=32, resume_run=first,
+                                 resume_checkpoint="epoch-0.safetensors")
+    assert response.status_code == 422 and "Rank" in response.json()["detail"]
+    assert "16" in response.json()["detail"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kwargs", [{"status": "failed"}, {"status": "running"}, {"kind": "preview"}])
+async def test_resume_rejects_unfinished_or_preview_source(db_client, db_session, tmp_path, monkeypatch, kwargs):
+    config = setup_trainer(tmp_path, monkeypatch)
+    dataset_id, sample_id = await create_sample(db_client)
+    first = await seed_source(db_session, config, dataset_id, **kwargs)
+    response = await resume_post(db_client, dataset_id, sample_id, resume_run=first,
+                                 resume_checkpoint="epoch-0.safetensors")
+    assert response.status_code == 422 and "只能从已完成的训练继续" in response.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_resume_rejects_mode_mismatch(db_client, db_session, tmp_path, monkeypatch):
+    config = setup_trainer(tmp_path, monkeypatch)
+    dataset_id, sample_id = await create_sample(db_client)
+    first = await seed_source(db_session, config, dataset_id, mode="edit")
+    response = await resume_post(db_client, dataset_id, sample_id, resume_run=first,
+                                 resume_checkpoint="epoch-0.safetensors")
+    assert response.status_code == 422 and "模式不一致" in response.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_resume_missing_checkpoint_is_404(db_client, db_session, tmp_path, monkeypatch):
+    config = setup_trainer(tmp_path, monkeypatch)
+    dataset_id, sample_id = await create_sample(db_client)
+    first = await seed_source(db_session, config, dataset_id)
+    missing = await resume_post(db_client, dataset_id, sample_id, resume_run=first,
+                                resume_checkpoint="epoch-9.safetensors")
+    assert missing.status_code == 404
+    link = config.data / "runs" / first / "step-1.safetensors"
+    link.symlink_to(config.data / "runs" / first / "epoch-0.safetensors")
+    linked = await resume_post(db_client, dataset_id, sample_id, resume_run=first,
+                               resume_checkpoint="step-1.safetensors")
+    assert linked.status_code == 404
+    unknown = await resume_post(db_client, dataset_id, sample_id, resume_run="0" * 32,
+                                resume_checkpoint="epoch-0.safetensors")
+    assert unknown.status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra", [
+    {"resume_run": "a" * 32}, {"resume_checkpoint": "epoch-0.safetensors"},
+])
+async def test_resume_requires_both_fields(db_client, tmp_path, monkeypatch, extra):
+    setup_trainer(tmp_path, monkeypatch)
+    dataset_id, sample_id = await create_sample(db_client)
+    response = await resume_post(db_client, dataset_id, sample_id, **extra)
+    assert response.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_execute_refuses_when_resume_checkpoint_vanished(db_client, db_session, tmp_path, monkeypatch):
+    config = setup_trainer(tmp_path, monkeypatch)
+    dataset_id, sample_id = await create_sample(db_client)
+    first = await seed_source(db_session, config, dataset_id)
+    response = await resume_post(db_client, dataset_id, sample_id, resume_run=first,
+                                 resume_checkpoint="epoch-0.safetensors")
+    run_id = response.json()["id"]
+    (config.data / "runs" / first / "epoch-0.safetensors").unlink()
+    monkeypatch.setattr(studio, "get_session_factory", lambda: async_sessionmaker(
+        db_session.bind, expire_on_commit=False,
+    ))
+    job = await run_worker(db_client, config, run_id)
+    assert job["status"] == "failed" and "续训所用的 checkpoint 已不存在" in job["error"]

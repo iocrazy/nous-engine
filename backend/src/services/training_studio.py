@@ -255,6 +255,8 @@ def training_command(config: TrainingConfig, model: Path, dataset: Path, directo
         *(["--weight_decay", str(spec["weight_decay"])] if spec.get("weight_decay", 0.01) != 0.01 else []),
         *(["--use_gradient_checkpointing_offload"] if spec.get("gradient_checkpointing_offload") else []),
         *(["--enable_model_cpu_offload"] if spec.get("model_cpu_offload") else []),
+        *(["--lora_checkpoint", str(config.data / "runs" / spec["resume"]["run"] / spec["resume"]["checkpoint"])]
+          if spec.get("resume") else []),
     ]
 
 
@@ -334,6 +336,11 @@ async def _execute(config: TrainingConfig, run: TrainingRun, lease: int) -> None
         else:
             metadata = metadata_rows(run.spec)
             (output / "metadata.json").write_text(json.dumps(metadata, ensure_ascii=False), encoding="utf-8")
+            resume = run.spec.get("resume")
+            if resume:
+                source = config.data / "runs" / resume["run"] / resume["checkpoint"]
+                if not source.is_file() or source.is_symlink():
+                    raise ValueError("续训所用的 checkpoint 已不存在")
             command = training_command(config, model, dataset, output, run.spec)
         if not await _update(run.id, {"status": "running"}, ("preparing",)):
             return

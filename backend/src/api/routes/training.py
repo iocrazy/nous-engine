@@ -48,6 +48,8 @@ class RunInput(Named):
     weight_decay: float = Field(default=0.01, ge=0, le=0.1)
     gradient_checkpointing_offload: bool = False
     model_cpu_offload: bool = False
+    resume_run: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    resume_checkpoint: str | None = Field(default=None, pattern=r"^(?:step|epoch)-[0-9]+\.safetensors$")
 
 
 def _check_resolution(body: RunInput) -> None:
@@ -60,6 +62,33 @@ def _check_resolution(body: RunInput) -> None:
             raise HTTPException(422, "固定分辨率时不能设置最小像素数")
         if body.min_pixels > body.max_pixels:
             raise HTTPException(422, "最小像素数不能大于最大像素数")
+
+
+def _unprocessable(message: str, code: str) -> JSONResponse:
+    # 全局 HTTPException 处理器会把 detail 改写成信封;续训的 422 要让 detail 保持原句。
+    return JSONResponse(status_code=422, content={
+        "detail": message, "error": {"message": message, "type": "invalid_request_error", "code": code},
+    })
+
+
+async def _resume_spec(session: AsyncSession, body: RunInput, mode: str) -> dict | JSONResponse | None:
+    if (body.resume_run is None) != (body.resume_checkpoint is None):
+        raise HTTPException(422, "续训需要同时选择原任务和 checkpoint")
+    if body.resume_run is None:
+        return None
+    source = await session.get(TrainingRun, body.resume_run)  # 普通读,不加锁:不引入新的锁序
+    if source is None:
+        raise HTTPException(404, "续训的原任务不存在")
+    if source.status != "completed" or source.spec.get("kind", "training") != "training":
+        return _unprocessable("只能从已完成的训练继续", "resume_source_unfinished")
+    if source.spec.get("mode", "image") != mode:
+        return _unprocessable("模式不一致:续训的原任务与当前数据集模式不同", "resume_mode_mismatch")
+    if source.spec.get("rank") != body.rank:
+        return _unprocessable(f"Rank 必须与原任务相同(原任务为 {source.spec.get('rank')})", "resume_rank_mismatch")
+    path = studio.settings().data / "runs" / body.resume_run / body.resume_checkpoint
+    if not path.is_file() or path.is_symlink():
+        raise HTTPException(404, "Checkpoint 不存在")
+    return {"run": body.resume_run, "checkpoint": body.resume_checkpoint}
 
 
 class PreviewInput(BaseModel):
@@ -90,6 +119,7 @@ def _run_view(run: TrainingRun) -> dict:
         "error": run.error, "kind": run.spec.get("kind", "training"),
         "total_steps": 2 if run.spec.get("kind") == "preview" else studio.total_steps(run.spec),
         "source_run": run.spec.get("source_run"),
+        "resume": run.spec.get("resume"), "rank": run.spec.get("rank"),
         "checkpoint": run.spec.get("checkpoint"), "prompt": run.spec.get("prompt"), "seed": run.spec.get("seed"),
         "published": run.spec.get("published"),
         "mode": run.spec.get("mode", "image"),
@@ -223,7 +253,15 @@ async def create_run(body: RunInput, session: AsyncSession = Depends(get_async_s
     # 删除在锁内检查引用,所以要么看到这个 run 而保留文件,要么先删完、我们这里找不到 id / 组而 422。
     data = await _dataset(session, body.dataset_id, lock=True)
     rows = await ds.load_samples(session, data.id)
-    spec = body.model_dump(exclude={"name", "dataset_id", "sample_ids", "group_keys", "allow_blank"})
+    spec = body.model_dump(exclude={
+        "name", "dataset_id", "sample_ids", "group_keys", "allow_blank", "resume_run", "resume_checkpoint",
+    })
+    resume = await _resume_spec(session, body, "edit" if edit else "image")
+    if isinstance(resume, JSONResponse):
+        await session.rollback()  # 释放数据集行锁
+        return resume
+    if resume:
+        spec["resume"] = resume
     if edit:
         samples = _edit_snapshot(body, rows, len(data.slots or []))
         if isinstance(samples, JSONResponse):
