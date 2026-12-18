@@ -21,6 +21,38 @@ def flatten_rgb(path):
     return canvas.convert("RGB")
 
 
+# 社区 LoRA 的键名前缀:ComfyUI 存 diffusion_model.,diffusers 存 transformer.;训练器的模块名不带前缀
+LORA_PREFIXES = ("diffusion_model.", "transformer.")
+GATE_UP = ".img_mlp.gate_up."
+
+
+def normalize_lora_keys(state: dict) -> dict:
+    """把 ComfyUI / diffusers 格式的 Qwen-Image-2.1 LoRA 键名换成训练器的模块名。
+
+    ComfyUI 加载时把每层 MLP 的 gate_layer 与 proj 按行拼成一个 gate_up(前一半 gate_layer,后一半 proj),
+    针对它训练的 LoRA 也写成 gate_up。B 按行拆两半、A 两边共用,融合结果与 ComfyUI 完全一致。
+    行数为奇数的 gate_up 不拆,留给 validate_lora_targets 报不匹配。
+    """
+    out = {}
+    for key, value in state.items():
+        for prefix in LORA_PREFIXES:
+            if key.startswith(prefix):
+                key = key[len(prefix):]
+                break
+        if GATE_UP in key:
+            head, tail = key.split(GATE_UP, 1)
+            gate, proj = f"{head}.img_mlp.gate_layer.{tail}", f"{head}.img_mlp.proj.{tail}"
+            if tail == "lora_A.weight":
+                out[gate] = out[proj] = value
+                continue
+            if tail == "lora_B.weight" and value.shape[0] % 2 == 0:
+                half = value.shape[0] // 2
+                out[gate], out[proj] = value[:half], value[half:]
+                continue
+        out[key] = value
+    return out
+
+
 def validate_lora_targets(module, weights) -> int:
     targets = dict(module.named_modules())
     names = {key.removesuffix(LORA_A) for key in weights if key.endswith(LORA_A)}
@@ -60,7 +92,7 @@ def main() -> None:
     converted = []
     for index, lora in enumerate(loras, start=1):  # 出图前全部校验完:有问题就不浪费一次底模出图
         try:
-            state = loader.convert_state_dict(load_file(lora["path"], device="cpu"))
+            state = normalize_lora_keys(loader.convert_state_dict(load_file(lora["path"], device="cpu")))
             matched = validate_lora_targets(pipe.dit, state)
         except KeyError as exc:
             raise ValueError(f"第 {index} 个 LoRA:Checkpoint 的 LoRA 权重不完整") from exc
