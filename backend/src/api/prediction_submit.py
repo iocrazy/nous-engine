@@ -26,7 +26,8 @@ from src.services.service_schema import build_published_service_io_schema, valid
 
 # 同步默认上限(秒):无 Prefer 时阻塞,但封顶避免无限挂(长任务用 respond-async)。
 _SYNC_CAP_SECONDS = 600.0
-_SUBMITTABLE_SOURCE_TYPES = ("workflow", "comfy_template")
+# "builtin" = 契约写在代码里的服务(目前只有 nous-tts-all-in-one,见 services/tts_suite.py)。
+_SUBMITTABLE_SOURCE_TYPES = ("workflow", "comfy_template", "builtin")
 
 
 def parse_prefer(prefer: str | None) -> tuple[bool, float | None]:

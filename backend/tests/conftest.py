@@ -111,6 +111,7 @@ _real_popen = _subprocess.Popen
 _INFERENCE_SERVER_MARKERS = (
     "vllm.entrypoints", "sglang.launch_server", "sgl-omni", "basalt-control",
     "shot_boundary.server",
+    "tools/api_server.py",
 )
 
 
@@ -307,6 +308,7 @@ import src.models.file  # noqa: E402,F401
 import src.models.llm_usage  # noqa: E402,F401
 import src.models.log_entry  # noqa: E402,F401
 import src.models.task  # noqa: E402,F401
+import src.models.voice_library  # noqa: E402,F401
 
 # Create the schema once on the isolated temp-file test DB (swapped in above).
 # All models are imported by now, so Base.metadata is complete. Runs at import

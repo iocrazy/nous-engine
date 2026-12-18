@@ -33,6 +33,7 @@ def test_tts_model_specs_typed_tts():
     runner 内 ModelManager 按 spec.model_type 决定 adapter 形状；TTS 条目必须
     typed 'tts' 才会落进 TTS runner group。这条永远跑（不依赖 Lane S）。
     """
+    from src.runner.runner_process import MAIN_PROCESS_ADAPTER_PREFIX
     from src.services.inference.registry import ModelRegistry
 
     reg = ModelRegistry("configs/models.yaml")
@@ -41,7 +42,31 @@ def test_tts_model_specs_typed_tts():
     for spec in tts_specs:
         # adapter_class 是可解析的 dotted path（runner 内 ModelManager 要 import 它）
         assert "." in spec.adapter_class
-        assert spec.adapter_class.startswith("src.workers.tts_engines.")
+        # 两类:进程内引擎(runner 子进程加载)与自带服务端子进程的适配器(只归主进程)。
+        assert spec.adapter_class.startswith(
+            ("src.workers.tts_engines.", MAIN_PROCESS_ADAPTER_PREFIX))
+    served = {s.id for s in tts_specs if s.adapter_class.startswith(MAIN_PROCESS_ADAPTER_PREFIX)}
+    assert served == {"fishaudio_drama3"}
+
+
+def test_the_runner_refuses_adapters_that_belong_to_the_main_process():
+    """runner 再起一份 = 43 GiB 的第二个 Drama 3,而主进程的显存记账不知道它。"""
+    import pytest
+
+    from src.errors import ModelLoadError
+    from src.runner.runner_process import _refuse_main_process_adapter
+    from src.services.inference.registry import ModelRegistry
+
+    class _MM:
+        _registry = ModelRegistry("configs/models.yaml")
+
+    class _State:
+        mm = _MM()
+
+    with pytest.raises(ModelLoadError, match="主进程"):
+        _refuse_main_process_adapter(_State(), "fishaudio_drama3")
+    _refuse_main_process_adapter(_State(), "cosyvoice2")      # 进程内引擎:放行
+    _refuse_main_process_adapter(_State(), "no-such-model")   # 未知:留给 get_or_load 报 404
 
 
 def test_tts_engine_node_registered():

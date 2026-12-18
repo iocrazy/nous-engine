@@ -763,7 +763,7 @@ function SourceTag({
   workflowId,
   workflowName,
 }: {
-  sourceType: 'workflow' | 'preset' | 'model' | 'comfy_template'
+  sourceType: ServiceRow['source_type']
   workflowId?: string | null
   workflowName?: string | null
 }) {
@@ -777,7 +777,9 @@ function SourceTag({
       : '来自 Workflow'
     : sourceType === 'comfy_template'
       ? 'ComfyUI 导入'
-      : '快速开通'
+      : sourceType === 'builtin'
+        ? '内置'
+        : '快速开通'
   return (
     <span title={isWorkflow && workflowId ? `workflow_id=${workflowId}` : undefined}
       style={{

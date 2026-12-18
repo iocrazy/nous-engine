@@ -1,0 +1,95 @@
+# 语音多合一 `nous-tts-all-in-one`
+
+一个服务、按模式出语音,形态对应图像侧的 `nous-qwen21-all-in-one`:走
+`POST /v1/services/nous-tts-all-in-one/predictions`,每次一种模式、返回一段音频。
+契约(入参、出参)写在后端代码里(`backend/src/services/tts_suite.py`),不是画布工作流,也不是 ComfyUI 模板。
+
+目前只有一个模型:**Fish Audio Drama 3**(`fishaudio_drama3`,GPU 1,输出 44.1 kHz 单声道 WAV)。
+`model` 入参已经留好,往里加模型要先真机验证(见文末)。
+
+## 上线后要做的两件事
+
+```bash
+BASE=http://127.0.0.1:8000; auth=(-H "Authorization: Bearer $ADMIN_TOKEN")
+# 1. 创建服务(幂等;以后升级后端,服务的表单会在启动时自动同步,不用重跑)
+curl --noproxy '*' -sS "${auth[@]}" -X PUT "$BASE/api/v1/tts-all-in-one/service"
+# 2. 在模型页加载 fishaudio_drama3(或下面这条)。先确认 ComfyUI 没在渲染:它占 GPU 1 的 43 GiB
+curl --noproxy '*' -sS "${auth[@]}" -X POST "$BASE/api/v1/engines/fishaudio_drama3/load"
+```
+
+然后给要调用它的 API key 授权这个服务(和其他服务一样)。
+
+加载前 GPU 1 要有约 44 GiB 空闲:ComfyUI 在出图、或同卡的 WeMM-Video(38 GiB,闲置 10 分钟自动卸载)在载时加载会失败;
+反过来 Drama 3 在载时,调用方唤醒 WeMM-Video 会拿到 503。
+
+**服务不会自己加载模型。** Drama 3 闲置 1 小时自动卸载;卸载后提交的任务立刻失败,错误以
+`model_not_ready` 开头。这是有意的:它和 ComfyUI 共用 GPU 1,基本二选一,什么时候让谁用是人的决定。
+
+## 调用
+
+```bash
+curl "$BASE/v1/services/nous-tts-all-in-one/predictions" -H "Authorization: Bearer sk-..." \
+  -H "Content-Type: application/json" -H "Prefer: respond-async" \
+  -d '{"input": {"mode": "dialog", "voices": "主播,旁白",
+       "text": "<|speaker:0|>你怎么才来。<|speaker:1|>路上堵车，[sighs] 我也没办法。"}}'
+# → 202 {"id": "...", "status": "starting"};再 GET /v1/predictions/{id}
+```
+
+成功后音频在 `output.outputs.tts.audio_url`(带签名的相对地址,24 小时有效),同一层还有
+`duration_seconds`、`sample_rate`、`chars`。不带 `Prefer` 头则同步等结果(最多 600 秒)。
+
+| 入参 | 说明 |
+|---|---|
+| `mode` | 必填。`read` 朗读(模型默认音色)/ `clone` 音色克隆 / `dialog` 多角色对白 |
+| `text` | 必填,最多 8000 字符。情绪与演绎写方括号标签(`[sighs]`、`[laughs]`、`[whisper]` …,自由文本,放句中比句首稳) |
+| `model` | 可选,默认且目前只有 `fishaudio_drama3` |
+| `voice` | `clone`:音色库里的名字 |
+| `reference_audio` + `reference_text` | `clone`:不用音色库时随请求带一段参考音(`data:audio/wav;base64,…`,最大 10 MB)和它的逐字稿。与 `voice` 二选一 |
+| `voices` | `dialog`:各角色的音色名,按角色 0、1、2… 的顺序用逗号分隔;某个位置留空 = 该角色用模型自己的声音。可整个不给 |
+| `temperature` / `top_p` | 可选,0.1–1.0,默认都是 0.7 |
+| `seed` | 可选,非负整数。同一个 seed + 同样的入参出同样的音频(2026-12-17 实测逐字节一致) |
+
+对白文本必须用 `<|speaker:N|>`(N 为 0–15)标出每一句是谁说的;`read` / `clone` 里出现两个以上角色会被拒。
+入参不合法(模式写错、缺文本)在排队前就返回 422;音色不存在、模型没加载、模型报错则任务落 `failed`,
+原因在 `error` 里。
+
+同时来的多个请求排队,一次生成一条(实测约 2.7 倍实时:16 秒对白用 5.7 秒)。
+
+没有的东西:改词重录(没有任何可用的服务端支持)、流式输出、WAV 以外的格式。
+
+## 音色库
+
+一个音色 = 一个名字 + 1–4 段参考音,每段都要有逐字稿。所有模式、(以后)所有能克隆的模型共用。
+参考音存在数据库里,不出数据面。
+
+```bash
+# 管理面(管理员会话或 ADMIN_TOKEN)
+curl "${auth[@]}" -X POST "$BASE/api/v1/voice-library" -H 'Content-Type: application/json' \
+  -d '{"name": "主播", "description": "女声,平稳"}'                       # → {"id": "…", …}
+curl "${auth[@]}" -X POST "$BASE/api/v1/voice-library/<id>/clips" \
+  -F file=@clip.wav -F text='这段参考音里说的每一个字。'
+# 另有 GET(列表)、PATCH /<id>、DELETE /<id>、DELETE /<id>/clips/<clip_id>、
+# GET /<id>/clips/<clip_id>/audio(试听)
+
+# 数据面(API key):有哪些音色可填
+curl "$BASE/v1/voices" -H "Authorization: Bearer sk-..."
+```
+
+片段限制:WAV / MP3 / FLAC / OGG,每段最大 10 MB、最长 60 秒(时长只对 WAV 检查),名字不能含逗号。
+旧的 `/api/v1/voices`(绑定单个引擎的参数预设)是另一回事,没有动。
+
+## Playground
+
+服务详情页的 Playground 是专用界面(`frontend/src/components/playground/TtsPlayground.tsx`):
+左栏是模型(加载 / 卸载,ComfyUI 在出图时不让加载)、当前模式的声音设置和音色库(试听、删除、存入新片段);
+中间是文本(对白模式逐句选角色,也可以粘贴带 `<|speaker:N|>` 的整段剧本)、结果和请求预览;右栏是温度、Top P、种子。
+表单里拦的规则与后端一致(`ttsRequest.ts` 对应 `tts_suite.parse_request`),改一边要改另一边。
+
+## 加一个模型
+
+1. 让它在生产环境真的能加载、能出声(2026-12-17 时,CosyVoice 2 / IndexTTS-2 / Qwen3-TTS / VoxCPM 2
+   的 Python 包在生产环境里都没装,MOSS-TTS 没验证过)。
+2. 在 `tts_suite.MODELS` 里登记它支持哪些模式,在 `nodes/tts_suite.py` 里接上它的调用。
+3. 跑 `uv run python tests/manual/verify_tts_all_in_one.py`(真模型,非 CI)。
+
+清单里的每一项都必须是「现在点了就能出声」的,没验证过的模型不进清单。

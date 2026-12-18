@@ -1,0 +1,31 @@
+# fishaudio_drama3 — TTS(Fish Audio Drama 3,35B MoE / 每 token 激活 3B,FP8 experts)
+# 一模型一文件(configs/models.d/);改此模型只动本文件。
+#
+# 多角色(<|speaker:0|> … <|speaker:15|>)、声音克隆、文中方括号标签([sighs] 之类)。
+# 服务端是 Fish 官方的 fish-speech `tools/api_server.py`,不是 SGLang-Omni —— 后者今天对
+# Drama 3 只支持单角色(2026-12-17 实测,见 spec 2026-12-17-tts-all-in-one-design.md)。
+# 运行时由 infra/prepare-fish-speech-runtime.sh 准备到 $NOUS_RUNTIME_ROOT/fish-speech。
+adapter: src.services.inference.tts_fish.FishSpeechAdapter
+id: fishaudio_drama3
+source: fishaudio/drama-3
+type: tts
+paths:
+  main: speech/fishaudio-drama-3
+# 2026-12-17 Pro 6000 真机实测:起来后进程实占 43,225 MiB(nvidia-smi),torch 峰值 42.9 GiB
+# (12 句两角色长对白,123 s 音频用 46.7 s);两角色 15 s 音频 5.5 s。取整留余量记 44000。
+# 纯 PyTorch 按需分配,没有 gpu_memory_utilization 这类比例旋钮 —— 换卡不用改这个数,
+# 但要确认那张卡放得下。
+vram_mb: 44000
+# GPU 1 = Pro 6000(ComfyUI 主用)。这是继 Qwen3-VL-Reranker-8B 之后第二个落这张卡的按需模型
+# (用户 2026-12-17 决定)。**加载前确认 ComfyUI 没在渲染**:ComfyUI 空闲时自己占 ~47 GiB,
+# 加上本模型后整卡只剩 2–6 GiB,两边基本不能同时干活。显式 gpu 是硬约束,装不下就报
+# ModelLoadError,不自动搬到 GPU 0(那张卡已无余量)。
+gpu: 1
+# 绝不设常驻:常驻 = ComfyUI 永久出不了图。闲置 1 小时自动卸载;数据面不懒加载,卸载后
+# 调用方先吃一个 503 model_not_ready,要从控制面手动重新加载。
+resident: false
+ttl_seconds: 3600
+params:
+  # 子进程 CUDA_VISIBLE_DEVICES 钉 Pro 6000 的 UUID(索引随插拔漂移,UUID 不会)。
+  # 必须与上面的 gpu: 1 是同一张卡 —— tests/test_fish_drama3_model_config.py 锁住。
+  gpu_uuid: GPU-d24ed424-5712-55e9-9b95-77d997ac80dc

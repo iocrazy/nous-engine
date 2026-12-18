@@ -110,12 +110,34 @@ def _handle_set_model_resident(state: _RunnerState, msg: P.SetModelResident) -> 
               file=sys.stderr, flush=True)
 
 
+#: 自带服务端子进程的适配器(vLLM / SGLang / Fish Speech 等)都在 src/services/inference/ 下,
+#: 归主进程的 ModelManager 管:放置与显存记账只在那一处。runner 子进程只加载进程内引擎
+#: (src/workers/ 下的 TTS 引擎)。让 runner 也能起前者 = 同一个模型在两个 manager 名下各起
+#: 一份(Drama 3 一份 43 GiB),而主进程的记账完全不知道。
+MAIN_PROCESS_ADAPTER_PREFIX = "src.services.inference."
+
+
+def _refuse_main_process_adapter(state: _RunnerState, model_key: str) -> None:
+    from src.errors import ModelLoadError
+
+    registry = getattr(state.mm, "_registry", None)
+    spec = registry.get(model_key) if registry is not None else None
+    adapter_class = str(getattr(spec, "adapter_class", "") or "")
+    if adapter_class.startswith(MAIN_PROCESS_ADAPTER_PREFIX):
+        raise ModelLoadError(
+            model_key,
+            f"{adapter_class} 由主进程管理,不能在 runner 子进程里加载;"
+            f"先从模型页加载它,再经它自己的接口调用",
+        )
+
+
 async def _handle_load_model(state: _RunnerState, ch: PipeChannel, msg: P.LoadModel) -> None:
     """LoadModel —— 走 ModelManager.get_or_load（含 OOM evict 重试），发 ModelEvent。"""
     from src.errors import ModelLoadError, ModelNotFoundError
 
     _merge_config_into_spec(state, msg.model_key, msg.config)
     try:
+        _refuse_main_process_adapter(state, msg.model_key)
         await state.mm.get_or_load(msg.model_key)
     except (ModelLoadError, ModelNotFoundError) as e:
         await ch.send_message(P.ModelEvent(
@@ -245,6 +267,8 @@ async def _node_executor(state: _RunnerState, ch: PipeChannel) -> None:
 
         # adapter 获取:by-key 走 get_or_load(含 OOM evict)。
         try:
+            if node.model_key:
+                _refuse_main_process_adapter(state, node.model_key)
             adapter = await state.mm.get_or_load(node.model_key) if node.model_key else None
         except Exception as e:  # noqa: BLE001
             await ch.send_message(P.NodeResult(

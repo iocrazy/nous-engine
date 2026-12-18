@@ -43,6 +43,7 @@ import { ModelPlayground } from '../components/playground/ModelPlayground'
 import SchemaDrivenOutput from '../components/playground/SchemaDrivenOutput'
 import { pluck } from '../components/playground/outputValues'
 import QwenImagePlayground from '../components/playground/QwenImagePlayground'
+import TtsPlayground, { type TtsResult } from '../components/playground/TtsPlayground'
 import { staticOptions } from '../components/playground/fieldKind'
 import { GENERATION_MODES, IMAGE_MODEL_NAMES, MOSS_IMAGE_ID, QWEN_TURBO_ID, TOOL_MODELS } from '../components/playground/imageWorkflowModels'
 import AsyncRunState from '../components/playground/AsyncRunState'
@@ -478,6 +479,10 @@ function isQwenImageWorkflow(svc: ServiceDetailT) {
     && svc.exposed_inputs.some(input => input.key === 'input_mode')
 }
 
+function isTtsAllInOne(svc: ServiceDetailT) {
+  return svc.source_type === 'builtin' && svc.name === 'nous-tts-all-in-one'
+}
+
 function AppTab({ svc, initialInputs }: { svc: ServiceDetailT; initialInputs?: Record<string, unknown> }) {
   const templateId = svc.source_type === 'comfy_template' ? svc.source_id : null
   const [mode, setMode] = useState<'run' | 'edit'>('run')
@@ -598,7 +603,7 @@ export function PlaygroundTab({ svc, initialInputs, onImageModeChange, onImageMo
     // comfy_template:respond-async 提交,后续状态/输出全交给 AsyncRunState 轮询
     // (onDone/onCancel 收尾,见下方渲染)——不落这条同步 try/catch/finally,running
     // 要一直保持到 AsyncRunState 收尾,不能在这里提前 setRunning(false)。
-    if (svc.source_type === 'comfy_template') {
+    if (svc.source_type === 'comfy_template' || svc.source_type === 'builtin') {
       try {
         const prediction = await createPredictionAsync(svc.name, values)
         setAsyncPredictionId(prediction.id)
@@ -679,6 +684,17 @@ export function PlaygroundTab({ svc, initialInputs, onImageModeChange, onImageMo
       }}
     />
   ) : null
+
+  if (isTtsAllInOne(svc)) {
+    const modelParam = svc.exposed_inputs.find(input => input.key === 'model')
+    const output = (result?.outputs as Record<string, unknown> | undefined)?.tts as TtsResult | undefined
+    const activity = asyncOutput ?? (error
+      ? <div role="alert" style={{ color: 'var(--error)', overflowWrap: 'anywhere' }}>{error}</div>
+      : status === 'running' ? <p role="status" style={{ margin: 0 }}>正在提交…</p> : null)
+    return <TtsPlayground key={svc.id} serviceName={svc.name}
+      models={modelParam ? staticOptions(modelParam).map(option => String(option.value)) : []}
+      running={running} onRun={submit} activity={activity} result={output} />
+  }
 
   if (isQwenImageWorkflow(svc)) {
     const imageOutput = svc.exposed_outputs.find(output => output.key === 'image_url')
@@ -1196,6 +1212,19 @@ export function buildAsrCurl(serviceName: string, verbose: boolean): string {
 }
 
 function buildCurl(svc: ServiceDetailT): string {
+  if (isTtsAllInOne(svc)) {
+    return [
+      `curl -X POST 'https://YOUR_HOST/v1/services/${svc.name}/predictions' \\`,
+      `  -H 'Authorization: Bearer YOUR_API_KEY' \\`,
+      `  -H 'Content-Type: application/json' -H 'Prefer: respond-async' \\`,
+      `  -d '${JSON.stringify({ input: { mode: 'dialog', voices: '主播,旁白',
+        text: '<|speaker:0|>你怎么才来。<|speaker:1|>路上堵车,[sighs] 我也没办法。' } })}'`,
+      '',
+      '# → 202 {"id": "...", "status": "starting"}',
+      "# 再查:curl 'https://YOUR_HOST/v1/predictions/<id>' -H 'Authorization: Bearer YOUR_API_KEY'",
+      '# 成功后音频在 output.outputs.tts.audio_url(24 小时有效);可用音色:GET /v1/voices',
+    ].join('\n')
+  }
   const url =
     svc.category === 'llm'
       ? 'https://YOUR_HOST/v1/chat/completions'
@@ -1428,7 +1457,7 @@ function SourceBadge({ svc }: { svc: ServiceDetailT }) {
           color: 'var(--accent)',
         }}
       >
-        快速开通
+        {svc.source_type === 'builtin' ? '内置' : '快速开通'}
       </span>
     )
   }

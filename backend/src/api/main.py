@@ -124,6 +124,7 @@ async def _connect_and_init_db() -> None:
         try:
             # 确保新表登记进 Base.metadata,create_all 才会建(无 alembic;数据加载统一 2026-06-16)。
             import src.models.model_runtime_override  # noqa: F401, PLC0415
+            import src.models.voice_library  # noqa: F401, PLC0415
             async with engine.begin() as conn:
                 await conn.run_sync(Base.metadata.create_all)
                 from sqlalchemy import text  # noqa: PLC0415
@@ -528,6 +529,15 @@ async def lifespan(app: FastAPI):
         logger.info("Model metadata synced")
     except Exception as e:
         logger.warning("Model metadata sync failed (non-fatal): %s", e)
+
+    # nous-tts-all-in-one 的契约写在代码里:服务已存在就刷成当前版本(不存在不创建)。
+    try:
+        from src.services import tts_suite_service
+        async with sf() as session:
+            if await tts_suite_service.sync_if_present(session):
+                logger.info("nous-tts-all-in-one 的入参契约已同步到当前代码")
+    except Exception as e:  # noqa: BLE001 — 同步失败不阻断启动
+        logger.warning("nous-tts-all-in-one contract sync failed (non-fatal): %s", e)
 
     # Auto-migrate voice presets to workflow templates
     await _seed_voice_preset_templates(sf)
@@ -996,6 +1006,11 @@ def create_app() -> FastAPI:
     app.include_router(image_files_routes.router)
     app.include_router(audio.router)
     app.include_router(voices.router)
+    from src.api.routes import tts_suite as tts_suite_routes  # noqa: PLC0415
+    from src.api.routes import voice_library as voice_library_routes  # noqa: PLC0415
+    app.include_router(voice_library_routes.router)
+    app.include_router(voice_library_routes.public_router)
+    app.include_router(tts_suite_routes.router)
     app.include_router(openai_compat.router)
     app.include_router(ollama_compat.router)
     app.include_router(api_gateway_routes.router)
