@@ -20,7 +20,9 @@ Fish Audio Drama 3 有两条加载路径,同一时刻只用一条(一份 43 GiB,
    (`NOUS_FISH_SPEECH_DIR`、`NOUS_DRAMA3_MODEL_DIR`)。
 3. `enginectl restart comfyui`(先确认没有渲染在跑)。
 
-换 ComfyUI 运行版本(`prepare-comfyui-runtime.sh`)之后要重跑第 1 步:新运行目录是从源目录拷的,不带这个节点和它的包。
+换 ComfyUI 运行版本(`prepare-comfyui-runtime.sh <源目录>`)时,节点跟着 `custom_nodes/` 一起拷过去,依赖由
+`rebuild-runtime-venv.sh` 按源环境的 `pip freeze` 原样重装,不用重跑第 1 步。只有新运行目录不是从装过节点的目录
+拷出来的(比如全新装一份 ComfyUI)才要重跑。
 
 ## 三条必须知道的事
 
