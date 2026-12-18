@@ -54,13 +54,14 @@ export default function FolderList({ folders, total, selected, busy, onSelect, o
           </li>
         ))}
       </ul>
-      <form onSubmit={e => {
+      <form className="training-inline-form" onSubmit={e => {
         e.preventDefault()
         if (!newName.trim()) return
         onCreate(newName.trim())
         setNewName('')
       }}>
-        <label>新建文件夹<input value={newName} maxLength={120} onChange={e => setNewName(e.target.value)} /></label>
+        <input aria-label="新建文件夹" placeholder="新文件夹名称" value={newName} maxLength={120}
+          onChange={e => setNewName(e.target.value)} />
         <button disabled={!newName.trim() || busy}>新建</button>
       </form>
     </nav>

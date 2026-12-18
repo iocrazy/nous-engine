@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import DropZone from './DropZone'
 import type { SlotOp } from './groups'
 
 const IMAGE = /\.(jpe?g|png|webp)$/i
@@ -25,15 +26,15 @@ export default function SlotColumnHeader({ slot, slots, busy, uploading, onSlotO
   const label = output ? 'OUTPUT' : `INPUT ${slot}`
   // Outputs take same-name TXT as captions; inputs have no caption.
   const accept = output ? IMAGE_OR_TXT : IMAGE
-  const pick = (list: FileList | null) => {
+  const pick = (list: FileList | File[] | null) => {
     const files = [...(list ?? [])].filter(file => accept.test(file.name))
     if (files.length) onUpload(files)
   }
 
   return (
     <th scope="col">
-      <div className="training-slot-head">
-        <small>{label}</small>
+      <DropZone className="training-slot-head" disabled={uploading} onFiles={pick}>
+        <small className="training-eyebrow">{label}</small>
         {renaming ? (
           <form onSubmit={e => {
             e.preventDefault()
@@ -61,7 +62,7 @@ export default function SlotColumnHeader({ slot, slots, busy, uploading, onSlotO
           </div>
         )}
         <div className="training-segment">
-          <label className="training-file">上传
+          <label className="training-file">添加素材
             <input type="file" aria-label={`上传到${title}`} multiple disabled={uploading}
               accept={output ? '.jpg,.jpeg,.png,.webp,.txt' : '.jpg,.jpeg,.png,.webp'}
               onChange={e => { pick(e.target.files); e.target.value = '' }} />
@@ -71,7 +72,8 @@ export default function SlotColumnHeader({ slot, slots, busy, uploading, onSlotO
               onChange={e => { pick(e.target.files); e.target.value = '' }} />
           </label>
         </div>
-      </div>
+        <small>{output ? '拖入输出图和同名 TXT' : '拖入这一路的输入图'}</small>
+      </DropZone>
     </th>
   )
 }

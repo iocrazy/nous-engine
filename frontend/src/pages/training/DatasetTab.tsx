@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { confirmDialog } from '../../stores/confirm'
 import { apiFetch } from '../../api/client'
@@ -9,8 +9,12 @@ import {
 import EditDatasetTab from './EditDatasetTab'
 import BatchPanel from './dataset/BatchPanel'
 import type { BatchContext } from './dataset/batchContext'
-import { errorDetail } from './dataset/batch'
-import DatasetPicker from './dataset/DatasetPicker'
+import { errorDetail, postBatch } from './dataset/batch'
+import DatasetCards, { CreateDatasetForm } from './dataset/DatasetCards'
+import DropZone from './dataset/DropZone'
+import SamplePreview from './dataset/SamplePreview'
+import { stepId, useStepKeys } from './dataset/useStepKeys'
+import { IMAGE_INSTRUCTION } from './dataset/CaptionRunTab'
 import { captionSidecar, planImport } from './dataset/importPlan'
 import FolderList from './dataset/FolderList'
 import type { ViewMode } from './dataset/format'
@@ -42,7 +46,8 @@ export default function DatasetTab({
   const [search, setSearch] = useState('')
   const [captionFilter, setCaptionFilter] = useState<CaptionFilter>('all')
   const [sortMode, setSortMode] = useState<SortMode>('manual')
-  const [view, setView] = useState<ViewMode>('grid')
+  const [view, setView] = useState<ViewMode>('list')
+  const [tools, setTools] = useState(false)
   const [folderId, setFolderId] = useState('')
   const [sampleId, setSampleId] = useState('')
   const [caption, setCaption] = useState('')
@@ -156,16 +161,13 @@ export default function DatasetTab({
     onSuccess: () => refreshDataset(datasetId),
   })
 
-  // A batch failure is the newest thing the user did; it wins over older upload / folder errors.
-  useReportError(onError, datasets.error || dataset.error || batchError || editError || makeDataset.error
-    || upload.error || saveCaption.error || folderOp.error)
-
   const samples = useMemo(() => dataset.data?.samples ?? [], [dataset.data])
   const folders = dataset.data?.folders ?? []
   const effectiveFolder = folders.some(folder => folder.id === folderId) ? folderId : ''
   const visibleSamples = useMemo(() => sortSamples(samples, sortMode).filter(sample => {
     if (effectiveFolder && sample.folder_id !== effectiveFolder) return false
-    if (!sample.name.toLowerCase().includes(search.trim().toLowerCase())) return false
+    const needle = search.trim().toLowerCase()
+    if (needle && !sample.name.toLowerCase().includes(needle) && !sample.caption.toLowerCase().includes(needle)) return false
     if (captionFilter === 'labeled') return Boolean(sample.caption)
     if (captionFilter === 'empty') return !sample.caption
     if (captionFilter === 'failed') return Boolean(sample.caption_error)
@@ -198,91 +200,195 @@ export default function DatasetTab({
     setTab('发起训练')
   }
 
+  // The sample on show when an AI caption comes back (the user may have moved on meanwhile).
+  const currentSample = useRef('')
+  useEffect(() => { currentSample.current = sampleId })
+  const focusSample = (sample: { id: string; caption: string } | undefined) => {
+    setSampleId(sample?.id ?? '')
+    setCaption(sample?.caption ?? '')
+  }
+  // Something is always on show: the first dataset once the list loads, the first listed sample once it has any.
+  const firstDataset = datasets.data?.[0]?.id
+  useEffect(() => { if (!datasetId && firstDataset) changeDataset(firstDataset) }, [datasetId, firstDataset]) // eslint-disable-line react-hooks/exhaustive-deps, react-hooks/set-state-in-effect -- the shell owns datasetId
+  const shownFocus = visibleSamples.find(sample => sample.id === sampleId)
+  // The focused sample left the list (filter, delete, another dataset): show the first listed one instead.
+  if (mode === 'image' && !shownFocus && visibleSamples[0] && visibleSamples[0].id !== sampleId) focusSample(visibleSamples[0])
+  const position = { index: Math.max(0, visibleIds.indexOf(sampleId)), total: visibleIds.length }
+  const step = (by: number) => focusSample(byId.get(stepId(visibleIds, sampleId, by)))
+
+  const captionOne = useMutation({
+    mutationFn: (id: string) => request<{ state: 'saved' | 'skipped' }>(`/datasets/${datasetId}/samples/${id}/caption`,
+      'POST', { instruction: IMAGE_INSTRUCTION, overwrite: true }),
+    onSettled: async (_result, _error, id) => {
+      await refreshDataset(datasetId)
+      const fresh = client.getQueryData<{ samples: { id: string; caption: string }[] }>(['training', 'dataset', datasetId])
+      if (id === currentSample.current) setCaption(fresh?.samples.find(sample => sample.id === id)?.caption ?? '')
+    },
+  })
+  const removeSample = useMutation({
+    mutationFn: (id: string) => postBatch(datasetId, [id], { action: 'delete' }),
+    onSuccess: async (_result, id) => {
+      const at = visibleIds.indexOf(id)
+      const next = visibleIds[at + 1] ?? visibleIds[at - 1]
+      setPicked(current => removePicked(current, [id]))
+      focusSample(next ? byId.get(next) : undefined)
+      await refreshDataset(datasetId)
+    },
+  })
+  // A batch failure is the newest thing the user did; it wins over older upload / folder errors.
+  useReportError(onError, datasets.error || dataset.error || batchError || editError || makeDataset.error
+    || upload.error || saveCaption.error || folderOp.error
+    || captionOne.error || removeSample.error)
+  useStepKeys(active && mode === 'image' && Boolean(focused), {
+    prev: () => step(-1), next: () => step(1),
+    save: () => { if (focused && caption !== focused.caption && !saveCaption.isPending) saveCaption.mutate() },
+  })
+
+  async function captionFocused() {
+    if (!focused) return
+    if (caption.trim() && !await confirmDialog({ message: '用 AI 反推的描述替换当前描述？', confirmText: '替换描述' })) return
+    captionOne.mutate(focused.id)
+  }
+
+  async function deleteFocused() {
+    if (!focused || !await confirmDialog({
+      title: '删除素材', message: `删除「${focused.name}」？图片和描述会一起删除。`, confirmText: '删除', danger: true,
+    })) return
+    removeSample.mutate(focused.id)
+  }
+
+  const cards = (
+    <DatasetCards datasets={datasets.data} datasetId={datasetId} busy={captionBusy} creating={makeDataset.isPending}
+      onSelect={changeDataset} onCreate={(name, mode) => makeDataset.mutateAsync({ name, mode })} />
+  )
+  const counts = {
+    all: samples.length, labeled: samples.filter(sample => sample.caption).length,
+    empty: samples.filter(sample => !sample.caption).length, failed: samples.filter(sample => sample.caption_error).length,
+  }
+  const folderName = focused?.folder_id ? folders.find(folder => folder.id === focused.folder_id)?.name ?? null : null
+  const importFiles = (files: File[], subfolders = false) =>
+    upload.mutate({ id: datasetId, files, origin: 'upload', subfolders, folders })
+
+  if (datasets.data && datasets.data.length === 0) {
+    return (
+      <section className="training-welcome">
+        <h2>先建一个数据集</h2>
+        <p>数据集是一次训练要用的素材。<strong>普通</strong>数据集是图片加描述,用来训练风格或角色;
+          <strong>编辑</strong>数据集是一组组「输入图 → 输出图」,用来训练图像编辑。</p>
+        <CreateDatasetForm busy={captionBusy} creating={makeDataset.isPending}
+          onCreate={(name, mode) => makeDataset.mutateAsync({ name, mode })} />
+      </section>
+    )
+  }
+
   return (
     <>
-      <DatasetPicker datasets={datasets.data} datasetId={datasetId} busy={captionBusy} creating={makeDataset.isPending}
-        onSelect={changeDataset} onCreate={(name, mode) => makeDataset.mutateAsync({ name, mode })} />
-      {datasetId && edit && dataset.data && (
-        <EditDatasetTab key={datasetId} active={active} detail={dataset.data} picked={picked} setPicked={setPicked}
-          onDisplayIds={onDisplayIds} setTab={setTab} setStatus={setStatus} onError={setEditError}
-          onCaptionBusy={setCaptionBusy} captionModel={captionModel.data?.model ?? null}
+      {datasetId && edit && dataset.data ? (
+        <EditDatasetTab key={datasetId} active={active} detail={dataset.data} cards={cards} picked={picked}
+          setPicked={setPicked} onDisplayIds={onDisplayIds} setTab={setTab} setStatus={setStatus} onError={setEditError}
+          captionBusy={captionBusy} onCaptionBusy={setCaptionBusy} captionModel={captionModel.data?.model ?? null}
           refresh={() => refreshDataset(datasetId)} />
-      )}
-      {datasetId && mode === 'image' && (
-        <>
-          <div className="training-toolbar">
-            <label className="training-file">导入图片和同名 TXT
-              <input type="file" aria-label="导入图片和同名 TXT" accept=".jpg,.jpeg,.png,.webp,.txt" multiple disabled={upload.isPending}
-                onChange={e => {
-                  const files = [...(e.target.files ?? [])]
-                  if (files.length) upload.mutate({ id: datasetId, files, origin: 'upload', subfolders: false, folders })
-                  e.target.value = ''
-                }} />
-            </label>
-            <label className="training-file">导入文件夹
-              <input type="file" aria-label="导入文件夹" multiple disabled={upload.isPending} {...{ webkitdirectory: '' }}
-                onChange={e => {
-                  const files = [...(e.target.files ?? [])].filter(file => /\.(jpe?g|png|webp|txt)$/i.test(file.name))
-                  if (files.length) upload.mutate({ id: datasetId, files, origin: 'upload', subfolders: folderImport, folders })
-                  e.target.value = ''
-                }} />
-            </label>
-            <label className="training-check"><input type="checkbox" checked={folderImport}
-              onChange={e => setFolderImport(e.target.checked)} />把一级子目录作为文件夹</label>
-            <button disabled={upload.isPending} onClick={() => setPicker(true)}>从图库添加</button>
-            {samples.length > 0
-              ? <a className="training-button" href={`${ROOT}/datasets/${datasetId}/export`} download>导出数据集</a>
-              : <button disabled>导出数据集</button>}
-            <button className="training-primary" disabled={!pickedCount} onClick={trainPicked}>
-              训练所选素材 →
-            </button>
-          </div>
-          <BatchPanel ctx={batchContext} captionModel={captionModel.data?.model ?? null} onCaptionBusy={setCaptionBusy} />
-          {upload.isPending && <p role="status">正在导入素材…</p>}
-          <div className="training-dataset">
-            <aside className="training-sidebar">
+      ) : (
+        <div className="training-dataset">
+          <aside className="training-sidebar">
+            {cards}
+            {mode === 'image' && <>
               <FolderList folders={folders} total={samples.length} selected={effectiveFolder}
                 busy={folderOp.isPending} onSelect={setFolderId}
                 onCreate={name => folderOp.mutate({ method: 'POST', name })}
                 onRename={(id, name) => folderOp.mutate({ method: 'PATCH', id, name })}
                 onDelete={folder => void removeFolder(folder)} />
-              <label>搜索素材<input type="search" value={search} onChange={e => setSearch(e.target.value)} /></label>
-              <div className="training-segment" role="group" aria-label="描述筛选">
-                {([['all', '全部'], ['labeled', '有描述'], ['empty', '无描述'], ['failed', '反推失败']] as const).map(([key, label]) => (
-                  <button type="button" key={key} aria-pressed={captionFilter === key}
-                    onClick={() => setCaptionFilter(key)}>{label}</button>
-                ))}
+              <section className="training-side-block" aria-label="查找与排序">
+                <div className="training-side-title"><span>查找与排序</span></div>
+                <label>名称或描述<input type="search" value={search} placeholder="输入部分文字即可筛选"
+                  onChange={e => setSearch(e.target.value)} /></label>
+                <div className="training-chips" role="group" aria-label="描述筛选">
+                  {([['all', '全部'], ['labeled', '有描述'], ['empty', '无描述'], ['failed', '反推失败']] as const).map(([key, label]) => (
+                    <button type="button" key={key} aria-pressed={captionFilter === key}
+                      onClick={() => setCaptionFilter(key)}>{label} {counts[key]}</button>
+                  ))}
+                </div>
+                <label>排序<select value={sortMode} onChange={e => setSortMode(e.target.value as SortMode)}>
+                  <option value="manual">手动</option>
+                  <option value="name">名称</option>
+                  <option value="imported">导入时间</option>
+                </select></label>
+              </section>
+            </>}
+          </aside>
+          {mode === 'image' && dataset.data ? (
+            <>
+              <div className="training-main">
+                <div className="training-page-head">
+                  <h2>{dataset.data.name}</h2>
+                  <small>普通模式 · 图片 + 描述 · {samples.length} 张 · {counts.labeled} 张已有描述</small>
+                </div>
+                <div className="training-toolbar">
+                  <label className="training-file">上传图片与同名 TXT
+                    <input type="file" aria-label="导入图片和同名 TXT" accept=".jpg,.jpeg,.png,.webp,.txt" multiple
+                      disabled={upload.isPending}
+                      onChange={e => {
+                        const files = [...(e.target.files ?? [])]
+                        if (files.length) importFiles(files)
+                        e.target.value = ''
+                      }} />
+                  </label>
+                  <label className="training-file">导入文件夹
+                    <input type="file" aria-label="导入文件夹" multiple disabled={upload.isPending} {...{ webkitdirectory: '' }}
+                      onChange={e => {
+                        const files = [...(e.target.files ?? [])].filter(file => /\.(jpe?g|png|webp|txt)$/i.test(file.name))
+                        if (files.length) importFiles(files, folderImport)
+                        e.target.value = ''
+                      }} />
+                  </label>
+                  <button type="button" disabled={upload.isPending} onClick={() => setPicker(true)}>从图库添加</button>
+                  <button type="button" aria-expanded={tools} onClick={() => setTools(value => !value)}>
+                    批量工具 · 反推 / 重命名 / 去重</button>
+                  {samples.length > 0
+                    ? <a className="training-button" href={`${ROOT}/datasets/${datasetId}/export`} download>导出</a>
+                    : <button type="button" disabled>导出</button>}
+                  <span className="training-spacer" />
+                  <div className="training-segment" role="group" aria-label="视图">
+                    <button type="button" aria-pressed={view === 'list'} onClick={() => setView('list')}>列表</button>
+                    <button type="button" aria-pressed={view === 'grid'} onClick={() => setView('grid')}>网格</button>
+                  </div>
+                  <small>已选 {pickedCount}</small>
+                  <button type="button" className="training-primary" disabled={!pickedCount} onClick={trainPicked}
+                    title={pickedCount ? undefined : '先勾选素材'}>用这些素材训练 →</button>
+                </div>
+                <div className="training-tools" hidden={!tools}>
+                  <label className="training-check"><input type="checkbox" checked={folderImport}
+                    onChange={e => setFolderImport(e.target.checked)} />导入文件夹时把一级子目录作为文件夹</label>
+                  <SelectionBar visibleIds={visibleIds} picked={picked} pickedCount={pickedCount}
+                    onReplaceVisible={replaceVisible} onClear={() => setPicked([])} />
+                  <BatchPanel ctx={batchContext} captionModel={captionModel.data?.model ?? null} onCaptionBusy={setCaptionBusy} />
+                </div>
+                {upload.isPending && <p role="status">正在导入素材…</p>}
+                <DropZone className="training-list" disabled={upload.isPending} onFiles={files => importFiles(files)}>
+                  {samples.length === 0 ? (
+                    <div className="training-empty">
+                      <strong>把图片拖到这里</strong>
+                      <span>同名 TXT 会作为描述一起导入;也可以用上面的「上传」或「导入文件夹」。</span>
+                    </div>
+                  ) : visibleSamples.length === 0 ? (
+                    <div className="training-empty"><span>没有符合筛选条件的素材</span></div>
+                  ) : active && (
+                    <SampleList datasetId={datasetId} samples={visibleSamples} view={view} picked={pickedSet}
+                      focusedId={sampleId} onToggle={toggleSample} onFocus={focusSample}
+                      onPickAll={all => replaceVisible(all ? visibleIds : [])} />
+                  )}
+                </DropZone>
               </div>
-              <label>排序<select value={sortMode} onChange={e => setSortMode(e.target.value as SortMode)}>
-                <option value="manual">手动</option>
-                <option value="name">名称</option>
-                <option value="imported">导入时间</option>
-              </select></label>
-              <div className="training-segment" role="group" aria-label="视图">
-                <button type="button" aria-pressed={view === 'grid'} onClick={() => setView('grid')}>网格</button>
-                <button type="button" aria-pressed={view === 'list'} onClick={() => setView('list')}>列表</button>
-              </div>
-            </aside>
-            <div className="training-main">
-              <SelectionBar visibleIds={visibleIds} picked={picked} pickedCount={pickedCount}
-                onReplaceVisible={replaceVisible} onClear={() => setPicked([])} />
-              <div className="training-split">
-                {active && <SampleList datasetId={datasetId} samples={visibleSamples} view={view} picked={pickedSet}
-                  focusedId={sampleId} onToggle={toggleSample}
-                  onFocus={sample => { setSampleId(sample.id); setCaption(sample.caption) }} />}
-                {focused && (
-                  <aside className="training-panel">
-                    <h2>{focused.name}</h2>
-                    <p>{focused.width} × {focused.height}</p>
-                    <label>训练描述<textarea rows={8} value={caption} maxLength={8000}
-                      onChange={e => setCaption(e.target.value)} /></label>
-                    <button disabled={saveCaption.isPending} onClick={() => saveCaption.mutate()}>保存描述</button>
-                  </aside>
-                )}
-              </div>
-            </div>
-          </div>
-        </>
+              {focused && shownFocus ? (
+                <SamplePreview datasetId={datasetId} sample={focused} folder={folderName} caption={caption}
+                  setCaption={setCaption} saving={saveCaption.isPending} onSave={() => saveCaption.mutate()}
+                  captioning={captionModel.data?.model ? captionOne.isPending || captionBusy : null}
+                  onCaption={() => void captionFocused()} deleting={removeSample.isPending}
+                  onDelete={() => void deleteFocused()} position={position} onStep={step} />
+              ) : <aside className="training-inspector training-inspector-empty"><span>选择一张素材查看大图和描述</span></aside>}
+            </>
+          ) : <div className="training-main"><p className="training-empty">正在加载数据集…</p></div>}
+        </div>
       )}
       {active && picker && (
         <GalleryImagePicker destination={dataset.data?.name ?? '训练数据集'} onClose={() => setPicker(false)}
