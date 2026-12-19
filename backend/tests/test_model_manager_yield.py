@@ -703,6 +703,8 @@ def test_auto_placement_skips_the_comfyui_card(monkeypatch):
         mm._resolve_placement("big", _auto_spec("big", 20000))
     assert "gpu: 1" in str(info.value)
     assert 1 not in mm._allocator._pending
+    with pytest.raises(ModelLoadError, match="gpu: 1"):  # 连 GPU 1 也放不下:同样说清楚,不无卡起动
+        mm._resolve_placement("huge", _auto_spec("huge", 90000))
 
 
 def test_auto_placement_unchanged_without_coordination(monkeypatch):
