@@ -69,6 +69,18 @@ class LoadedModel(BaseModel):
 class ModelManager:
     """Unified model lifecycle manager: load, unload, evict, reference-count."""
 
+    # GPU 1 让位(spec 2026-12-18 gpu1-yield):引擎报在处理 0 个请求时,last_used 还要早于
+    # 这么多秒才算闲着 —— vLLM 只在请求进了调度器才计数,还在接收/解码/分词的大请求读出来是 0。
+    # 也是刚加载的保护期。
+    IDLE_GRACE_SECONDS: float = 60.0
+    # 引擎报不了在处理几个请求(active_requests() → None)时,last_used 早于这么多秒才算闲着:
+    # last_used 是请求开始时记的,一次长生成(Strata / Fish Drama 3)远超 60 秒。
+    UNKNOWN_ACTIVITY_GRACE_SECONDS: float = 600.0
+    # 只有后端主进程(main.py)置 True:加载前与 ComfyUI 协调腾显存。runner 子进程保持 False。
+    coordinate_with_comfy: bool = False
+    # 模型状态因让位而变化时调用(main.py 接上 invalidate("engines"));服务层不 import API 层。
+    on_state_change: Callable[[], None] | None = None
+
     def __init__(self, registry: ModelRegistry, allocator: GPUAllocator) -> None:
         self._registry = registry
         self._allocator = allocator
@@ -103,6 +115,10 @@ class ModelManager:
         # 仍满 → 重试再 OOM → 永久毒化)。这里记每个 model 上次尝试的落卡,OOM 时据它精确驱逐。
         # model_id → 上次尝试落的卡(整组)。OOM 重试据此精确驱逐这些卡上的 LRU。
         self._last_attempt_gpus: dict[str, list[int]] = {}
+        # GPU 1 让位:model_id → (原因, time.time())。让位卸载时写,重新加载成功后清。
+        self._yields: dict[str, tuple[str, float]] = {}
+        # 加载在等 ComfyUI 渲染结束:model_id → time.monotonic() 开始等待的时刻。
+        self._load_waits: dict[str, float] = {}
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -241,6 +257,53 @@ class ModelManager:
             return False
         return all(float(s.get("free_mb") or 0) / 1024 * 0.85 < size_gb for s in stats)
 
+    def _takes_vram_budget(self, spec: ModelSpec) -> bool:
+        cls = self._adapter_class(spec)
+        return cls is not None and "vram_budget" in inspect.signature(cls.__init__).parameters
+
+    def _needed_gb_given_total(
+        self, model_id: str, spec: ModelSpec, cards: list[int], total: float
+    ) -> float:
+        """needed_gb 的本体;`total` 是 group_budget_gb(cards) 的总量(调用方已量好)。"""
+        size_gb = self._model_size_gb(spec)
+        if not self._takes_vram_budget(spec):
+            return size_gb
+        from src.config import load_runtime_overrides, resolve_vram_utilization  # noqa: PLC0415
+
+        budget = (spec.params or {}).get("vram_budget")
+        if budget is None:
+            budget = (load_runtime_overrides().get(model_id) or {}).get("vram_budget")
+        util = resolve_vram_utilization(budget, total, None, 0.0)
+        if util > 0 and total > 0:
+            size_gb = util * total * len(cards)
+        return size_gb
+
+    def needed_gb(self, model_id: str, spec: ModelSpec, cards: list[int]) -> float:
+        """这个模型落在 `cards` 上要多少 GB(整组合计)—— 「要多少」的唯一实现。
+
+        适配器吃 vram_budget(vLLM 系)→ 按预算换算成「占该卡总量的比例 × 总量 × 卡数」;
+        否则 `_model_size_gb`(vram_mb 或权重目录体积)。`_assert_explicit_fits` 与
+        GPU 1 让位(held_gb)共用。
+        """
+        total = 0.0
+        if self._takes_vram_budget(spec):
+            from src.gpu.topology import group_budget_gb  # noqa: PLC0415
+
+            total, _free = group_budget_gb(cards)
+        return self._needed_gb_given_total(model_id, spec, cards, total)
+
+    def held_gb(self, card: int) -> float:
+        """这张卡上已加载、未 stash 的引擎模型占的 GB 之和(多卡模型只算落在这张卡的那份)。"""
+        held = 0.0
+        for mid, entry in list(self._models.items()):
+            if entry.stashed:
+                continue
+            cards = entry.cards()
+            if card not in cards:
+                continue
+            held += self.needed_gb(mid, entry.spec, cards) / len(cards)
+        return held
+
     def _assert_explicit_fits(
         self, model_id: str, spec: ModelSpec, cards: list[int], supports_group: bool
     ) -> None:
@@ -250,19 +313,10 @@ class ModelManager:
         """
         if not supports_group:
             return
-        size_gb = self._model_size_gb(spec)
         from src.gpu.topology import group_budget_gb, select_tp_group  # noqa: PLC0415
 
         total, free = group_budget_gb(cards)
-        from src.config import load_runtime_overrides, resolve_vram_utilization  # noqa: PLC0415
-        cls = self._adapter_class(spec)
-        budget = (spec.params or {}).get("vram_budget")
-        if budget is None:
-            budget = (load_runtime_overrides().get(model_id) or {}).get("vram_budget")
-        if cls is not None and "vram_budget" in inspect.signature(cls.__init__).parameters:
-            util = resolve_vram_utilization(budget, total, None, 0.0)
-            if util > 0 and total > 0:
-                size_gb = util * total * len(cards)
+        size_gb = self._needed_gb_given_total(model_id, spec, cards, total)
         if size_gb <= 0 or free <= 0:  # 查不到实时显存 → 不拦(别因为 nvidia-smi 抽风就拒绝加载)
             return
         if free * len(cards) >= size_gb:
@@ -632,78 +686,104 @@ class ModelManager:
                 self._models[model_id].touch()
                 return
 
-            # 放置决策的**唯一入口**(2026-09-03 审查 #13/#24):显式 gpus/gpu 是硬约束,
-            # 没有显式放置才自动选组/选卡。适配器只执行这里的结论,不自行换卡。
-            pl = self._resolve_placement(model_id, spec)
-            gpu_indices, gpu_index = list(pl.gpu_indices), pl.gpu_index
-            detect_after_load = pl.detect_after_load
-            reserved_gpu, reserved_mb = pl.reserved_single
-            reserved_group = pl.reserved_group
+            # GPU 1 让位(spec 2026-12-18 gpu1-yield):落到 ComfyUI 那张卡且不够时,先拿渲染锁、
+            # 等渲染结束、请 ComfyUI 释放、卸闲着的引擎模型,再在锁内放置 + 加载。锁顺序:
+            # 模型锁(这里)→ 渲染锁(room_for_load)→ 全局加载锁(_place_and_load)。
+            # 只看显式放置:自动选卡的模型落哪张卡要到 _resolve_placement 才知道。
+            from src.gpu.topology import resolve_gpus  # noqa: PLC0415
+            from src.services import gpu_yield  # noqa: PLC0415
 
-            device = f"cuda:{gpu_index}" if gpu_index >= 0 else "cpu"
-            # round3 #2:记录本次实际落卡,供 get_or_load 在 OOM 时精确驱逐这些卡
-            # (detect_after_load 的外部服务 gpu_index 是占位 0,记了也无害)。
-            # 记**整组**:TP 模型 OOM 可能发生在任一张卡上,只记主卡会漏掉副卡。
-            if gpu_indices:
-                self._last_attempt_gpus[model_id] = list(gpu_indices)
-            elif gpu_index >= 0:
-                self._last_attempt_gpus[model_id] = [gpu_index]
+            cards = resolve_gpus(spec)
+            need = 0.0
+            if cards and self.coordinate_with_comfy and gpu_yield.comfy_card() in cards:
+                try:
+                    # needed_gb 可能跑 nvidia-smi(vLLM 系)→ 丢线程池,别卡事件循环。
+                    need = await asyncio.to_thread(self.needed_gb, model_id, spec, cards)
+                except Exception:  # noqa: BLE001 — 量不出来 = 不介入,照旧加载
+                    logger.exception("估算 %r 要多少显存失败,跳过 GPU 让位", model_id)
+            async with gpu_yield.room_for_load(self, model_id, need, cards):
+                await self._place_and_load(model_id, spec, adapter_factory)
 
-            # Build adapter + load:统一 try/finally 保证在途预留一定释放。
-            # 审查发现的真 bug:adapter 构建在 load 锁之前,若它抛异常,原来放在
-            # 锁内 finally 的释放会被跳过 → _pending[gpu] 幻影预留泄漏,那张卡永远
-            # 少 spec.vram_mb 可用。释放挪到覆盖「构建 + load」的外层 finally,并删掉
-            # 锁内那份避免双重释放(会把 _pending 扣穿)。
-            try:
-                if adapter_factory is not None:
-                    adapter = adapter_factory(spec)
-                else:
-                    adapter = self._instantiate_adapter(
-                        spec, gpu_group=gpu_indices if len(gpu_indices) > 1 else None)
+    async def _place_and_load(
+        self,
+        model_id: str,
+        spec: ModelSpec,
+        adapter_factory: Callable[[ModelSpec], InferenceAdapter] | None,
+    ) -> None:
+        """load_model 的本体:放置 → 构建适配器 → adapter.load → 登记。调用方已拿模型锁。"""
+        # 放置决策的**唯一入口**(2026-09-03 审查 #13/#24):显式 gpus/gpu 是硬约束,
+        # 没有显式放置才自动选组/选卡。适配器只执行这里的结论,不自行换卡。
+        pl = self._resolve_placement(model_id, spec)
+        gpu_indices, gpu_index = list(pl.gpu_indices), pl.gpu_index
+        detect_after_load = pl.detect_after_load
+        reserved_gpu, reserved_mb = pl.reserved_single
+        reserved_group = pl.reserved_group
 
-                # 全局串行门:一次只加载一个模型。选卡已由 allocator 在途预留保证并发
-                # 安全,这里串行化真正的 adapter.load(),避免多个 vLLM 同一瞬间在同卡
-                # (或跨卡)做 CUDA init → engine core init 竞争 / 相关联功率尖峰
-                # (2026-07-06 生产事故:35B + embedding 同时上 PRO6000,embedding 起不来)。
-                async with self._global_load_lock:
-                    await adapter.load(device)
-            finally:
-                # 权重已落卡(或构建/load 失败)→ 释放在途预留;nvidia-smi 之后能反映真实占用。
-                if reserved_gpu >= 0:
-                    self._allocator.release_reservation(reserved_gpu, reserved_mb)
-                if reserved_group is not None:
-                    self._allocator.release_gpus(*reserved_group)
+        device = f"cuda:{gpu_index}" if gpu_index >= 0 else "cpu"
+        # round3 #2:记录本次实际落卡,供 get_or_load 在 OOM 时精确驱逐这些卡
+        # (detect_after_load 的外部服务 gpu_index 是占位 0,记了也无害)。
+        # 记**整组**:TP 模型 OOM 可能发生在任一张卡上,只记主卡会漏掉副卡。
+        if gpu_indices:
+            self._last_attempt_gpus[model_id] = list(gpu_indices)
+        elif gpu_index >= 0:
+            self._last_attempt_gpus[model_id] = [gpu_index]
 
-            # 落卡回填(审查 #10):适配器把最终钉进 CUDA_VISIBLE_DEVICES 的卡记在
-            # `adapter.gpu_indices`。它是"真正占了哪些卡"的第一手来源 —— 比 nvidia-smi
-            # 探测便宜,也比 manager 的预期更准(适配器可能按 tp 收窄了组)。
-            adapter_cards = [int(i) for i in (getattr(adapter, "gpu_indices", None) or [])]
-            if adapter_cards and adapter_cards != gpu_indices:
-                logger.info("模型 %r 实际落卡 %s(manager 预期 %s)—— 以适配器为准",
-                            model_id, adapter_cards, gpu_indices or "自动")
-                gpu_indices = adapter_cards
-                gpu_index = adapter_cards[0]
-                self._last_attempt_gpus[model_id] = list(adapter_cards)
-            elif detect_after_load:
-                # 适配器没报(外部实例/重连)→ 退回 nvidia-smi 探测。
-                # _detect_vllm_gpus_for_adapter 内含 subprocess(同步阻塞)→ 丢线程池,
-                # 别在 load 后卡事件循环(性能二轮 P2-C)。
-                gpu_indices = await asyncio.to_thread(
-                    self._detect_vllm_gpus_for_adapter, adapter
-                ) or [0]
-                gpu_index = gpu_indices[0] if gpu_indices else 0
+        # Build adapter + load:统一 try/finally 保证在途预留一定释放。
+        # 审查发现的真 bug:adapter 构建在 load 锁之前,若它抛异常,原来放在
+        # 锁内 finally 的释放会被跳过 → _pending[gpu] 幻影预留泄漏,那张卡永远
+        # 少 spec.vram_mb 可用。释放挪到覆盖「构建 + load」的外层 finally,并删掉
+        # 锁内那份避免双重释放(会把 _pending 扣穿)。
+        try:
+            if adapter_factory is not None:
+                adapter = adapter_factory(spec)
+            else:
+                adapter = self._instantiate_adapter(
+                    spec, gpu_group=gpu_indices if len(gpu_indices) > 1 else None)
 
-            self._models[model_id] = LoadedModel(
-                spec=spec,
-                adapter=adapter,
-                gpu_index=gpu_index,
-                gpu_indices=gpu_indices,
-            )
-            self._references.setdefault(model_id, set())
-            # Clear prior failure record on successful load; lets admin
-            # retry by re-calling load_model after fixing the underlying issue.
-            self._load_failures.pop(model_id, None)
-            logger.info("Loaded model %r on %s", model_id, device)
+            # 全局串行门:一次只加载一个模型。选卡已由 allocator 在途预留保证并发
+            # 安全,这里串行化真正的 adapter.load(),避免多个 vLLM 同一瞬间在同卡
+            # (或跨卡)做 CUDA init → engine core init 竞争 / 相关联功率尖峰
+            # (2026-07-06 生产事故:35B + embedding 同时上 PRO6000,embedding 起不来)。
+            async with self._global_load_lock:
+                await adapter.load(device)
+        finally:
+            # 权重已落卡(或构建/load 失败)→ 释放在途预留;nvidia-smi 之后能反映真实占用。
+            if reserved_gpu >= 0:
+                self._allocator.release_reservation(reserved_gpu, reserved_mb)
+            if reserved_group is not None:
+                self._allocator.release_gpus(*reserved_group)
+
+        # 落卡回填(审查 #10):适配器把最终钉进 CUDA_VISIBLE_DEVICES 的卡记在
+        # `adapter.gpu_indices`。它是"真正占了哪些卡"的第一手来源 —— 比 nvidia-smi
+        # 探测便宜,也比 manager 的预期更准(适配器可能按 tp 收窄了组)。
+        adapter_cards = [int(i) for i in (getattr(adapter, "gpu_indices", None) or [])]
+        if adapter_cards and adapter_cards != gpu_indices:
+            logger.info("模型 %r 实际落卡 %s(manager 预期 %s)—— 以适配器为准",
+                        model_id, adapter_cards, gpu_indices or "自动")
+            gpu_indices = adapter_cards
+            gpu_index = adapter_cards[0]
+            self._last_attempt_gpus[model_id] = list(adapter_cards)
+        elif detect_after_load:
+            # 适配器没报(外部实例/重连)→ 退回 nvidia-smi 探测。
+            # _detect_vllm_gpus_for_adapter 内含 subprocess(同步阻塞)→ 丢线程池,
+            # 别在 load 后卡事件循环(性能二轮 P2-C)。
+            gpu_indices = await asyncio.to_thread(
+                self._detect_vllm_gpus_for_adapter, adapter
+            ) or [0]
+            gpu_index = gpu_indices[0] if gpu_indices else 0
+
+        self._models[model_id] = LoadedModel(
+            spec=spec,
+            adapter=adapter,
+            gpu_index=gpu_index,
+            gpu_indices=gpu_indices,
+        )
+        self._references.setdefault(model_id, set())
+        # Clear prior failure record on successful load; lets admin
+        # retry by re-calling load_model after fixing the underlying issue.
+        self._load_failures.pop(model_id, None)
+        self._yields.pop(model_id, None)
+        logger.info("Loaded model %r on %s", model_id, device)
 
     def _model_id_for_adapter(self, adapter: InferenceAdapter) -> str | None:
         """given adapter instance → its model_id(_models 里反查,n 很小)。"""
@@ -736,40 +816,44 @@ class ModelManager:
         unloaded unless *force=True*.
         """
         async with self._lock_for(model_id):
-            entry = self._models.get(model_id)
-            if entry is None:
+            return await self._unload_holding_lock(model_id, force)
+
+    async def _unload_holding_lock(self, model_id: str, force: bool) -> bool:
+        """unload_model 的本体;调用方必须已持有该模型的锁(yield_model 只试一次拿锁)。"""
+        entry = self._models.get(model_id)
+        if entry is None:
+            return False
+
+        # in-use 是硬守卫,**强于 force**:绝不卸载正在 infer 的 adapter —— denoise 在
+        # to_thread 工作线程跑,卸载会释放它正在用的 CUDA 权重 → segfault。
+        if model_id in self._in_use:
+            logger.warning(
+                "Skipping unload of in-use model %r(正在 infer,卸载会 segfault)", model_id)
+            return False
+
+        # 2026-09-05:这两条拒绝以前是 debug,生产 log level 下等于静默 —— 排查
+        # 「unload 报成功但显存不退」时 journal 里一个字都没有。拒绝是运维要看见的
+        # 结论(路由现在也据此回 409),升到 info。
+        if not force:
+            if entry.spec.resident:
+                logger.info("Skipping unload of resident model %r", model_id)
+                return False
+            refs = self._references.get(model_id, set())
+            if refs:
+                logger.info(
+                    "Skipping unload of referenced model %r (refs=%s)",
+                    model_id,
+                    refs,
+                )
                 return False
 
-            # in-use 是硬守卫,**强于 force**:绝不卸载正在 infer 的 adapter —— denoise 在
-            # to_thread 工作线程跑,卸载会释放它正在用的 CUDA 权重 → segfault。
-            if model_id in self._in_use:
-                logger.warning(
-                    "Skipping unload of in-use model %r(正在 infer,卸载会 segfault)", model_id)
-                return False
-
-            # 2026-09-05:这两条拒绝以前是 debug,生产 log level 下等于静默 —— 排查
-            # 「unload 报成功但显存不退」时 journal 里一个字都没有。拒绝是运维要看见的
-            # 结论(路由现在也据此回 409),升到 info。
-            if not force:
-                if entry.spec.resident:
-                    logger.info("Skipping unload of resident model %r", model_id)
-                    return False
-                refs = self._references.get(model_id, set())
-                if refs:
-                    logger.info(
-                        "Skipping unload of referenced model %r (refs=%s)",
-                        model_id,
-                        refs,
-                    )
-                    return False
-
-            # unload 同步杀 vLLM 子进程(SIGTERM→wait(10s)→SIGKILL→wait(5s),最长 ~15s)。
-            # 直接在事件循环上跑会冻结所有 API/SSE/WS。in-use 硬守卫上面已在锁内查过 →
-            # to_thread 安全(不会卸载正在 infer 的 adapter)。round-review C2。
-            await asyncio.to_thread(entry.adapter.unload)
-            del self._models[model_id]
-            logger.info("Unloaded model %r", model_id)
-            return True
+        # unload 同步杀 vLLM 子进程(SIGTERM→wait(10s)→SIGKILL→wait(5s),最长 ~15s)。
+        # 直接在事件循环上跑会冻结所有 API/SSE/WS。in-use 硬守卫上面已在锁内查过 →
+        # to_thread 安全(不会卸载正在 infer 的 adapter)。round-review C2。
+        await asyncio.to_thread(entry.adapter.unload)
+        del self._models[model_id]
+        logger.info("Unloaded model %r", model_id)
+        return True
 
     def set_model_resident(self, model_id: str, resident: bool) -> bool:
         """切模型的常驻位 —— resident=True → evict_lru/unload(非 force)
@@ -1007,6 +1091,98 @@ class ModelManager:
         # (OOM-evict-retry)以为腾了空转重试。返回 None = 本轮没驱逐成功。
         logger.info("evict_lru: %r 变 in-use,跳过卸载,未腾出显存", model_id)
         return None
+
+    # ------------------------------------------------------------------
+    # GPU 1 让位(spec 2026-12-18 gpu1-yield):判断闲着、让位卸载、留说明
+    # ------------------------------------------------------------------
+
+    async def _is_idle(self, model_id: str, entry: LoadedModel, *, lock_held: bool = False) -> bool:
+        """闲着 = 非常驻(当前生效口径)、无引用、不在 infer、未 stash、没在加载/卸载
+        (模型锁空着;`lock_held=True` 表示锁是调用方自己拿的),且引擎报的在处理请求数为 0
+        **并且** last_used 早于 IDLE_GRACE_SECONDS(vLLM 不计还没进调度器的请求);
+        引擎报不了(None)时改为 last_used 早于 UNKNOWN_ACTIVITY_GRACE_SECONDS。
+
+        刚加载不到 IDLE_GRACE_SECONDS 的模型一律不算闲着(不论适配器):否则下一次 GPU 1 加载
+        或渲染会在调用方用上它之前就把它让掉。"""
+        if time.monotonic() - entry.loaded_at < self.IDLE_GRACE_SECONDS:
+            return False
+        if self._live_policy(model_id, entry)[0]:
+            return False
+        if self._references.get(model_id) or model_id in self._in_use or entry.stashed:
+            return False
+        if not lock_held:
+            lock = self._locks.get(model_id)
+            if lock is not None and lock.locked():
+                return False
+        try:
+            active = await entry.adapter.active_requests()
+        except Exception:  # noqa: BLE001 — 报错等同「不知道」
+            active = None
+        quiet_for = time.monotonic() - entry.last_used
+        if active is None:
+            return quiet_for >= self.UNKNOWN_ACTIVITY_GRACE_SECONDS
+        return active == 0 and quiet_for >= self.IDLE_GRACE_SECONDS
+
+    async def idle_models_on(self, card: int) -> list[str]:
+        """落在 `card` 上、闲着的模型,按 last_used 升序(最久没用的先让)。"""
+        found: list[tuple[float, str]] = []
+        for mid, entry in list(self._models.items()):
+            if card not in entry.cards():
+                continue
+            if await self._is_idle(mid, entry):
+                found.append((entry.last_used, mid))
+        found.sort()
+        return [mid for _, mid in found]
+
+    async def yield_model(self, model_id: str, reason: str) -> bool:
+        """为别人腾显存卸载一个闲着的模型。
+
+        模型锁**只试一次**:已被占(它可能正被加载方向拿着、在等渲染锁)→ 立即 False,
+        不等 —— 否则渲染方向拿着渲染锁在这里等,就和加载方向互相等死。拿到锁后重判闲着,
+        不闲 → False;否则非 force 卸载,成功则记让位说明、写 info 日志、通知状态变化。
+        """
+        lock = self._lock_for(model_id)
+        # 只看 locked() 不够:release() 后同一拍 locked() 已 False,但被唤醒的排队者还没跑,
+        # 此时 acquire 会排到它后面等(它可能是拿到锁就去等渲染锁的 load_model → 死锁)。
+        # 有人排队也算占着。锁空着且无人排队时 acquire 不挂起,即「只试一次」。
+        if lock.locked() or any(not w.cancelled() for w in (getattr(lock, "_waiters", None) or ())):
+            return False
+        await lock.acquire()
+        try:
+            entry = self._models.get(model_id)
+            if entry is None or not await self._is_idle(model_id, entry, lock_held=True):
+                return False
+            if not await self._unload_holding_lock(model_id, force=False):
+                return False
+            self._yields[model_id] = (reason, time.time())
+        finally:
+            lock.release()
+        logger.info("让位卸载模型 %r:%s", model_id, reason)
+        if self.on_state_change is not None:
+            try:
+                self.on_state_change()
+            except Exception:  # noqa: BLE001 — 回调是尽力而为
+                logger.exception("on_state_change callback failed after yielding %s", model_id)
+        return True
+
+    def yield_note(self, model_id: str) -> str | None:
+        """被让位卸载的模型的说明:「原因 · HH:MM」(本地时间;不是今天让的写「MM-DD HH:MM」);
+        重新加载成功后为 None。"""
+        rec = self._yields.get(model_id)
+        if rec is None:
+            return None
+        reason, ts = rec
+        when = time.localtime(ts)
+        today = time.localtime()
+        fmt = "%H:%M" if when[:3] == today[:3] else "%m-%d %H:%M"
+        return f"{reason} · {time.strftime(fmt, when)}"
+
+    def load_wait_seconds(self, model_id: str) -> int | None:
+        """这个模型的加载已经等了几秒(在等 ComfyUI 渲染结束);没在等 → None。"""
+        start = self._load_waits.get(model_id)
+        if start is None:
+            return None
+        return int(time.monotonic() - start)
 
     def loaded_models_snapshot(self) -> list[dict]:
         """当前已加载模型的结构化快照,用于跨进程上报(runner 子进程 → 主进程,

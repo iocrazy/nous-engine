@@ -128,6 +128,21 @@ def _build_engine_info(key: str, cfg: dict, meta, local_dirs: set[str], request:
         status = "unloaded"
         status_detail = None
 
+    # GPU 1 让位(spec 2026-12-18 gpu1-yield):加载在等 ComfyUI 渲染结束 → 说等了多久;
+    # 被让位卸载的模型 → 说为谁让的。管理面加载与 /warmup(都经 load_engine)写 _loading_states,
+    # 只有画布按需加载不经它 —— 这里把它补成 loading。
+    manager = _get_model_manager(request) if request is not None else None
+    if manager is not None and not loaded:
+        waited = manager.load_wait_seconds(key)
+        if isinstance(waited, int):
+            if status == "unloaded":
+                status = "loading"
+            status_detail = f"等待 ComfyUI 渲染结束(已等 {waited} 秒)"
+        elif status == "unloaded":
+            note = manager.yield_note(key)
+            if isinstance(note, str):
+                status_detail = note
+
     # 字段规则(审查 #6):`gpu` **永远是主卡 int**(组的第一张),`gpus` 是**唯一**的
     # 列表字段(单卡 → None)。此前配了组时 `gpu` 也被设成同一个 list,前端得在菜单和
     # 卡片各 `Array.isArray` 判一次组,两处判据还可能不一致。
@@ -145,7 +160,6 @@ def _build_engine_info(key: str, cfg: dict, meta, local_dirs: set[str], request:
             gpu_field = 0
 
     adapter_class = _get_adapter_class(cfg.get("adapter"))
-    manager = _get_model_manager(request) if request is not None else None
     adapter = manager.get_adapter(key, touch=False) if loaded and manager is not None else None
 
     runtime_version = getattr(adapter, "runtime_version", None)

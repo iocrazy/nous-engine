@@ -284,6 +284,14 @@ class InferenceAdapter(ABC):
     def restore(self) -> None:
         """stash 的权重搬回原卡。默认 no-op(配合 stash()=False)。"""
 
+    async def active_requests(self) -> int | None:
+        """引擎自己报的「正在处理 + 排队」请求数(spec 2026-12-18 gpu1-yield)。
+
+        数据面(OpenAI 兼容路由)不经 `mark_adapter_in_use`,manager 看不见它们 ——
+        让位前靠这里判断模型是否真闲着。None = 引擎报不了,调用方退回按 `last_used` 判。
+        """
+        return None
+
     @abstractmethod
     async def infer(self, req: InferenceRequest) -> InferenceResult:
         """Run inference with a typed request."""

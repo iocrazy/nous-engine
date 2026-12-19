@@ -579,6 +579,12 @@ async def lifespan(app: FastAPI):
     registry = ModelRegistry(config_path)
     allocator = GPUAllocator()
     model_mgr = ModelManager(registry=registry, allocator=allocator)
+    # GPU 1 让位(spec 2026-12-18 gpu1-yield):只有后端主进程与 ComfyUI 协调;runner 子进程
+    # 的 ModelManager 看不到渲染锁,保持默认 False。状态变化经回调清引擎列表缓存
+    # (服务层不 import API 层)。
+    from src.api.response_cache import invalidate as _invalidate_cache
+    model_mgr.coordinate_with_comfy = True
+    model_mgr.on_state_change = lambda: _invalidate_cache("engines")
     app.state.model_manager = model_mgr
 
     # Wire ModelManager into workflow executor

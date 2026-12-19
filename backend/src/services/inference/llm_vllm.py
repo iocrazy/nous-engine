@@ -40,6 +40,12 @@ from src.utils.constants import ALLOWED_LLM_HOSTS
 logger = logging.getLogger(__name__)
 
 
+# `vllm:num_requests_running{...} 1.0` / `vllm:num_requests_waiting 2.0`(标签可有可无)。
+_ACTIVE_REQUESTS_LINE = re.compile(
+    r"^vllm:num_requests_(?:running|waiting)(?:\{[^}]*\})?\s+(?P<value>[-+0-9.eE]+)\s*$"
+)
+
+
 def _pid_cmdline_is_vllm(pid: int) -> bool:
     """True iff /proc/<pid> exists and its cmdline still looks like a vLLM process.
 
@@ -864,6 +870,30 @@ class VLLMAdapter(InferenceAdapter):
             return resp.status_code == 200
         except Exception:
             return False
+
+    async def active_requests(self) -> int | None:
+        """vLLM `/metrics` 里 running + waiting 的全部样本之和(spec 2026-12-18 gpu1-yield)。
+
+        数据面请求直接打到子进程,manager 的 `_in_use` 看不见,只能问 vLLM 自己。
+        没有 base_url / 连不上 / 解析失败 → None(调用方退回按 last_used 判)。
+        """
+        if not self.base_url:
+            return None
+        try:
+            resp = await self._client.get(f"{self.base_url}/metrics", timeout=2)
+            resp.raise_for_status()
+            total = 0.0
+            matched = False
+            for line in resp.text.splitlines():
+                m = _ACTIVE_REQUESTS_LINE.match(line)
+                if m is not None:
+                    total += float(m.group("value"))
+                    matched = True
+            # 一个样本都没有(升级改名、格式变了、空 body)= 不知道,不是 0:
+            # 0 意味着「确定闲着」、跳过 last_used 宽限,忙着的模型会被让位卸掉。
+            return int(total) if matched else None
+        except Exception:  # noqa: BLE001 — 报不了就是「不知道」,不是错误
+            return None
 
     async def _fetch_remote_version(self) -> str | None:
         try:

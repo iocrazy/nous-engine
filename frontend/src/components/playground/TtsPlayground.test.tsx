@@ -6,6 +6,7 @@ const load = vi.fn()
 const save = vi.fn()
 const removeVoice = vi.fn()
 let engineStatus = 'loaded'
+let statusDetail: string | null = null
 let comfy: Record<string, unknown> = { running_render: null, queue_depth: 0 }
 let comfyHosted = false
 let voices = [
@@ -14,7 +15,7 @@ let voices = [
 ]
 
 vi.mock('../../api/engines', () => ({
-  useEngines: () => ({ data: [{ name: 'fishaudio_drama3', status: engineStatus, status_detail: null }], isLoading: false }),
+  useEngines: () => ({ data: [{ name: 'fishaudio_drama3', status: engineStatus, status_detail: statusDetail }], isLoading: false }),
   useLoadEngine: () => ({ mutate: load, isPending: false }),
   useUnloadEngine: () => ({ mutate: vi.fn(), isPending: false }),
 }))
@@ -31,6 +32,7 @@ vi.mock('../../api/voiceLibrary', () => ({
 
 beforeEach(() => {
   engineStatus = 'loaded'
+  statusDetail = null
   comfy = { running_render: null, queue_depth: 0 }
   comfyHosted = false
   vi.clearAllMocks()
@@ -117,6 +119,44 @@ it('says ComfyUI takes the request when the engine copy is not loaded but the no
   expect(load).toHaveBeenCalledWith('fishaudio_drama3')
 })
 
+it('says why the model left GPU 1', () => {
+  engineStatus = 'unloaded'
+  statusDetail = '为 ComfyUI 渲染让出 GPU 1 · 14:02'
+  show()
+  expect(screen.getByText('为 ComfyUI 渲染让出 GPU 1 · 14:02')).toBeInTheDocument()
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+})
+
+it('says a load is waiting for ComfyUI to finish rendering', () => {
+  engineStatus = 'loading'
+  statusDetail = '等待 ComfyUI 渲染结束(已等 12 秒)'
+  show()
+  expect(screen.getByText('等待 ComfyUI 渲染结束(已等 12 秒)')).toBeInTheDocument()
+})
+
+it.each(['Starting...', 'Loading model...'])(
+  'does not show the English placeholder %s while loading (the badge already says 加载中…)', detail => {
+    engineStatus = 'loading'
+    statusDetail = detail
+    show()
+    expect(screen.queryByText(detail)).not.toBeInTheDocument()
+    expect(screen.getByText('加载中…')).toBeInTheDocument()
+  })
+
+it('still shows a load failure as an alert', () => {
+  engineStatus = 'failed'
+  statusDetail = '等 ComfyUI 渲染结束超过 600 秒,没有加载'
+  show()
+  expect(screen.getByRole('alert')).toHaveTextContent('等 ComfyUI 渲染结束超过 600 秒,没有加载')
+})
+
+it('tells the user ComfyUI gives way on its own when the engine loads its copy', () => {
+  engineStatus = 'unloaded'
+  comfyHosted = true
+  show()
+  expect(screen.getByText(/ComfyUI 会先自动让出显存/)).toBeInTheDocument()
+})
+
 it('shows the engine copy as loaded even when ComfyUI could also take it', () => {
   comfyHosted = true
   show()
@@ -124,12 +164,15 @@ it('shows the engine copy as loaded even when ComfyUI could also take it', () =>
   expect(screen.queryByText('由 ComfyUI 托管')).not.toBeInTheDocument()
 })
 
-it('blocks loading while ComfyUI is rendering', () => {
+it('lets the user load while ComfyUI is rendering and says the load waits for it', () => {
   engineStatus = 'unloaded'
   comfy = { running_render: { task_id: 1, held_seconds: 3 }, queue_depth: 0 }
   show()
-  expect(screen.getByRole('button', { name: '加载模型' })).toBeDisabled()
-  expect(screen.getByText(/ComfyUI 正在出图/)).toBeInTheDocument()
+  const button = screen.getByRole('button', { name: '加载模型' })
+  expect(button).toBeEnabled()
+  expect(screen.getByText('ComfyUI 正在出图,现在加载会等它渲染完再开始。')).toBeInTheDocument()
+  fireEvent.click(button)
+  expect(load).toHaveBeenCalledWith('fishaudio_drama3')
 })
 
 it('saves a clip as a new voice only when name, file and transcript are all given', () => {

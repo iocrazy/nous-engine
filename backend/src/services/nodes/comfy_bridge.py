@@ -263,6 +263,14 @@ async def render_serialized(client, graph: dict, task_id) -> tuple[dict, set[str
             # ——真正 submit 给 ComfyUI 前再查一次 DB,取消了就不渲染。
             if task_id is not None and await _task_is_cancelled(task_id):
                 raise ComfyError("任务已取消,渲染跳过")
+            # GPU 1 让位(spec 2026-12-18 gpu1-yield):拿着渲染锁、提交之前让 ComfyUI 那张卡上
+            # 闲着的引擎模型让位(只试锁不等锁、出错只 warning,绝不让渲染失败)。
+            from src.services import gpu_yield, workflow_executor  # noqa: PLC0415 — 避免导入环
+
+            await gpu_yield.make_room_for_render(workflow_executor._model_manager)
+            # 让位卸模型可能要好几秒:期间被取消的,同样不提交。
+            if task_id is not None and await _task_is_cancelled(task_id):
+                raise ComfyError("任务已取消,渲染跳过")
             track({"phase": "submitting"})
             prompt_id = await client.submit(graph)
             track({"phase": "queued"})

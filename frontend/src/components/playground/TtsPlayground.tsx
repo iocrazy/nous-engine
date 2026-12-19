@@ -57,6 +57,9 @@ function clipSummary(voice: LibraryVoice): string {
   return `${voice.clips.length} 段${seconds ? ` · ${seconds.toFixed(0)} 秒` : ''}`
 }
 
+/** 后端 `_loading_states` 的英文占位(加载进行中的阶段名):徽标已写「加载中…」,不再重复显示。 */
+const LOADING_PLACEHOLDERS = new Set(['Starting...', 'Loading model...'])
+
 function ModelPanel({ model, models, onModel }: {
   model: string; models: string[]; onModel: (m: string) => void
 }) {
@@ -90,7 +93,7 @@ function ModelPanel({ model, models, onModel }: {
         <button type="button" disabled={unload.isPending} onClick={() => unload.mutate(model)}>卸载</button>
       ) : (
         <button type="button" className="tts-primary"
-          disabled={status !== 'unloaded' && status !== 'failed' || rendering || load.isPending}
+          disabled={status !== 'unloaded' && status !== 'failed' || load.isPending}
           onClick={() => load.mutate(model)}>{hosted ? '改由引擎加载' : '加载模型'}</button>
       )}
       {status !== 'loaded' && (
@@ -98,14 +101,16 @@ function ModelPanel({ model, models, onModel }: {
           {rendering
             ? hosted
               ? 'ComfyUI 正在出图,语音请求排在它后面。'
-              : 'ComfyUI 正在出图。这个模型和它共用 GPU 1,等它空下来再加载。'
+              : 'ComfyUI 正在出图,现在加载会等它渲染完再开始。'
             : hosted
-              ? '请求交给 ComfyUI:第一次约 30 秒,之后和出图排同一条队,出图要显存时它自动让位。也可以改由引擎加载一份独占的(约 43 GiB,期间 ComfyUI 基本不能出图)。'
+              ? '请求交给 ComfyUI:第一次约 30 秒,之后和出图排同一条队,出图要显存时它自动让位。也可以改由引擎加载一份独占的(约 43 GiB),ComfyUI 会先自动让出显存,期间它基本不能出图。'
             : '加载约 40 秒。加载后 GPU 1 只剩 2–6 GiB,ComfyUI 暂时不能出图;闲置 1 小时自动卸载。'}
         </p>
       )}
-      {engine?.status === 'failed' && engine.status_detail
-        && <p className="tts-error" role="alert">{engine.status_detail}</p>}
+      {engine?.status_detail && !LOADING_PLACEHOLDERS.has(engine.status_detail) && (engine.status === 'failed'
+        ? <p className="tts-error" role="alert">{engine.status_detail}</p>
+        // 未加载 / 加载中也说原因:为 ComfyUI 让出了 GPU 1、在等渲染结束(列表缓存约 30 秒,可能滞后)。
+        : engine.status !== 'loaded' && <p className="tts-hint">{engine.status_detail}</p>)}
     </section>
   )
 }
