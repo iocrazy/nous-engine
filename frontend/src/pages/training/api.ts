@@ -28,6 +28,8 @@ export type Group = { key: string; output: Sample | null; inputs: (Sample | null
 export type DatasetDetail = Dataset & { samples: Sample[]; folders: Folder[]; groups?: Group[] }
 /** A LoRA of a test run as the server stored it: a training checkpoint or a library file, with its strength. */
 export type TestLora = { run?: string; checkpoint?: string; file?: string; strength: number }
+/** One image column of a samples run: its file stem (`<stem>-p<prompt>.png`), checkpoint and LoRA strength. */
+export type SampleColumn = { stem: string; checkpoint: string; strength: number }
 export type Run = {
   id: string; name: string; status: string; total_steps: number; error: string | null;
   started_at: string | null; finished_at: string | null; kind: 'training' | 'preview' | 'samples' | 'test';
@@ -47,6 +49,11 @@ export type Run = {
   rank: number | null; resume: { run: string; checkpoint: string } | null; samples_run: string | null;
   /** Sample runs: the prompts and the checkpoints (training order) they render. */
   prompts?: string[]; checkpoints?: string[];
+  /**
+   * Sample runs: every column after the base one, in render order (a 网格对比 has one per checkpoint × strength), and
+   * whether the run is a user's 网格对比 rather than a training's automatic samples.
+   */
+  columns?: SampleColumn[]; grid?: boolean;
   /** Test runs: the LoRAs stacked onto the base model. */
   loras?: TestLora[];
   /**

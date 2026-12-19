@@ -341,3 +341,14 @@
 .training-studio :is(.training-compare-page) :is(button, .training-file) { font-size: .82rem; padding: .36rem .65rem; }
 .training-studio .training-compare-page :is(input:not([type="checkbox"], [type="radio"], [type="range"]), select) { min-height: 32px; font-size: .85rem; }
 @media (max-width: 1000px) { .training-compare-page { grid-template-columns: minmax(0, 1fr); } .training-compare-form { position: static; } }
+
+/* ── 网格对比 ─────────────────────────────────────────────────── */
+.training-compare-mode { justify-self: start; }
+.training-grid-table table { border-collapse: collapse; }
+.training-grid-table th, .training-grid-table td { padding: .25rem; vertical-align: top; text-align: left; font-weight: normal; }
+.training-grid-table thead th { font-weight: 600; white-space: nowrap; font-size: .8rem; }
+.training-grid-table tbody th { max-width: 10rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .8rem; color: var(--muted); }
+.training-grid-table td img { display: block; width: 132px; height: 132px; object-fit: cover; border-radius: 6px; }
+.training-studio .training-grid-table td button { padding: 0; border: 2px solid transparent; border-radius: 8px; background: none; cursor: zoom-in; }
+.training-studio .training-grid-table td button[aria-pressed="true"] { border-color: var(--accent); }
+.training-grid-table .training-samples-empty { display: grid; place-items: center; width: 132px; height: 132px; border: 1px dashed var(--border-strong); border-radius: 6px; color: var(--muted); }
