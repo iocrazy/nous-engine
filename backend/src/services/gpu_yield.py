@@ -103,6 +103,18 @@ def comfy_min_gb() -> float:
     return _env_float("NOUS_COMFY_MIN_GB", 48.0)
 
 
+def park_seconds() -> float:
+    """让位休眠的模型最多睡多久(秒),到点杀进程;`NOUS_GPU_PARK_SECONDS`,默认 1800,
+    ≤ 0 = 不休眠(让位一律照旧杀进程)。spec 2026-12-19 wemm-video-sleep-on-yield。"""
+    return _env_float("NOUS_GPU_PARK_SECONDS", 1800.0)
+
+
+def park_min_free_ram_gb() -> float:
+    """休眠后整机至少还要剩这么多可用内存(GB);`NOUS_GPU_PARK_MIN_FREE_RAM_GB`,默认 16。
+    休眠前按「备份量 + 它」查,休眠期间低于它就从最早休眠的开始杀。"""
+    return _env_float("NOUS_GPU_PARK_MIN_FREE_RAM_GB", 16.0)
+
+
 async def _budget(card: int) -> tuple[float, float]:
     """(总量, 空闲) GB;量不到是 (0, 0)。"""
     return await asyncio.to_thread(group_budget_gb, [card])
@@ -286,6 +298,12 @@ async def room_for_load(
                     free = await _free_gb(card)
                     if free >= need_gb:
                         break
+            if free < need_gb:
+                # 让完闲着的仍不够:杀掉这张卡上休眠的进程(各占约 3.3 GiB 的 CUDA 上下文)。
+                # 正在加载的这个自己若在休眠里,要唤醒它,不能杀;模型锁只试一次(我们已拿着
+                # 自己的模型锁 + 卡锁,等别人的模型锁会互相等死)。
+                if await manager.discard_parked_on(card, exclude=model_id):
+                    free = await _free_gb(card)
             if 0 < free < need_gb - SHORTFALL_TOLERANCE_GB:
                 raise GpuBusyError(
                     model_id, f"GPU {card} 腾完仍只剩 {free:.1f}G(要 {need_gb:.1f}G);"

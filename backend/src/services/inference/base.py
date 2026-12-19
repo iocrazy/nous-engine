@@ -289,6 +289,16 @@ class InferenceAdapter(ABC):
     # 子类按「这次 load 是不是自己起的进程」判断时可改成 property。
     unload_frees_gpu: bool = True
 
+    # GPU 1 让位时能否「休眠」代替杀进程(spec 2026-12-19 wemm-video-sleep-on-yield):
+    # 权重挪进内存、进程留着,下次加载几秒唤醒。默认不能;VLLMAdapter 按 yaml
+    # `params.sleep_on_yield` 且进程是自己起的才为 True(子类覆写成 property)。
+    @property
+    def supports_sleep(self) -> bool:
+        return False
+
+    # 休眠时备份到内存的量(GiB),manager 休眠前据此查可用内存。0 = 不知道 / 不休眠。
+    sleep_ram_gb: float = 0.0
+
     async def active_requests(self) -> int | None:
         """引擎自己报的「正在处理 + 排队」请求数(spec 2026-12-18 gpu1-yield)。
 

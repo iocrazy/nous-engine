@@ -346,6 +346,8 @@ class VLLMAdapter(InferenceAdapter):
         adopt_pid: int | None = None,
         gpus: list[int] | None = None,
         vllm_args: dict | None = None,
+        sleep_on_yield: bool = False,
+        sleep_ram_gb: float = 0.0,
         **kwargs: Any,
     ):
         super().__init__(paths=paths, device=device)
@@ -384,6 +386,11 @@ class VLLMAdapter(InferenceAdapter):
         # 每模型显存预算({mode,value};spec 2026-06-13)—— runtime overlay 注入,加载时
         # 解析成 gpu_memory_utilization。优先级高于 models.yaml 的 gpu_memory_utilization。
         self._vram_budget = vram_budget
+        # GPU 1 让位时休眠而不是杀进程(spec 2026-12-19 wemm-video-sleep-on-yield)。
+        # 开了才加 --enable-sleep-mode + VLLM_SERVER_DEV_MODE=1(/sleep 等接口要它);
+        # 只用 level 1(level 2 生产机实测唤醒后坏掉)。sleep_ram_gb = 休眠时备份进内存的量。
+        self._sleep_on_yield = bool(sleep_on_yield)
+        self.sleep_ram_gb = float(sleep_ram_gb or 0.0)
         # Port resolved lazily in load() if not set
         if self._port:
             self._base_url = f"http://localhost:{self._port}"
@@ -665,6 +672,17 @@ class VLLMAdapter(InferenceAdapter):
             substitute_configs_dir(substitute_model_dir(self._vllm_extra_argv, model_path)),
             label="vLLM",
         )
+        if self._sleep_on_yield:
+            if "--enable-sleep-mode" not in cmd:
+                cmd += ["--enable-sleep-mode"]
+            # 休眠要开发模式(VLLM_SERVER_DEV_MODE),它还会暴露别的调试接口 → 只许听回环地址:
+            # 没写 host 就钉 127.0.0.1,写了别的直接拒绝启动。
+            if "--host" not in cmd:
+                cmd += ["--host", "127.0.0.1"]
+            elif cmd[cmd.index("--host") + 1] not in ("127.0.0.1", "localhost"):
+                raise ValueError(
+                    f"sleep_on_yield 要求 vLLM 只监听 127.0.0.1,vllm_args 里的 host 是 "
+                    f"{cmd[cmd.index('--host') + 1]!r}")
 
         # Set cache directories to persistent storage (avoid re-compilation)
         env = dict(os.environ)
@@ -682,6 +700,9 @@ class VLLMAdapter(InferenceAdapter):
         # setdefault:装了 nvcc / 想用 flashinfer 的,在 .env 覆盖这俩即可。
         env.setdefault("VLLM_ATTENTION_BACKEND", self.attention_backend)
         env.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
+        if self._sleep_on_yield:
+            # /sleep、/wake_up、/is_sleeping 只在开发模式下注册(只听回环地址,见上面 --host)。
+            env["VLLM_SERVER_DEV_MODE"] = "1"
 
         # 落卡:**永远显式钉 CUDA_VISIBLE_DEVICES**(单卡也钉)。见 _placement 的三条不变式。
         apply_visible_devices(
@@ -876,6 +897,43 @@ class VLLMAdapter(InferenceAdapter):
         """只有自己起的(或认领的孤儿)子进程,unload 才会杀进程还显存;连上别人起的 vLLM
         (load 发现端口上已有实例)时 unload 只断连接 —— 判据与 unload() 杀不杀进程同一条。"""
         return self._managed and (self._process is not None or self._adopted_pid is not None)
+
+    @property
+    def supports_sleep(self) -> bool:  # type: ignore[override]
+        """yaml 开了 `sleep_on_yield`,且进程是自己起的(或认领的孤儿)—— 连别人的 vLLM 不休眠。"""
+        return self._sleep_on_yield and self.unload_frees_gpu
+
+    def process_alive(self) -> bool:
+        """自己管的 vLLM 进程还活着吗(休眠期间 manager 用它判断能否唤醒)。"""
+        if self._process is not None:
+            return self._process.poll() is None
+        if self._adopted_pid is not None:
+            try:
+                os.kill(self._adopted_pid, 0)
+            except OSError:  # 进程没了(或 pid 已被别人复用到我们无权的进程)
+                return False
+            return True
+        return False
+
+    async def _is_sleeping(self) -> bool:
+        resp = await self._client.get(f"{self._base_url}/is_sleeping", timeout=10)
+        resp.raise_for_status()
+        return resp.json().get("is_sleeping") is True
+
+    async def sleep(self) -> None:
+        """休眠(level 1:权重挪进内存、KV 缓存丢掉)。失败抛异常,调用方照旧杀进程。
+        永远不用 level 2(生产机实测唤醒后坏掉)。"""
+        resp = await self._client.post(f"{self._base_url}/sleep", params={"level": 1}, timeout=120)
+        resp.raise_for_status()
+        if not await self._is_sleeping():
+            raise RuntimeError("vLLM /sleep 返回成功,但 /is_sleeping 不是 true")
+
+    async def wake_up(self) -> None:
+        """唤醒。失败抛异常,调用方杀掉进程后冷启动。"""
+        resp = await self._client.post(f"{self._base_url}/wake_up", timeout=60)
+        resp.raise_for_status()
+        if await self._is_sleeping():
+            raise RuntimeError("vLLM /wake_up 返回成功,但 /is_sleeping 仍是 true")
 
     async def active_requests(self) -> int | None:
         """vLLM `/metrics` 里 running + waiting 的全部样本之和(spec 2026-12-18 gpu1-yield)。

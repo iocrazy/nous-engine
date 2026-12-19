@@ -39,6 +39,7 @@ def _mgr(*, entry_resident: bool, entry_ttl: int, registry_resident: bool,
         )
     }
     mgr._references = {MID: set()}
+    mgr._parked = {}  # check_idle_models 也查让位休眠的(这里没有)
     mgr._in_use = set()
     mgr.unload_model = AsyncMock(return_value=True)
     mgr.stash_model = AsyncMock(return_value=False)
