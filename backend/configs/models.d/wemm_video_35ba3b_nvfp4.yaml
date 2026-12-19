@@ -10,6 +10,10 @@ ttl_seconds: 600
 vram_mb: 38912
 params:
   allow_api_warmup: true
+  # GPU 1 让位时休眠(vLLM sleep level 1,权重挪进内存约 26 GiB,唤醒约 2 秒)而不是杀进程;
+  # 见 docs/superpowers/specs/2026-12-19-wemm-video-sleep-on-yield-design.md。
+  sleep_on_yield: true
+  sleep_ram_gb: 26
   max_model_len: 65536
   max_num_seqs: 4
   max_num_batched_tokens: 8192
