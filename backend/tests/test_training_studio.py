@@ -163,9 +163,10 @@ for name in ("base", "lora"):
 async def test_caption_keeps_existing_labels_unless_explicitly_overwritten(db_client, tmp_path, monkeypatch):
     setup_trainer(tmp_path, monkeypatch)
     dataset_id, sample_id = await create_sample(db_client)
-    model = AsyncMock(return_value={"text": "新描述"})
+    model = AsyncMock(return_value="新描述")
     monkeypatch.setenv("NOUS_TRAINING_CAPTION_MODEL", "vision-test")
-    monkeypatch.setattr(training_datasets, "call_vllm", model)
+    monkeypatch.setattr(training_datasets, "caption_service", AsyncMock(return_value=SimpleNamespace(name="vision-test")))
+    monkeypatch.setattr(training_datasets, "caption_with_service", model)
     path = f"/api/v1/training/datasets/{dataset_id}/samples/{sample_id}/caption"
     assert (await db_client.post(path, json={"instruction": "描述画面"})).json() == {"state": "skipped"}
     model.assert_not_awaited()
