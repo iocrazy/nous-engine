@@ -36,6 +36,7 @@ from src.models.database import get_async_session
 from src.models.service_instance import ServiceInstance
 from src.services.comfy.client import ComfyError
 from src.services.comfy.client import get_comfy_client as get_client
+from src.services.comfy.free import FREE_POLL_INTERVAL, devices_from_stats, free_and_settle
 from src.services.comfy.lora_options import LORA_LIST, LORA_LIST_TYPE, POWER_LORA_LOADER, lora_files
 from src.services.comfy.upload_inputs import UPLOAD_TYPES
 from src.services.workflow_snapshot import NAME_RE, NAME_RULE_MSG
@@ -701,31 +702,8 @@ async def delete_template(
 # ---------- ComfyUI Health & Object Info Proxy Routes ----------
 
 
-def _devices_from_stats(stats: dict) -> list[dict]:
-    """system_stats() 的 devices 数组 → 前端要的精简形状(原始字节,前端自己格式化)。
-
-    **两个占用是两回事,别混**(2026-08-12 用户实机抓到的误导):
-      `vram_total - vram_free` = **整卡**已用 —— `torch.cuda.mem_get_info()` 的全局读数,
-        把同卡上别的进程(nous 自己的 vLLM、桌面进程)统统算进去;
-      `torch_vram_total`       = **ComfyUI 自占** —— 它 torch 分配器的
-        `reserved_bytes.all.current`,这才是"释放显存"能动的那部分。
-    实测:整卡已用 43.8G 而 ComfyUI 自占仅 0.1G(那 39.3G 是 qwen3_6_35b_a3b_fp8)。
-    """
-    out = []
-    for d in stats.get("devices") or []:
-        vram_total = d.get("vram_total", 0) or 0
-        vram_free = d.get("vram_free", 0) or 0
-        out.append({
-            "name": d.get("name", ""),
-            "type": d.get("type", ""),
-            "index": d.get("index"),
-            "vram_total": vram_total,
-            "vram_free": vram_free,
-            "vram_used": vram_total - vram_free,          # 整卡已用(含别的进程)
-            "comfy_used": d.get("torch_vram_total", 0) or 0,  # ComfyUI 自占
-            "torch_vram_total": d.get("torch_vram_total", 0) or 0,
-        })
-    return out
+# 「释放并等读数落定」与设备快照的实现在 services/comfy/free.py(GPU 1 让位也用它)。
+_devices_from_stats = devices_from_stats
 
 
 def _process_rss_bytes(pid: int) -> int | None:
@@ -812,17 +790,8 @@ async def comfy_restart(x_nous_action: Literal["restart-comfyui"] = Header()):
     }
 
 
-def _used_of(devices: list[dict]) -> int:
-    """释放判定只看 **ComfyUI 自占**(torch reserved)。用整卡已用会被同卡的 vLLM
-    加载/卸载干扰,把别人的波动误判成"释放成功/失败"。"""
-    return sum(d.get("comfy_used", 0) or 0 for d in devices)
-
-
-# 释放后的轮询节奏(测试 monkeypatch 成 0 免得空等 6s)。
-_FREE_POLL_ROUNDS = 12
-_FREE_POLL_INTERVAL = 0.5
-# ComfyUI 自占低于此值视为"没模型可卸"(空载时 torch reserved 只剩几百 MB 上下文)。
-_FREE_NOOP_THRESHOLD = 1_000_000_000
+# 释放后的轮询间隔(测试 monkeypatch 成 0 免得空等 6s);comfy_free 把它传给 free_and_settle。
+_FREE_POLL_INTERVAL = FREE_POLL_INTERVAL
 
 
 @health_router.post("/free", dependencies=[Depends(require_admin)])
@@ -837,7 +806,6 @@ async def comfy_free(idle_only: bool = False):
     """
     client = get_client()
     try:
-        before = _used_of(_devices_from_stats(await client.system_stats()))
         if idle_only:
             from src.services.nodes import comfy_bridge
 
@@ -846,28 +814,11 @@ async def comfy_free(idle_only: bool = False):
                 raise HTTPException(503, detail="暂时无法确认 ComfyUI 队列状态")
             if health["queue_depth"] > 0 or comfy_bridge.get_running_render() is not None:
                 raise HTTPException(409, detail="ComfyUI 有任务正在执行或排队")
-        await client.free()
+        return await free_and_settle(client, poll_interval=_FREE_POLL_INTERVAL)
     except ComfyError as e:
         raise HTTPException(e.status_code, detail=e.message)
     except httpx.HTTPError as e:
         raise HTTPException(502, detail=f"ComfyUI sidecar 不可达:{str(e)[:100]}")
-
-    # 本来就没占多少(只剩 torch 上下文)→ 无可释放,直接落定,别让 UI 说"仍在卸载"。
-    if before <= _FREE_NOOP_THRESHOLD:
-        return {"ok": True, "settled": True, "freed_bytes": 0,
-                "devices": _devices_from_stats(await client.system_stats())}
-
-    devices: list[dict] = []
-    settled = False
-    for _ in range(_FREE_POLL_ROUNDS):  # 默认 12 × 0.5s = 6s 上限
-        await asyncio.sleep(_FREE_POLL_INTERVAL)
-        devices = _devices_from_stats(await client.system_stats())
-        # 归还 >1GB 才算落定 —— 显存读数本身有百 MB 级抖动(同卡其它进程)。
-        if before - _used_of(devices) > 1_000_000_000:
-            settled = True
-            break
-    return {"ok": True, "settled": settled, "freed_bytes": max(0, before - _used_of(devices)),
-            "devices": devices}
 
 
 @health_router.get("/loras", dependencies=[Depends(require_admin)])

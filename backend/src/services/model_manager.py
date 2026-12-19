@@ -682,79 +682,104 @@ class ModelManager:
                 self._models[model_id].touch()
                 return
 
-            # 放置决策的**唯一入口**(2026-09-03 审查 #13/#24):显式 gpus/gpu 是硬约束,
-            # 没有显式放置才自动选组/选卡。适配器只执行这里的结论,不自行换卡。
-            pl = self._resolve_placement(model_id, spec)
-            gpu_indices, gpu_index = list(pl.gpu_indices), pl.gpu_index
-            detect_after_load = pl.detect_after_load
-            reserved_gpu, reserved_mb = pl.reserved_single
-            reserved_group = pl.reserved_group
+            # GPU 1 让位(spec 2026-12-18 gpu1-yield):落到 ComfyUI 那张卡且不够时,先拿渲染锁、
+            # 等渲染结束、请 ComfyUI 释放、卸闲着的引擎模型,再在锁内放置 + 加载。锁顺序:
+            # 模型锁(这里)→ 渲染锁(room_for_load)→ 全局加载锁(_place_and_load)。
+            # 只看显式放置:自动选卡的模型落哪张卡要到 _resolve_placement 才知道。
+            from src.gpu.topology import resolve_gpus  # noqa: PLC0415
+            from src.services import gpu_yield  # noqa: PLC0415
 
-            device = f"cuda:{gpu_index}" if gpu_index >= 0 else "cpu"
-            # round3 #2:记录本次实际落卡,供 get_or_load 在 OOM 时精确驱逐这些卡
-            # (detect_after_load 的外部服务 gpu_index 是占位 0,记了也无害)。
-            # 记**整组**:TP 模型 OOM 可能发生在任一张卡上,只记主卡会漏掉副卡。
-            if gpu_indices:
-                self._last_attempt_gpus[model_id] = list(gpu_indices)
-            elif gpu_index >= 0:
-                self._last_attempt_gpus[model_id] = [gpu_index]
+            cards = resolve_gpus(spec)
+            need = 0.0
+            if cards and self.coordinate_with_comfy and gpu_yield.comfy_card() in cards:
+                try:
+                    # needed_gb 可能跑 nvidia-smi(vLLM 系)→ 丢线程池,别卡事件循环。
+                    need = await asyncio.to_thread(self.needed_gb, model_id, spec, cards)
+                except Exception:  # noqa: BLE001 — 量不出来 = 不介入,照旧加载
+                    logger.exception("估算 %r 要多少显存失败,跳过 GPU 让位", model_id)
+            async with gpu_yield.room_for_load(self, model_id, need, cards):
+                await self._place_and_load(model_id, spec, adapter_factory)
 
-            # Build adapter + load:统一 try/finally 保证在途预留一定释放。
-            # 审查发现的真 bug:adapter 构建在 load 锁之前,若它抛异常,原来放在
-            # 锁内 finally 的释放会被跳过 → _pending[gpu] 幻影预留泄漏,那张卡永远
-            # 少 spec.vram_mb 可用。释放挪到覆盖「构建 + load」的外层 finally,并删掉
-            # 锁内那份避免双重释放(会把 _pending 扣穿)。
-            try:
-                if adapter_factory is not None:
-                    adapter = adapter_factory(spec)
-                else:
-                    adapter = self._instantiate_adapter(
-                        spec, gpu_group=gpu_indices if len(gpu_indices) > 1 else None)
+    async def _place_and_load(
+        self,
+        model_id: str,
+        spec: ModelSpec,
+        adapter_factory: Callable[[ModelSpec], InferenceAdapter] | None,
+    ) -> None:
+        """load_model 的本体:放置 → 构建适配器 → adapter.load → 登记。调用方已拿模型锁。"""
+        # 放置决策的**唯一入口**(2026-09-03 审查 #13/#24):显式 gpus/gpu 是硬约束,
+        # 没有显式放置才自动选组/选卡。适配器只执行这里的结论,不自行换卡。
+        pl = self._resolve_placement(model_id, spec)
+        gpu_indices, gpu_index = list(pl.gpu_indices), pl.gpu_index
+        detect_after_load = pl.detect_after_load
+        reserved_gpu, reserved_mb = pl.reserved_single
+        reserved_group = pl.reserved_group
 
-                # 全局串行门:一次只加载一个模型。选卡已由 allocator 在途预留保证并发
-                # 安全,这里串行化真正的 adapter.load(),避免多个 vLLM 同一瞬间在同卡
-                # (或跨卡)做 CUDA init → engine core init 竞争 / 相关联功率尖峰
-                # (2026-07-06 生产事故:35B + embedding 同时上 PRO6000,embedding 起不来)。
-                async with self._global_load_lock:
-                    await adapter.load(device)
-            finally:
-                # 权重已落卡(或构建/load 失败)→ 释放在途预留;nvidia-smi 之后能反映真实占用。
-                if reserved_gpu >= 0:
-                    self._allocator.release_reservation(reserved_gpu, reserved_mb)
-                if reserved_group is not None:
-                    self._allocator.release_gpus(*reserved_group)
+        device = f"cuda:{gpu_index}" if gpu_index >= 0 else "cpu"
+        # round3 #2:记录本次实际落卡,供 get_or_load 在 OOM 时精确驱逐这些卡
+        # (detect_after_load 的外部服务 gpu_index 是占位 0,记了也无害)。
+        # 记**整组**:TP 模型 OOM 可能发生在任一张卡上,只记主卡会漏掉副卡。
+        if gpu_indices:
+            self._last_attempt_gpus[model_id] = list(gpu_indices)
+        elif gpu_index >= 0:
+            self._last_attempt_gpus[model_id] = [gpu_index]
 
-            # 落卡回填(审查 #10):适配器把最终钉进 CUDA_VISIBLE_DEVICES 的卡记在
-            # `adapter.gpu_indices`。它是"真正占了哪些卡"的第一手来源 —— 比 nvidia-smi
-            # 探测便宜,也比 manager 的预期更准(适配器可能按 tp 收窄了组)。
-            adapter_cards = [int(i) for i in (getattr(adapter, "gpu_indices", None) or [])]
-            if adapter_cards and adapter_cards != gpu_indices:
-                logger.info("模型 %r 实际落卡 %s(manager 预期 %s)—— 以适配器为准",
-                            model_id, adapter_cards, gpu_indices or "自动")
-                gpu_indices = adapter_cards
-                gpu_index = adapter_cards[0]
-                self._last_attempt_gpus[model_id] = list(adapter_cards)
-            elif detect_after_load:
-                # 适配器没报(外部实例/重连)→ 退回 nvidia-smi 探测。
-                # _detect_vllm_gpus_for_adapter 内含 subprocess(同步阻塞)→ 丢线程池,
-                # 别在 load 后卡事件循环(性能二轮 P2-C)。
-                gpu_indices = await asyncio.to_thread(
-                    self._detect_vllm_gpus_for_adapter, adapter
-                ) or [0]
-                gpu_index = gpu_indices[0] if gpu_indices else 0
+        # Build adapter + load:统一 try/finally 保证在途预留一定释放。
+        # 审查发现的真 bug:adapter 构建在 load 锁之前,若它抛异常,原来放在
+        # 锁内 finally 的释放会被跳过 → _pending[gpu] 幻影预留泄漏,那张卡永远
+        # 少 spec.vram_mb 可用。释放挪到覆盖「构建 + load」的外层 finally,并删掉
+        # 锁内那份避免双重释放(会把 _pending 扣穿)。
+        try:
+            if adapter_factory is not None:
+                adapter = adapter_factory(spec)
+            else:
+                adapter = self._instantiate_adapter(
+                    spec, gpu_group=gpu_indices if len(gpu_indices) > 1 else None)
 
-            self._models[model_id] = LoadedModel(
-                spec=spec,
-                adapter=adapter,
-                gpu_index=gpu_index,
-                gpu_indices=gpu_indices,
-            )
-            self._references.setdefault(model_id, set())
-            # Clear prior failure record on successful load; lets admin
-            # retry by re-calling load_model after fixing the underlying issue.
-            self._load_failures.pop(model_id, None)
-            self._yields.pop(model_id, None)
-            logger.info("Loaded model %r on %s", model_id, device)
+            # 全局串行门:一次只加载一个模型。选卡已由 allocator 在途预留保证并发
+            # 安全,这里串行化真正的 adapter.load(),避免多个 vLLM 同一瞬间在同卡
+            # (或跨卡)做 CUDA init → engine core init 竞争 / 相关联功率尖峰
+            # (2026-07-06 生产事故:35B + embedding 同时上 PRO6000,embedding 起不来)。
+            async with self._global_load_lock:
+                await adapter.load(device)
+        finally:
+            # 权重已落卡(或构建/load 失败)→ 释放在途预留;nvidia-smi 之后能反映真实占用。
+            if reserved_gpu >= 0:
+                self._allocator.release_reservation(reserved_gpu, reserved_mb)
+            if reserved_group is not None:
+                self._allocator.release_gpus(*reserved_group)
+
+        # 落卡回填(审查 #10):适配器把最终钉进 CUDA_VISIBLE_DEVICES 的卡记在
+        # `adapter.gpu_indices`。它是"真正占了哪些卡"的第一手来源 —— 比 nvidia-smi
+        # 探测便宜,也比 manager 的预期更准(适配器可能按 tp 收窄了组)。
+        adapter_cards = [int(i) for i in (getattr(adapter, "gpu_indices", None) or [])]
+        if adapter_cards and adapter_cards != gpu_indices:
+            logger.info("模型 %r 实际落卡 %s(manager 预期 %s)—— 以适配器为准",
+                        model_id, adapter_cards, gpu_indices or "自动")
+            gpu_indices = adapter_cards
+            gpu_index = adapter_cards[0]
+            self._last_attempt_gpus[model_id] = list(adapter_cards)
+        elif detect_after_load:
+            # 适配器没报(外部实例/重连)→ 退回 nvidia-smi 探测。
+            # _detect_vllm_gpus_for_adapter 内含 subprocess(同步阻塞)→ 丢线程池,
+            # 别在 load 后卡事件循环(性能二轮 P2-C)。
+            gpu_indices = await asyncio.to_thread(
+                self._detect_vllm_gpus_for_adapter, adapter
+            ) or [0]
+            gpu_index = gpu_indices[0] if gpu_indices else 0
+
+        self._models[model_id] = LoadedModel(
+            spec=spec,
+            adapter=adapter,
+            gpu_index=gpu_index,
+            gpu_indices=gpu_indices,
+        )
+        self._references.setdefault(model_id, set())
+        # Clear prior failure record on successful load; lets admin
+        # retry by re-calling load_model after fixing the underlying issue.
+        self._load_failures.pop(model_id, None)
+        self._yields.pop(model_id, None)
+        logger.info("Loaded model %r on %s", model_id, device)
 
     def _model_id_for_adapter(self, adapter: InferenceAdapter) -> str | None:
         """given adapter instance → its model_id(_models 里反查,n 很小)。"""
