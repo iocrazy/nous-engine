@@ -163,6 +163,19 @@ class ModelManager:
     def _lock_for(self, model_id: str) -> asyncio.Lock:
         return self._locks.setdefault(model_id, asyncio.Lock())
 
+    @staticmethod
+    def _lock_busy(lock: asyncio.Lock) -> bool:
+        """「只试一次拿锁」的判据:锁被占**或有人排队**都算占着(yield_model、从加载路径杀休眠模型、
+        check_idle_models 共用)。锁空着且无人排队时 acquire 不挂起。
+
+        只看 locked() 不够:release() 后同一拍 locked() 已 False,但被唤醒的排队者还没跑,
+        此时 acquire 会排到它后面等(它可能是拿到锁就去等渲染锁 / 卡锁的 load_model → 死锁)。
+        `_waiters` 是 CPython(3.13)asyncio.Lock 的内部字段,不是公开 API:升级 Python 若改了它,
+        getattr 退回空元组、这条检查失效 —— test_yield_refuses_when_someone_is_queued_for_the_lock
+        兜底,会立刻变红。"""
+        return lock.locked() or any(
+            not w.cancelled() for w in (getattr(lock, "_waiters", None) or ()))
+
     # ------------------------------------------------------------------
     # 放置决策(2026-09-03 审查):**只在这里**
     # ------------------------------------------------------------------
@@ -770,7 +783,7 @@ class ModelManager:
             # 让位时休眠的模型也走同一个 room_for_load(排队、等渲染、腾地方):唤醒要把权重搬回显存,
             # 和冷启动一样是放置变化。唤醒不了(进程死了 / 唤醒失败)就杀掉旧进程,在块内照旧冷启动。
             async with gpu_yield.room_for_load(self, model_id, need, cards):
-                if model_id in self._parked and await self._wake_parked(model_id):
+                if model_id in self._parked and await self._wake_parked(model_id, spec):
                     return
                 await self._place_and_load(model_id, spec, adapter_factory)
 
@@ -1034,7 +1047,7 @@ class ModelManager:
                     model_id, time.monotonic() - start, adapter.sleep_ram_gb)
         return True
 
-    async def _wake_parked(self, model_id: str) -> bool:
+    async def _wake_parked(self, model_id: str, spec: ModelSpec) -> bool:
         """load_model 在 room_for_load 块内调(已拿模型锁)。唤醒成功 → 挪回 `_models`,True。
         进程已死 / 唤醒失败 → 杀掉旧进程、删掉记录,False(调用方接着冷启动,绝不让新旧两份同时
         占卡)。唤醒中被取消 → 杀掉、删掉,再抛 CancelledError。"""
@@ -1056,7 +1069,8 @@ class ModelManager:
             return False
         self._forget_parked(model_id, rec)
         self._models[model_id] = LoadedModel(
-            spec=rec.spec, adapter=rec.adapter, gpu_index=rec.gpu_index,
+            # 用 load_model 这次拿到的当前 spec:休眠期间改的常驻 / TTL 不能丢。
+            spec=spec, adapter=rec.adapter, gpu_index=rec.gpu_index,
             gpu_indices=list(rec.gpu_indices))
         self._references.setdefault(model_id, set())
         self._load_failures.pop(model_id, None)
@@ -1088,31 +1102,45 @@ class ModelManager:
         async with self._lock_for(model_id):
             return await self._discard_parked_holding_lock(model_id)
 
-    async def discard_parked_on(self, card: int) -> list[str]:
-        """杀掉落在 `card` 上的所有休眠模型,返回它们的 id。"""
+    async def _try_discard_parked(self, model_id: str) -> bool:
+        """模型锁**只试一次**的 discard_parked:锁被占或有人排队(它正在被加载 / 唤醒)→ 不等,False。"""
+        lock = self._lock_for(model_id)
+        if self._lock_busy(lock):
+            return False
+        await lock.acquire()
+        try:
+            return await self._discard_parked_holding_lock(model_id)
+        finally:
+            lock.release()
+
+    async def discard_parked_on(self, card: int, *, exclude: str | None = None) -> list[str]:
+        """杀掉落在 `card` 上的休眠模型(`exclude` 除外),返回杀掉的 id。
+
+        给加载路径(room_for_load,已拿着别的模型锁 + 卡锁)用,所以模型锁**只试一次**:
+        被占的跳过。等它会和「拿着自己的模型锁、在等卡锁」的另一个加载互相等死。"""
         killed: list[str] = []
         for mid, rec in list(self._parked.items()):
-            if card in rec.cards() and await self.discard_parked(mid):
+            if mid == exclude or card not in rec.cards():
+                continue
+            if await self._try_discard_parked(mid):
                 killed.append(mid)
         return killed
 
     async def _check_parked(self) -> None:
         """check_idle_models 的休眠部分:到期的、进程死了的杀掉;整机可用内存低于下限时
-        从最早休眠的开始杀,每杀一个重量一次。模型锁被占的(正在唤醒)跳过。"""
+        从最早休眠的开始杀,每杀一个重量一次。模型锁被占或有人排队的(正在加载 / 唤醒)跳过,不等。"""
         from src.services import gpu_yield  # noqa: PLC0415
 
         limit = gpu_yield.park_seconds()
         now = time.monotonic()
         for mid, rec in list(self._parked.items()):
-            if self._lock_for(mid).locked():
-                continue
             if limit <= 0 or now - rec.parked_at > limit:
                 logger.info("休眠到期,杀掉 %s", mid)
             elif not self._parked_alive(rec):
                 logger.warning("休眠的 %s 进程已经没了,清掉记录", mid)
             else:
                 continue
-            await self.discard_parked(mid)
+            await self._try_discard_parked(mid)
 
         floor = gpu_yield.park_min_free_ram_gb()
         for mid, rec in sorted(self._parked.items(), key=lambda kv: kv[1].parked_at):
@@ -1122,10 +1150,10 @@ class ModelManager:
                 return
             if free_gb >= floor:
                 return
-            if self._lock_for(mid).locked():
+            if self._lock_busy(self._lock_for(mid)):
                 continue
             logger.warning("可用内存 %.1fG 低于 %.1fG,杀掉最早休眠的 %s", free_gb, floor, mid)
-            await self.discard_parked(mid)
+            await self._try_discard_parked(mid)
 
     def set_model_resident(self, model_id: str, resident: bool) -> bool:
         """切模型的常驻位 —— resident=True → evict_lru/unload(非 force)
@@ -1422,13 +1450,7 @@ class ModelManager:
         不闲 → False;否则非 force 卸载,成功则记让位说明、写 info 日志、通知状态变化。
         """
         lock = self._lock_for(model_id)
-        # 只看 locked() 不够:release() 后同一拍 locked() 已 False,但被唤醒的排队者还没跑,
-        # 此时 acquire 会排到它后面等(它可能是拿到锁就去等渲染锁的 load_model → 死锁)。
-        # 有人排队也算占着。锁空着且无人排队时 acquire 不挂起,即「只试一次」。
-        # `_waiters` 是 CPython(3.13)asyncio.Lock 的内部字段,不是公开 API:升级 Python 若改了它,
-        # getattr 退回空元组、这条检查失效 —— test_yield_refuses_when_someone_is_queued_for_the_lock
-        # 兜底,会立刻变红。
-        if lock.locked() or any(not w.cancelled() for w in (getattr(lock, "_waiters", None) or ())):
+        if self._lock_busy(lock):
             return False
         await lock.acquire()
         try:

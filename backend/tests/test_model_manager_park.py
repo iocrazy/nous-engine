@@ -355,3 +355,71 @@ async def test_parked_process_keeps_its_pid_mapping(mm, ram):
     adapter, _ = await _parked(mm)
     adapter.pid = 4242
     assert mm.get_pid_map() == {4242: "v"}
+
+
+# ---- 从加载路径 / 巡检杀休眠模型时绝不等模型锁(fix round 1)----
+
+
+@pytest.mark.asyncio
+async def test_discard_parked_on_skips_locked(mm, ram):
+    """room_for_load 拿着别的模型锁 + 卡锁来杀休眠模型:被占的跳过,不等(否则与「拿着自己的
+    模型锁、在等卡锁」的加载互相等死)。"""
+    calls: list[str] = []
+    await _parked(mm, "busy", calls)
+    await _parked(mm, "free", calls)
+    async with mm._lock_for("busy"):
+        killed = await asyncio.wait_for(mm.discard_parked_on(1), 1)
+    assert killed == ["free"]
+    assert mm.parked_model_ids() == ["busy"]
+    assert "busy.unload" not in calls
+
+
+@pytest.mark.asyncio
+async def test_discard_parked_on_skips_a_queued_lock(mm, ram):
+    """锁刚放开、排队者还没跑:也算占着,不排到它后面。"""
+    calls: list[str] = []
+    await _parked(mm, "v", calls)
+    lock = mm._lock_for("v")
+    await lock.acquire()
+    waiter = asyncio.create_task(lock.acquire())
+    await asyncio.sleep(0)
+    lock.release()
+    try:
+        assert await asyncio.wait_for(mm.discard_parked_on(1), 1) == []
+        assert mm.is_parked("v")
+    finally:
+        await waiter
+        lock.release()
+
+
+@pytest.mark.asyncio
+async def test_discard_parked_on_excludes_loading_model(mm, ram):
+    calls: list[str] = []
+    await _parked(mm, "loading", calls)
+    await _parked(mm, "other", calls)
+    assert await mm.discard_parked_on(1, exclude="loading") == ["other"]
+    assert mm.parked_model_ids() == ["loading"]
+
+
+@pytest.mark.asyncio
+async def test_check_parked_skips_a_model_being_woken(mm, ram, monkeypatch):
+    calls: list[str] = []
+    adapter, _ = await _parked(mm, "v", calls)
+    adapter.alive = False
+    mm._parked["v"].parked_at = time.monotonic() - 99999
+    ram["gb"] = 1.0
+    async with mm._lock_for("v"):
+        await asyncio.wait_for(mm.check_idle_models(), 1)
+    assert mm.is_parked("v")
+    assert "v.unload" not in calls
+
+
+@pytest.mark.asyncio
+async def test_wake_uses_the_current_registry_spec(mm, ram, monkeypatch):
+    """休眠期间改了常驻 / TTL(registry 里换了 spec):唤醒后的条目带新 spec。"""
+    _adapter, calls = await _parked(mm)
+    new_spec = mm._registry._specs["v"].model_copy(update={"resident": True, "ttl_seconds": 7})
+    mm._registry._specs["v"] = new_spec
+    _record_room_for_load(monkeypatch)
+    await mm.load_model("v", adapter_factory=_factory(calls))
+    assert mm._models["v"].spec is new_spec
