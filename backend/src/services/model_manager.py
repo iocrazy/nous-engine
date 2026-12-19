@@ -239,7 +239,21 @@ class ModelManager:
             )
 
         if spec.vram_mb > 0:
-            gpu_index = self._allocator.get_best_gpu(spec.vram_mb)
+            # 自动选卡不选和 ComfyUI 共用的那张:那张卡上的加载要排队、要请 ComfyUI 让位(gpu_yield
+            # 只看显式放置),没钉卡的模型落上去就绕过了这些。要放那张卡,显式写 gpu。
+            comfy = self._comfy_card_to_skip()
+            if comfy is None:
+                gpu_index = self._allocator.get_best_gpu(spec.vram_mb)
+            else:
+                gpu_index = self._allocator.get_best_gpu(spec.vram_mb, exclude=[comfy])
+                if gpu_index < 0 and self._allocator.get_best_gpu(
+                        spec.vram_mb, reserve=False) == comfy:
+                    raise ModelLoadError(
+                        model_id,
+                        f"别的卡都放不下(要 {spec.vram_mb / 1024:.1f}G);自动选卡不会选和 ComfyUI "
+                        f"共用的 GPU {comfy}。要放那张卡,在模型配置里显式写 gpu: {comfy}"
+                        f"(会与 ComfyUI 互相让位)",
+                    )
             # C1:选中卡上已原子登记 spec.vram_mb 的在途预留,必须在 load 完成/失败后释放。
             reserved_single = (gpu_index, spec.vram_mb) if gpu_index >= 0 else (-1, 0)
             return _Placement(
@@ -250,6 +264,14 @@ class ModelManager:
         # External service (e.g. vLLM) — detect GPUs AFTER the process has actually
         # claimed them (pre-load nvidia-smi returns nothing).
         return _Placement(detect_after_load=True)
+
+    def _comfy_card_to_skip(self) -> int | None:
+        """主进程(coordinate_with_comfy)里自动选卡要跳过的卡:和 ComfyUI 共用的那张;否则 None。"""
+        if not self.coordinate_with_comfy:
+            return None
+        from src.services.gpu_yield import comfy_card  # noqa: PLC0415
+
+        return comfy_card()
 
     def _needs_more_than_one_card(self, size_gb: float) -> bool:
         """没有任何一张卡装得下(按实时空闲 × 0.85 的余量算)。体积未知 → False。"""

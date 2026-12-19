@@ -54,6 +54,16 @@ SETTLE_DELTA_GB = 0.5
 _card_locks: dict[int, asyncio.Lock] = {}
 
 
+def public_busy_message(kind: str | None, then: str = "稍后重试") -> str:
+    """GpuBusyError 给 API key 调用方看的说法:只说是哪一类,不点名卡上别的模型、不报显存数字
+    (完整原因只给管理员与日志)。`kind` 见 GpuBusyError;`then` 是给调用方的下一步。"""
+    card = comfy_card()
+    gpu = f"GPU {card}" if card is not None else "GPU"
+    if kind == "timeout":
+        return f"等 {gpu} 上的加载或渲染超时,{then}"
+    return f"{gpu} 被其他任务占满,{then}"
+
+
 def comfy_card() -> int | None:
     """和 ComfyUI 共用的那张卡(引擎索引)。`NOUS_COMFY_GPU`,默认 "1";空字符串 = 关闭让位。"""
     raw = os.getenv("NOUS_COMFY_GPU", "1").strip()

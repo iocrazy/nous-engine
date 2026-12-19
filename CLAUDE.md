@@ -140,7 +140,7 @@ The UI route `/api-keys` is the React Router path users see; the backend endpoin
   以下 TP 相关代码路径原样保留,只是现在走不到,除非将来买入同型号第二张卡。
 - **GPU 1 双向让位**(2026-12-18,spec `docs/superpowers/specs/2026-12-18-gpu1-yield-design.md`,
   唯一实现 `services/gpu_yield.py`):要显存的一方让**闲着**的一方卸载,在跑的绝不打断。
-  加载方向(`load_model` → `room_for_load`,只管显式钉到这张卡的模型;自动选卡落到这张卡的不排队、不让位):
+  加载方向(`load_model` → `room_for_load`,只管显式钉到这张卡的模型;主进程的自动选卡**不选**这张卡,别的卡放不下就报错让人显式写 `gpu`):
   先拿**卡锁**(同卡加载一个接一个,量显存在拿到之后)→ 不够时拿渲染锁 → 等 ComfyUI 队列空(等卡锁与等渲染
   共用 `NOUS_GPU_YIELD_WAIT_SECONDS` 一个截止,默认 600,≤0 = 不等、忙就立刻失败)→ 重量,仍不够时先算「总量 −
   让不了的引擎模型(不闲着的,含 `unload_frees_gpu=False`)」,这都放不下就直接失败、不请 ComfyUI 释放(只会冷掉它的

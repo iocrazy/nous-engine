@@ -167,3 +167,11 @@ def test_reserve_false_does_not_occupy():
     alloc.get_best_gpu(required_vram_mb=15000, reserve=False)  # 探测,不占坑
     # 没占坑 → gpu1 仍是 20000 free,下次仍落 gpu1
     assert alloc.get_best_gpu(required_vram_mb=15000, reserve=False) == 1
+
+
+def test_excluded_cards_are_never_picked():
+    """排除的卡(主进程里 = 和 ComfyUI 共用的卡)不参与自动选卡,也不在上面登记在途预留。"""
+    alloc = GPUAllocator(poll_fn=_fake_stats)
+    assert alloc.get_best_gpu(required_vram_mb=4000, exclude=[1]) == 0
+    assert alloc.get_best_gpu(required_vram_mb=12000, exclude=[1]) == -1
+    assert 1 not in alloc._pending

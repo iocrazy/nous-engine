@@ -380,13 +380,9 @@ async def warmup_service(
             if key is None:
                 message = state.get("detail") or "GPU 忙,这次没有加载"
             else:
-                from src.services.gpu_yield import comfy_card  # noqa: PLC0415
+                from src.services.gpu_yield import public_busy_message  # noqa: PLC0415
 
-                card = comfy_card()
-                gpu = f"GPU {card}" if card is not None else "GPU"
-                message = (f"等 {gpu} 上的加载或渲染超时,稍后重新唤醒"
-                           if state.get("busy_kind") == "timeout"
-                           else f"{gpu} 被其他任务占满,稍后重新唤醒")
+                message = public_busy_message(state.get("busy_kind"), "稍后重新唤醒")
             raise ServiceUnavailableError(
                 message,
                 code="gpu_busy",

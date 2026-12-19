@@ -8,10 +8,14 @@ synthesize() in asyncio.to_thread and returns a unified InferenceResult.
 from __future__ import annotations
 
 import base64
+import logging
 import uuid
 
 from src.services.inference.base import AudioRequest
+from src.errors import GpuBusyError
 from src.services.nodes.registry import register
+
+logger = logging.getLogger(__name__)
 
 
 @register("ref_audio")
@@ -39,7 +43,14 @@ class TTSEngineNode:
             raise we.ExecutionError("ModelManager 未初始化")
 
         manager = we._model_manager
-        adapter = await manager.get_loaded_adapter(engine_name)
+        try:
+            adapter = await manager.get_loaded_adapter(engine_name)
+        except GpuBusyError as e:
+            # 任务错误会经 /v1/predictions 交给 API key 调用方:只报是哪一类,完整原因进日志。
+            logger.warning("TTS 节点加载 %r 时卡忙:%s", engine_name, e)
+            from src.services.gpu_yield import public_busy_message  # noqa: PLC0415
+
+            raise we.ExecutionError(public_busy_message(e.kind)) from e
 
         req = AudioRequest(
             request_id=str(uuid.uuid4()),
