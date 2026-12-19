@@ -295,3 +295,51 @@ async def test_preflight_allows_idle_cuda_overhead_only(tmp_path, monkeypatch, f
     assert status["can_queue"]
     assert status["ready"] is ready
     assert status["gpu_busy"] is not ready
+
+
+async def _busy_then(config, monkeypatch, *, freed: bool):
+    idle = {"ready": True, "can_queue": True, "gpu_busy": False, "gpu": {"uuid": config.gpu},
+            "model_path": str(config.models)}
+    busy = {**idle, "ready": False, "gpu_busy": True}
+    check = AsyncMock(side_effect=[busy, idle] if freed else [busy] * 50)
+    monkeypatch.setattr(studio, "preflight", check)
+    ask = AsyncMock(return_value=freed)
+    monkeypatch.setattr(studio.training_gpu, "ask_comfy_to_free", ask)
+    return check, ask
+
+
+@pytest.mark.asyncio
+async def test_training_starts_after_idle_comfy_frees_the_card(db_client, db_session, tmp_path, monkeypatch):
+    config = setup_trainer(tmp_path, monkeypatch)
+    monkeypatch.setattr(studio, "get_session_factory", lambda: async_sessionmaker(db_session.bind, expire_on_commit=False))
+    dataset_id, sample_id = await create_sample(db_client)
+    run = (await db_client.post("/api/v1/training/runs", json={
+        "name": "让位", "dataset_id": dataset_id, "sample_ids": [sample_id], "epochs": 1,
+    })).json()
+    check, ask = await _busy_then(config, monkeypatch, freed=True)
+    job = await run_worker(db_client, config, run["id"])
+    assert job["status"] == "completed"
+    ask.assert_awaited_with(config.gpu)
+    assert check.await_count == 2  # 释放后再量一次
+
+
+@pytest.mark.asyncio
+async def test_training_stays_queued_when_the_card_cannot_be_freed(db_client, db_session, tmp_path, monkeypatch):
+    config = setup_trainer(tmp_path, monkeypatch)
+    monkeypatch.setattr(studio, "get_session_factory", lambda: async_sessionmaker(db_session.bind, expire_on_commit=False))
+    dataset_id, sample_id = await create_sample(db_client)
+    run = (await db_client.post("/api/v1/training/runs", json={
+        "name": "排队", "dataset_id": dataset_id, "sample_ids": [sample_id], "epochs": 1,
+    })).json()
+    _, ask = await _busy_then(config, monkeypatch, freed=False)
+    worker = asyncio.create_task(studio.training_worker(config))
+    try:
+        async with asyncio.timeout(10):
+            while not ask.await_count:
+                await asyncio.sleep(0.1)
+        await asyncio.sleep(0.3)
+    finally:
+        worker.cancel()
+        with suppress(asyncio.CancelledError):
+            await worker
+    assert (await db_client.get(f"/api/v1/training/runs/{run['id']}")).json()["status"] == "queued"
