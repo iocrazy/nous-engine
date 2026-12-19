@@ -1003,25 +1003,30 @@ class ModelManager:
         except Exception:  # noqa: BLE001 — 问不出来当它死了:杀掉比唤醒一个不明状态的进程稳
             return False
 
-    async def _try_park(self, model_id: str, entry: LoadedModel) -> bool:
-        """让位时尝试休眠代替杀进程;调用方已拿模型锁且确认闲着。成功 → 条目从 `_models` 挪到
-        `_parked`,True。不能休眠(适配器不支持 / 关了 / 内存不够)或休眠失败 → False,调用方照旧杀。
+    async def _try_park(self, model_id: str, entry: LoadedModel) -> str | None:
+        """让位时尝试休眠代替杀进程;调用方已拿模型锁且确认闲着。
+
+        返回 "parked"(条目已挪到 `_parked`)/ "killed"(休眠失败,进程已杀、条目已摘)/
+        None(没试:适配器不支持 / 关了 / 内存不够,条目还在 `_models`,调用方照旧卸载)。
+        开始休眠**之前**就把条目摘出 `_models`:数据面 get_adapter、`/v1/models` 不会把请求发给
+        一个正在睡下去的 vLLM。休眠失败不放回(状态不明),照旧杀。
         休眠中被取消 → 杀掉进程、两边都不留,再抛 CancelledError。"""
         from src.services import gpu_yield  # noqa: PLC0415
 
         adapter = entry.adapter
         if not adapter.supports_sleep or gpu_yield.park_seconds() <= 0:
-            return False
+            return None
         try:
             free_gb = self._available_ram_gb()
         except Exception:  # noqa: BLE001 — 量不到内存就不冒险休眠
             logger.warning("读不到可用内存,让位时不休眠 %r,照旧杀进程", model_id)
-            return False
+            return None
         need_gb = adapter.sleep_ram_gb + gpu_yield.park_min_free_ram_gb()
         if free_gb < need_gb:
             logger.info("让位时不休眠 %r:可用内存 %.1fG < 备份 %.1fG + 留 %.1fG,照旧杀进程",
                         model_id, free_gb, adapter.sleep_ram_gb, need_gb - adapter.sleep_ram_gb)
-            return False
+            return None
+        self._forget_loaded(model_id, entry)
         start = time.monotonic()
         try:
             await adapter.sleep()  # type: ignore[attr-defined]
@@ -1029,23 +1034,23 @@ class ModelManager:
             # 睡到一半的进程状态不明:杀掉、两边都不留(_parked 里本来就没有它)。
             logger.warning("休眠 %r 时被取消,杀掉进程", model_id)
             try:
-                await self._kill_adapter(model_id, adapter,
-                                         lambda: self._forget_loaded(model_id, entry))
+                await self._kill_adapter(model_id, adapter, lambda: None)
             except Exception:  # noqa: BLE001 — 线程的异常不能顶替 CancelledError
                 logger.exception("杀掉休眠到一半的 %r 时出错", model_id)
-            finally:
-                self._forget_loaded(model_id, entry)
             raise
         except Exception as exc:  # noqa: BLE001 — 休眠失败照旧杀进程
             logger.warning("休眠 %r 失败,照旧杀进程:%s", model_id, exc)
-            return False
-        self._forget_loaded(model_id, entry)
+            try:
+                await self._kill_adapter(model_id, adapter, lambda: None)
+            except Exception:  # noqa: BLE001 — 条目已摘,进程状态不可信,只记日志
+                logger.exception("杀掉休眠失败的 %r 时出错", model_id)
+            return "killed"
         self._parked[model_id] = ParkedModel(
             spec=entry.spec, adapter=adapter, gpu_index=entry.gpu_index,
             gpu_indices=list(entry.gpu_indices))
         logger.info("让位休眠模型 %r 用时 %.1fs(权重约 %.1fG 进内存)",
                     model_id, time.monotonic() - start, adapter.sleep_ram_gb)
-        return True
+        return "parked"
 
     async def _wake_parked(self, model_id: str, spec: ModelSpec) -> bool:
         """load_model 在 room_for_load 块内调(已拿模型锁)。唤醒成功 → 挪回 `_models`,True。
@@ -1098,7 +1103,10 @@ class ModelManager:
         return True
 
     async def discard_parked(self, model_id: str) -> bool:
-        """杀掉一个休眠的模型(拿模型锁);True = 确实杀了一个。"""
+        """杀掉一个休眠的模型(拿模型锁);True = 确实杀了一个。不在休眠里的直接 False、不拿锁 ——
+        PATCH 路由与关闭不必等一个正在加载的模型的锁;拿到锁后再查一次。"""
+        if model_id not in self._parked:
+            return False
         async with self._lock_for(model_id):
             return await self._discard_parked_holding_lock(model_id)
 
@@ -1458,8 +1466,9 @@ class ModelManager:
             if entry is None or not await self._is_idle(model_id, entry, lock_held=True):
                 return False
             # 能休眠的(spec 2026-12-19:yaml sleep_on_yield、内存够)先休眠;不行再照旧杀进程。
-            parked = await self._try_park(model_id, entry)
-            if not parked and not await self._unload_holding_lock(model_id, force=False):
+            outcome = await self._try_park(model_id, entry)
+            parked = outcome == "parked"
+            if outcome is None and not await self._unload_holding_lock(model_id, force=False):
                 return False
             self._yields[model_id] = (reason, time.time())
         finally:

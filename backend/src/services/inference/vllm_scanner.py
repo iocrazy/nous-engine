@@ -14,7 +14,10 @@ def scan_running_vllm() -> list[dict]:
     """Return ALL running vLLM instances with health status.
 
     Each entry: {"model_path": str, "port": int, "pid": int,
-                 "tensor_parallel_size": int, "healthy": bool}
+                 "tensor_parallel_size": int, "healthy": bool, "sleeping": bool}
+
+    ``sleeping`` = 健康且 ``GET /is_sleeping`` 明确回 ``{"is_sleeping": true}``(让位休眠中的
+    vLLM,spec 2026-12-19);404 / 出错 / 其它一律当没在睡。
 
     ``tensor_parallel_size > 1`` = 这个进程横跨多张卡(cmdline 里带
     ``--tensor-parallel-size``),不是「一个模型一张卡」。
@@ -75,11 +78,24 @@ def scan_running_vllm() -> list[dict]:
             pass
 
         c["healthy"] = healthy
+        c["sleeping"] = _is_sleeping(c["port"]) if healthy else False
         results.append(c)
         logger.info(
-            "Found vLLM: pid=%d, model=%s, port=%d, tp=%d, healthy=%s",
+            "Found vLLM: pid=%d, model=%s, port=%d, tp=%d, healthy=%s, sleeping=%s",
             c["pid"], c["model_path"], c["port"],
-            c.get("tensor_parallel_size", 1), healthy,
+            c.get("tensor_parallel_size", 1), healthy, c["sleeping"],
         )
 
     return results
+
+
+def _is_sleeping(port: int) -> bool:
+    """vLLM 是否在休眠(只有带 `VLLM_SERVER_DEV_MODE=1` 起的才有这个接口)。拿不准就 False。"""
+    try:
+        resp = httpx.get(f"http://localhost:{port}/is_sleeping", timeout=3, trust_env=False)
+        if resp.status_code != 200:
+            return False
+        body = resp.json()
+        return isinstance(body, dict) and body.get("is_sleeping") is True
+    except Exception:  # noqa: BLE001
+        return False

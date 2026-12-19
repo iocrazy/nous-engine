@@ -213,6 +213,41 @@ async def test_cancelled_sleep_kills_and_forgets(mm, ram):
     assert not mm._lock_for("v").locked()
 
 
+@pytest.mark.asyncio
+async def test_falling_asleep_model_is_not_served(mm, ram):
+    """休眠开始前就摘出 _models:睡下去的这几秒里数据面 get_adapter / is_loaded 看不到它。"""
+    calls: list[str] = []
+    adapter = _put(mm, "v", calls)
+    gate = asyncio.Event()
+
+    async def slow_sleep():
+        calls.append("v.sleep")
+        await gate.wait()
+
+    adapter.sleep = slow_sleep
+    task = asyncio.create_task(mm.yield_model("v", "r"))
+    await _until(lambda: "v.sleep" in calls)
+    assert mm.get_adapter("v") is None
+    assert not mm.is_loaded("v")
+    assert "v" not in mm.loaded_model_ids
+    gate.set()
+    assert await task is True
+    assert mm.is_parked("v")
+    assert "已休眠" in (mm.yield_note("v") or "")
+
+
+@pytest.mark.asyncio
+async def test_discard_parked_does_not_wait_for_a_loading_model(mm, ram):
+    """不在休眠里的模型锁被占(正在加载)→ discard_parked 立即 False,不等锁。"""
+    lock = mm._lock_for("loading")
+    await lock.acquire()
+    try:
+        async with asyncio.timeout(1):
+            assert await mm.discard_parked("loading") is False
+    finally:
+        lock.release()
+
+
 # ---- 加载:唤醒或冷启动 ----
 
 

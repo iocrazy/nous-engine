@@ -13,7 +13,7 @@ vLLM 有休眠模式(level 1:权重备份到 CPU 内存、KV cache 丢弃),可�
 |---|---|
 | 冷启动 | 69 秒,GPU 1 占 39.5 GiB(加 `--enable-sleep-mode` 后与平时一致) |
 | 休眠 level 1 | 第一次 13.3 秒(首次分配 pinned 内存),之后 1.9 秒;GPU 1 剩 3.3 GiB(CUDA 上下文等) |
-| 内存 | 24.4 GiB 权重备份到 CPU;进程 RSS 31.6 GiB;整机可用从 52 GiB 降到 25 GiB |
+| 内存 | 24.4 GiB 权重备份到 CPU;进程 RSS 31.6 GiB;整机可用从 52 GiB 降到 25 GiB —— 休眠时占内存约 27 GiB(实测可用内存降 27 GiB) |
 | 唤醒 | 2.0 秒,显存回到 39.0 GiB;同一请求(temperature 0)两轮输出与休眠前逐字一致 |
 | level 2 | 唤醒后输出全是 `!`(权重被丢弃且没重新加载)—— **不能用** |
 
@@ -34,7 +34,7 @@ vLLM 有休眠模式(level 1:权重备份到 CPU 内存、KV cache 丢弃),可�
 ## 规则
 
 - 只对 yaml `params.sleep_on_yield: true` 的模型(本次只有 WeMM-Video)启用,同时写
-  `params.sleep_ram_gb`(休眠时备份到内存的量,WeMM-Video 写 26)。启用时适配器加 `--enable-sleep-mode`、
+  `params.sleep_ram_gb`(休眠时占内存的量,WeMM-Video 实测可用内存降 27 GiB,写 28)。启用时适配器加 `--enable-sleep-mode`、
   子进程环境加 `VLLM_SERVER_DEV_MODE=1`。
 - **只有让位(`yield_model`)才休眠**;TTL 到期、手动卸载、强制卸载照旧杀进程。
 - 休眠前查内存:`psutil` 可用内存 ≥ `sleep_ram_gb` + `NOUS_GPU_PARK_MIN_FREE_RAM_GB`(默认 16)才休眠,
@@ -47,6 +47,9 @@ vLLM 有休眠模式(level 1:权重备份到 CPU 内存、KV cache 丢弃),可�
   另外:手动卸载(`unload_model`)、后端关闭、改该模型的启动参数 / 显存预算 / 落卡(三个 PATCH)都立即杀掉它
   —— 否则唤醒后用的还是旧参数。
 - `room_for_load` 让完闲着的模型仍不够时,再杀这张卡上休眠的进程(各占约 3.3 GiB)后重量一次。
+- GPU 显存守卫(`gpu_monitor.check_and_evict`)驱逐已加载的模型之前,先杀这张卡上休眠的进程,重量够了就不驱逐。
+- 休眠从开始睡就摘出 `_models`(睡下去的那几秒数据面也看不到它);休眠失败照旧杀,不放回。
+- 后端重启扫到 `GET /is_sleeping` 为 true 的 vLLM 孤儿不接管,收掉。
 - 引擎列表:休眠中的模型 `status` 仍是 `unloaded`,`status_detail` 为
   「已休眠:<让位原因> · HH:MM,再次加载约几秒」;被杀后回到原来的「<让位原因> · HH:MM」。
 

@@ -28,13 +28,13 @@ def _smi_int(s: str, default: int = 0) -> int:
         return default
 
 
-def poll_gpu_stats() -> list[dict]:
-    """Query nvidia-smi for current GPU memory usage."""
+def poll_gpu_stats(fresh: bool = False) -> list[dict]:
+    """Query nvidia-smi for current GPU memory usage(`fresh=True` 跳过 2 秒缓存)."""
     global _gpu_stats, _last_poll
 
     with _stats_lock:
         now = time.time()
-        if now - _last_poll < 2:  # Cache for 2 seconds
+        if not fresh and now - _last_poll < 2:  # Cache for 2 seconds
             return list(_gpu_stats)
 
         try:
@@ -106,6 +106,16 @@ async def check_and_evict(model_manager, reserved_gb: float = DEFAULT_RESERVED_G
                 "GPU %d low memory: %.1fGB free (threshold: %.1fGB). Evicting LRU...",
                 gpu["index"], free_gb, reserved_gb,
             )
+            # 先杀这张卡上让位休眠的进程(各占约 3.3 GiB 的 CUDA 上下文,对调用方本来就是未加载):
+            # 守卫只看 `_models`,不先清它们就会去强制卸载一个在用的模型。模型锁只试一次。
+            if await model_manager.discard_parked_on(gpu["index"]):
+                fresh = await asyncio.to_thread(poll_gpu_stats, True)
+                now_free = next((g["free_mb"] / 1024 for g in fresh
+                                 if g["index"] == gpu["index"]), 0.0)
+                if now_free >= reserved_gb:
+                    logger.info("GPU %d 低显存:杀掉休眠的模型后已剩 %.1fGB,不驱逐已加载的",
+                                gpu["index"], now_free)
+                    continue
             evicted = await model_manager.evict_lru(gpu_index=gpu["index"])
             if evicted:
                 logger.info("Auto-evicted model %s from GPU %d", evicted, gpu["index"])

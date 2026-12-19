@@ -183,5 +183,5 @@ async def test_wake_up_checks_state(tmp_path):
 def test_wemm_video_yaml_sleeps_on_yield():
     data = yaml.safe_load((CONFIGS / "models.d/wemm_video_35ba3b_nvfp4.yaml").read_text())
     assert data["params"]["sleep_on_yield"] is True
-    assert data["params"]["sleep_ram_gb"] == 26
+    assert data["params"]["sleep_ram_gb"] == 28
     assert data["params"]["vllm_args"]["host"] == "127.0.0.1"

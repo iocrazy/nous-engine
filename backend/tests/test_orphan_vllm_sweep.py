@@ -26,6 +26,41 @@ def test_healthy_orphan_without_spec_is_killed_not_left_running():
     assert _classify_orphan(healthy=True, matched_spec=False) == "kill_unmatched"
 
 
+def test_sleeping_orphan_is_killed_not_adopted():
+    """让位休眠中的 vLLM(上一个后端留下的)不接管:接管后数据面会把请求发给在睡的进程。"""
+    assert _classify_orphan(healthy=True, matched_spec=True, sleeping=True) == "kill_sleeping"
+    assert _classify_orphan(healthy=True, matched_spec=False, sleeping=True) == "kill_unmatched"
+    assert _classify_orphan(healthy=True, matched_spec=True, sleeping=False) == "adopt"
+
+
+def test_scanner_reports_sleeping(monkeypatch):
+    """/is_sleeping 回 true → sleeping;404 或出错 → 不算在睡。"""
+    from unittest.mock import MagicMock, patch
+
+    from src.services.inference import vllm_scanner
+
+    ps = "".join(
+        f"  {pid} python -m vllm.entrypoints.openai.api_server --model /m/x --port {port}\n"
+        for pid, port in ((1, 8101), (2, 8102), (3, 8103), (4, 8104)))
+
+    def get(url, **kw):
+        port = int(url.split(":")[2].split("/")[0])
+        if url.endswith("/v1/models"):
+            return MagicMock(status_code=200)
+        if port == 8101:
+            return MagicMock(status_code=200, json=lambda: {"is_sleeping": True})
+        if port == 8102:
+            return MagicMock(status_code=200, json=lambda: {"is_sleeping": False})
+        if port == 8103:
+            return MagicMock(status_code=404, json=lambda: {"detail": "Not Found"})
+        raise RuntimeError("boom")
+
+    with patch("subprocess.run", return_value=MagicMock(returncode=0, stdout=ps)), \
+            patch("httpx.get", side_effect=get):
+        found = {c["port"]: c["sleeping"] for c in vllm_scanner.scan_running_vllm()}
+    assert found == {8101: True, 8102: False, 8103: False, 8104: False}
+
+
 def test_kill_orphan_targets_the_exact_pid_via_safe_signal(monkeypatch):
     """收进程只走 safe_killpg/safe_kill 的精确 PID 路径,绝不 `pkill -f`。"""
     import src.services.safe_signal as ss

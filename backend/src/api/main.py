@@ -446,8 +446,11 @@ async def _seed_voice_preset_templates(sf) -> None:
                 logger.info("Migrated %d voice presets to workflow templates", len(presets))
 
 
-def _classify_orphan(healthy: bool, matched_spec: bool) -> str:
-    """开机扫到的 vLLM 孤儿该怎么处置 —— "adopt" | "kill" | "kill_unmatched"。
+def _classify_orphan(healthy: bool, matched_spec: bool, sleeping: bool = False) -> str:
+    """开机扫到的 vLLM 孤儿该怎么处置 —— "adopt" | "kill" | "kill_unmatched" | "kill_sleeping"。
+
+    2026-12-19:在休眠的(上一个后端让位时睡下、没来得及收掉)不接管 —— 接管后它进 `_models`、
+    数据面会把请求发给一个在睡的 vLLM;新后端也不知道它是按什么参数起的。收掉,下次加载冷启动。
 
     2026-09-05:此前只有「不健康 → 杀」「健康且能对上 spec → 接管」两条,健康但
     **对不上任何 spec** 的那条是**默默放着不管**。3.6 退役后这条就有牙了:后端崩溃重启
@@ -457,7 +460,9 @@ def _classify_orphan(healthy: bool, matched_spec: bool) -> str:
     """
     if not healthy:
         return "kill"
-    return "adopt" if matched_spec else "kill_unmatched"
+    if not matched_spec:
+        return "kill_unmatched"
+    return "kill_sleeping" if sleeping else "adopt"
 
 
 def _kill_orphan_vllm(pid: int) -> None:
@@ -711,7 +716,8 @@ async def lifespan(app: FastAPI):
              and vllm_info["model_path"].rstrip("/").endswith(sp.paths["main"].rstrip("/"))),
             None,
         )
-        action = _classify_orphan(bool(vllm_info["healthy"]), matched_spec is not None)
+        action = _classify_orphan(bool(vllm_info["healthy"]), matched_spec is not None,
+                                  bool(vllm_info.get("sleeping")))
         if action == "kill":
             logger.warning(
                 "Killing unhealthy orphan vLLM (pid=%d, port=%d, model=%s)",
@@ -723,6 +729,13 @@ async def lifespan(app: FastAPI):
             logger.error(
                 "目录里已没有对应 spec 的 vLLM 还在跑（pid=%d, port=%d, model=%s）"
                 " —— 没人会接管它，它却抱着显存把常驻模型顶死，现在收掉",
+                vllm_info["pid"], vllm_info["port"], vllm_info["model_path"],
+            )
+            _kill_orphan_vllm(vllm_info["pid"])
+            continue
+        if action == "kill_sleeping":
+            logger.warning(
+                "休眠中的 vLLM 孤儿不接管(pid=%d, port=%d, model=%s),收掉;下次加载冷启动",
                 vllm_info["pid"], vllm_info["port"], vllm_info["model_path"],
             )
             _kill_orphan_vllm(vllm_info["pid"])
