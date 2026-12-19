@@ -11,13 +11,13 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock
 
-import httpx
 import pytest
 from PIL import Image
 from sqlalchemy import text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from src.api.routes import training_datasets as routes
+from src.api.training_caption import CaptionUpstreamError
 from src.models.training import TrainingRun, TrainingSample
 from src.services import training_datasets as ds
 from src.services import training_groups as g
@@ -333,6 +333,7 @@ async def test_regroup_moves_sample_between_groups(db_client, tmp_path, monkeypa
 async def caption_ready(monkeypatch):
     monkeypatch.setenv("NOUS_TRAINING_CAPTION_MODEL", "vision-test")
     monkeypatch.setattr(routes, "_caption_data_uri", lambda path: f"uri:{path.name}")
+    monkeypatch.setattr(routes, "caption_service", AsyncMock(return_value=SimpleNamespace(name="vision-test")))
 
 
 def caption_url(dataset_id, sample_id):
@@ -346,17 +347,14 @@ async def test_edit_caption_sends_inputs_then_output(db_client, db_session, tmp_
     output = await add(db_client, dataset_id, "1_end.png", 0)
     await caption_ready(monkeypatch)
     model = AsyncMock(return_value=" 把背景换成雪地 ")
-    monkeypatch.setattr(ds, "caption_images", model)
-    plain_model = AsyncMock()
-    monkeypatch.setattr(routes, "call_vllm", plain_model)
+    monkeypatch.setattr(routes, "caption_with_service", model)
     response = await db_client.post(caption_url(dataset_id, output["id"]), json={"instruction": "描述变化"})
     assert response.json() == {"state": "saved"}
-    images, question, model_name = model.await_args.args
+    _session, _mgr, service, images, question = model.await_args.args
     assert len(images) == 2 and images == [f"uri:{source['file']}", f"uri:{output['file']}"]
-    assert question == "描述变化" and model_name == "vision-test"
+    assert question == "描述变化" and service.name == "vision-test"
     saved = {s["id"]: s for s in (await detail(db_client, dataset_id))["samples"]}[output["id"]]
     assert saved["caption"] == "把背景换成雪地" and saved["caption_error"] is None
-    plain_model.assert_not_awaited()
     stored = await db_session.get(TrainingSample, output["id"])
     assert stored.caption_instruction == "描述变化"  # 存的是用户的指令,不带输入/输出前缀
 
@@ -370,9 +368,9 @@ async def test_edit_caption_orders_inputs_by_slot_and_honours_regroup(db_client,
     await batch(db_client, dataset_id, action="regroup", sample_ids=[second["id"]], group_key="1")
     await caption_ready(monkeypatch)
     model = AsyncMock(return_value="变化")
-    monkeypatch.setattr(ds, "caption_images", model)
+    monkeypatch.setattr(routes, "caption_with_service", model)
     assert (await db_client.post(caption_url(dataset_id, output["id"]), json={"instruction": "i"})).status_code == 200
-    assert model.await_args.args[0] == [f"uri:{first['file']}", f"uri:{second['file']}", f"uri:{output['file']}"]
+    assert model.await_args.args[3] == [f"uri:{first['file']}", f"uri:{second['file']}", f"uri:{output['file']}"]
 
 
 @pytest.mark.asyncio
@@ -383,9 +381,9 @@ async def test_edit_caption_second_output_uses_its_group(db_client, tmp_path, mo
     extra = await add(db_client, dataset_id, "1_end2.png", 0)  # 组里多一张输出:不是 build_groups 显示的那张
     await caption_ready(monkeypatch)
     model = AsyncMock(return_value="变化")
-    monkeypatch.setattr(ds, "caption_images", model)
+    monkeypatch.setattr(routes, "caption_with_service", model)
     assert (await db_client.post(caption_url(dataset_id, extra["id"]), json={"instruction": "i"})).status_code == 200
-    assert model.await_args.args[0] == [f"uri:{source['file']}", f"uri:{extra['file']}"]
+    assert model.await_args.args[3] == [f"uri:{source['file']}", f"uri:{extra['file']}"]
 
 
 @pytest.mark.asyncio
@@ -395,7 +393,7 @@ async def test_edit_caption_rejects_input_sample(db_client, tmp_path, monkeypatc
     await add(db_client, dataset_id, "1_end.png", 0)
     await caption_ready(monkeypatch)
     model = AsyncMock(return_value="x")
-    monkeypatch.setattr(ds, "caption_images", model)
+    monkeypatch.setattr(routes, "caption_with_service", model)
     response = await db_client.post(caption_url(dataset_id, source["id"]), json={"instruction": "i"})
     assert response.status_code == 422
     model.assert_not_awaited()
@@ -407,7 +405,7 @@ async def test_edit_caption_rejects_incomplete_group(db_client, tmp_path, monkey
     output = await add(db_client, dataset_id, "1_end.png", 0)
     await caption_ready(monkeypatch)
     model = AsyncMock(return_value="x")
-    monkeypatch.setattr(ds, "caption_images", model)
+    monkeypatch.setattr(routes, "caption_with_service", model)
     url = caption_url(dataset_id, output["id"])
     response = await db_client.post(url, json={"instruction": "i"})
     assert response.status_code == 422 and response.json()["error"]["message"] == "该组输入不完整"
@@ -426,7 +424,7 @@ async def test_edit_caption_rejects_more_than_four_images(db_client, tmp_path, m
     output = await add(db_client, dataset_id, "1_end.png", 0)
     await caption_ready(monkeypatch)
     model = AsyncMock(return_value="x")
-    monkeypatch.setattr(ds, "caption_images", model)
+    monkeypatch.setattr(routes, "caption_with_service", model)
     response = await db_client.post(caption_url(dataset_id, output["id"]), json={"instruction": "i"})
     assert response.status_code == 422
     assert response.json()["error"]["message"] == "视觉模型每次最多 4 张图,4 路输入的数据集不能自动反推"
@@ -441,38 +439,12 @@ async def test_edit_caption_upstream_error_is_recorded_not_leaked(db_client, tmp
     await add(db_client, dataset_id, "1_start_1.png", 1)
     output = await add(db_client, dataset_id, "1_end.png", 0)
     await caption_ready(monkeypatch)
-    request = httpx.Request("POST", "http://vl/v1/chat/completions")
-    failure = httpx.HTTPStatusError("secret upstream text", request=request,
-                                    response=httpx.Response(500, text="secret upstream text", request=request))
-    monkeypatch.setattr(ds, "caption_images", AsyncMock(side_effect=failure))
+    failure = CaptionUpstreamError("secret upstream text")
+    monkeypatch.setattr(routes, "caption_with_service", AsyncMock(side_effect=failure))
     response = await db_client.post(caption_url(dataset_id, output["id"]), json={"instruction": "i"})
     assert response.status_code == 502 and "secret" not in response.text
     saved = {s["id"]: s for s in (await detail(db_client, dataset_id))["samples"]}[output["id"]]
     assert saved["caption_error"] == "视觉标注失败" and saved["caption"] == ""
-
-
-@pytest.mark.asyncio
-async def test_caption_images_request_shape(monkeypatch):
-    seen = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen.append(json.loads(request.content))
-        if len(seen) == 2:
-            return httpx.Response(503, text="busy")
-        return httpx.Response(200, json={"choices": [{"message": {"content": "变化"}}]})
-
-    real = httpx.AsyncClient
-    monkeypatch.setattr(ds.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler)))
-    assert await ds.caption_images(["data:a", "data:b"], "说说变化", "vl") == "变化"
-    assert seen[0] == {"model": "vl", "messages": [{"role": "user", "content": [
-        {"type": "image_url", "image_url": {"url": "data:a"}},
-        {"type": "image_url", "image_url": {"url": "data:b"}},
-        {"type": "text", "text": "前 1 张是输入图,最后一张是输出图。说说变化"}]}]}
-    with pytest.raises(httpx.HTTPStatusError):
-        await ds.caption_images(["data:a"], "q", "vl")
-    assert seen[1]["messages"][0]["content"][-1] == {"type": "text", "text": "q"}  # 单图不加前缀
-    assert await ds.caption_images(["data:a", "data:b", "data:c"], "q", "vl") == "变化"
-    assert seen[2]["messages"][0]["content"][-1]["text"] == "前 2 张是输入图,最后一张是输出图。q"
 
 
 async def export(client, dataset_id) -> zipfile.ZipFile:

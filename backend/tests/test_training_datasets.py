@@ -2,6 +2,7 @@ import hashlib
 import io
 import zipfile
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -632,7 +633,8 @@ async def caption_setup(client, tmp_path, monkeypatch, model):
     dataset_id, ids = await seed(client, tmp_path, monkeypatch, count=1)
     await client.patch(f"{BASE}/{dataset_id}/samples/{ids[0]}", json={"caption": ""})
     monkeypatch.setenv("NOUS_TRAINING_CAPTION_MODEL", "vision-test")
-    monkeypatch.setattr(routes, "call_vllm", model)
+    monkeypatch.setattr(routes, "caption_service", AsyncMock(return_value=SimpleNamespace(name="vision-test")))
+    monkeypatch.setattr(routes, "caption_with_service", model)
     return dataset_id, ids[0], f"{BASE}/{dataset_id}/samples/{ids[0]}/caption"
 
 
@@ -643,10 +645,10 @@ async def test_caption_failure_is_recorded_and_cleared(db_client, tmp_path, monk
     assert (await db_client.post(path, json={"instruction": "描述"})).status_code == 502
     assert (await current(db_client, dataset_id))[0]["caption_error"] == "视觉标注失败"
     model.side_effect = None
-    model.return_value = {"text": "   "}
+    model.return_value = "   "
     assert (await db_client.post(path, json={"instruction": "描述"})).status_code == 502
     assert (await current(db_client, dataset_id))[0]["caption_error"] == "视觉模型未返回有效描述"
-    model.return_value = {"text": "一只猫"}
+    model.return_value = "一只猫"
     assert (await db_client.post(path, json={"instruction": "描述"})).json() == {"state": "saved"}
     sample = (await current(db_client, dataset_id))[0]
     assert sample["caption_error"] is None and sample["caption"] == "一只猫"

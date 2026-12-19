@@ -10,13 +10,11 @@ import zipfile
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 
-import httpx
 from anyio import to_thread
 from PIL import Image, ImageOps
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.config import get_settings
 from src.models.database import get_session_factory
 from src.models.training import TrainingDataset, TrainingRun, TrainingSample
 from src.services.training_groups import MISSING_CAPTION, build_groups, trainable
@@ -347,24 +345,3 @@ def write_edit_export(target: Path, root: Path, samples: list[TrainingSample], s
                              "prompt": group.output["caption"]})
         archive.writestr("metadata.json", json.dumps(metadata, ensure_ascii=False).encode("utf-8"))
     return len(paths)
-
-
-async def caption_images(images: list[str], question: str, model: str) -> str:
-    """多图反推:请求体同 understand.call_vllm,content 里按顺序放多张 image_url,最后是指令。
-
-    非 200 抛 httpx.HTTPStatusError(上游正文只进日志,由调用方决定对外怎么说)。"""
-    settings = get_settings()
-    content = [{"type": "image_url", "image_url": {"url": url}} for url in images]
-    if len(images) > 1:  # 告诉模型哪张是目标:输入在前、输出在最后
-        question = f"前 {len(images) - 1} 张是输入图,最后一张是输出图。{question}"
-    content.append({"type": "text", "text": question})
-    async with httpx.AsyncClient(proxy=None) as client:
-        resp = await client.post(
-            f"{settings.VLLM_BASE_URL}/v1/chat/completions",
-            json={"model": model, "messages": [{"role": "user", "content": content}]},
-            timeout=120.0,
-        )
-        if resp.status_code != 200:
-            logger.warning("VL backend %s returned %s: %s", settings.VLLM_BASE_URL, resp.status_code, resp.text[:200])
-            raise httpx.HTTPStatusError(f"VL backend returned {resp.status_code}", request=resp.request, response=resp)
-        return resp.json()["choices"][0]["message"]["content"]

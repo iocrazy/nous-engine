@@ -11,7 +11,7 @@ from uuid import uuid4
 
 import httpx
 from anyio import to_thread
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from starlette.background import BackgroundTask
 from PIL import Image, ImageOps, UnidentifiedImageError
@@ -20,7 +20,13 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.deps_admin import require_admin
-from src.api.routes.understand import call_vllm
+from src.api.training_caption import (
+    CaptionModelNotReady,
+    CaptionServiceMissing,
+    CaptionUpstreamError,
+    caption_service,
+    caption_with_service,
+)
 from src.models.database import get_async_session
 from src.models.training import TrainingDataset, TrainingFolder, TrainingSample
 from src.services import training_datasets as ds
@@ -355,7 +361,7 @@ def _caption_data_uri(path: Path) -> str:
 
 
 @router.post("/datasets/{dataset_id}/samples/{sample_id}/caption")
-async def caption_sample(dataset_id: str, sample_id: str, body: CaptionRequest,
+async def caption_sample(dataset_id: str, sample_id: str, body: CaptionRequest, request: Request,
                          session: AsyncSession = Depends(get_async_session)):
     model = os.getenv("NOUS_TRAINING_CAPTION_MODEL")
     if not model:
@@ -366,18 +372,23 @@ async def caption_sample(dataset_id: str, sample_id: str, body: CaptionRequest,
     files = await _edit_caption_files(session, data, sample) if edit else [sample.file]
     if sample.caption and not body.overwrite:
         return {"state": "skipped"}
+    try:
+        service = await caption_service(session, model)
+    except CaptionServiceMissing as exc:
+        raise HTTPException(409, f"反推服务 {model} 不存在或不是模型服务") from exc
     before = sample.caption
     await session.rollback()
     root = studio.settings().data / "datasets" / dataset_id
+    model_mgr = getattr(request.app.state, "model_manager", None)
     try:
         images = await to_thread.run_sync(lambda: [_caption_data_uri(root / file) for file in files])
-        if edit:
-            caption = (await ds.caption_images(images, body.instruction.strip(), model)).strip()
-        else:
-            caption = (await call_vllm(images[0], body.instruction.strip(), model))["text"].strip()
-    except (OSError, ValueError, KeyError, AttributeError, TypeError, httpx.HTTPError, HTTPException) as exc:
-        # call_vllm 对上游非 200 抛 HTTPException(502)、caption_images 抛 httpx.HTTPStatusError,
-        # 与其它失败一样记进 caption_error,上游正文不回给调用方
+        caption = (await caption_with_service(session, model_mgr, service, images, body.instruction.strip())).strip()
+    except CaptionModelNotReady as exc:
+        await _record_caption_failure(session, dataset_id, sample_id, "反推模型未加载")
+        raise HTTPException(503, f"反推模型未加载,先在模型页加载 {model} 对应的模型") from exc
+    except (OSError, ValueError, KeyError, AttributeError, TypeError, httpx.HTTPError, HTTPException,
+            CaptionUpstreamError) as exc:
+        # 上游非 200 / 响应形状不对 / 连不上,与其它失败一样记进 caption_error,上游正文不回给调用方
         await _record_caption_failure(session, dataset_id, sample_id, "视觉标注失败")
         raise HTTPException(502, "视觉标注失败") from exc
     if not caption or len(caption) > 8000:
