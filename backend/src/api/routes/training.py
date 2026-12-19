@@ -134,6 +134,20 @@ class PreviewInput(BaseModel):
     strength: float = Field(default=1.0, ge=0, le=2)
 
 
+class GridInput(BaseModel):
+    """网格对比:一次任务出 底模 + checkpoint × 强度 × 提示词。"""
+    checkpoints: list[Annotated[str, Field(pattern=r"^(?:step|epoch)-[0-9]+\.safetensors$")]] = Field(
+        min_length=1, max_length=8)
+    strengths: list[Annotated[float, Field(ge=0, le=2)]] = Field(default=[1.0], min_length=1, max_length=5)
+    prompts: list[Annotated[str, Field(min_length=1, max_length=2000, pattern=r"\S")]] = Field(
+        min_length=1, max_length=4)
+    seed: int = Field(default=42, ge=0, le=2**32 - 1)
+    size: Literal[512, 768, 1024] = 768
+    steps: int = Field(default=25, ge=5, le=50)
+    group: str | None = Field(default=None, min_length=1, max_length=255)  # 编辑任务:快照里的组
+    inputs_token: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")  # 编辑任务:上传的输入图
+
+
 class TestLora(BaseModel):
     """测试器的一个 LoRA:要么某次训练的 checkpoint(run + checkpoint),要么 LoRA 库文件(file)。"""
     run: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
@@ -168,7 +182,7 @@ def _total_steps(spec: dict) -> int:
     if kind in ("preview", "test"):
         return 2
     if kind == "samples":
-        return len(spec["prompts"]) * (len(spec["checkpoints"]) + 1)
+        return len(spec["prompts"]) * (len(studio.sample_columns(spec)) + 1)
     return studio.total_steps(spec)
 
 
@@ -196,7 +210,8 @@ def _run_view(run: TrainingRun, samples_run: str | None = None) -> dict:
     if kind == "training":
         extra.update(samples_run=samples_run, live_samples=_live_samples(run))
     elif kind == "samples":
-        extra.update(prompts=run.spec["prompts"], checkpoints=run.spec["checkpoints"])
+        extra.update(prompts=run.spec["prompts"], checkpoints=run.spec["checkpoints"],
+                     columns=studio.sample_columns(run.spec), grid=bool(run.spec.get("manual")))
     elif kind == "test":
         extra["loras"] = run.spec["loras"]
     return {
@@ -218,12 +233,13 @@ def _run_view(run: TrainingRun, samples_run: str | None = None) -> dict:
 
 
 async def _samples_runs(session: AsyncSession, run_ids: list[str]) -> dict[str, str]:
-    """训练任务 id → 它最新的自动样图任务 id;一次查询取全。"""
+    """训练任务 id → 它最新的自动样图任务 id(不含手动发起的网格对比);一次查询取全。"""
     if not run_ids:
         return {}
     source = TrainingRun.spec["source_run"].as_string()
     rows = await session.execute(select(source, TrainingRun.id).where(
         TrainingRun.spec["kind"].as_string() == "samples", source.in_(run_ids),
+        TrainingRun.spec["manual"].as_boolean().is_(None),  # 网格对比不是自动样图
     ).order_by(TrainingRun.created_at))
     return {source_run: run_id for source_run, run_id in rows}  # 按时间升序,后写的覆盖 → 最新一条
 
@@ -523,18 +539,56 @@ async def start_preview(run_id: str, body: PreviewInput, session: AsyncSession =
     if not path.is_file() or path.is_symlink():
         raise HTTPException(404, "Checkpoint 不存在")
     spec = {**body.model_dump(exclude={"group", "inputs_token"}), "kind": "preview", "source_run": run_id}
-    if body.group is not None:
-        # 只认源任务的快照,不看数据集现状:之后改数据集不会改变预览用的输入图
-        sample = next((item for item in run.spec["samples"] if item["group"] == body.group), None)
-        if sample is None:
-            raise HTTPException(422, "样本组不在该训练任务的快照里")
-        spec["edit_images"] = [f"datasets/{run.dataset_id}/{name}" for name in sample["edit_files"]]
-    elif body.inputs_token is not None:
-        images = await to_thread.run_sync(studio.preview_input_paths, data, body.inputs_token)
-        if images is None:
-            raise HTTPException(404, "预览输入图不存在或已过期，请重新上传")
+    images = await _edit_inputs(run, body.group, body.inputs_token)
+    if images is not None:
         spec["edit_images"] = images
     return await _enqueue(session, run.dataset_id, f"{run.name[:105]} · 效果预览", spec)
+
+
+async def _edit_inputs(run: TrainingRun, group: str | None, token: str | None) -> list[str] | None:
+    """编辑任务的输入图:快照里的组或上传的输入图(调用方已校验二选一)。"""
+    if group is not None:
+        # 只认源任务的快照,不看数据集现状:之后改数据集不会改变预览用的输入图
+        sample = next((item for item in run.spec["samples"] if item["group"] == group), None)
+        if sample is None:
+            raise HTTPException(422, "样本组不在该训练任务的快照里")
+        return [f"datasets/{run.dataset_id}/{name}" for name in sample["edit_files"]]
+    if token is not None:
+        images = await to_thread.run_sync(studio.preview_input_paths, studio.settings().data, token)
+        if images is None:
+            raise HTTPException(404, "预览输入图不存在或已过期，请重新上传")
+        return images
+    return None
+
+
+@router.post("/runs/{run_id}/grid", status_code=202)
+async def start_grid(run_id: str, body: GridInput, session: AsyncSession = Depends(get_async_session)):
+    """网格对比:一个样图任务,加载一次模型,出各提示词的底模图,再按 checkpoint × 强度逐列出图。"""
+    run = await _run(session, run_id)
+    if run.status != "completed" or run.spec.get("kind", "training") != "training":
+        raise HTTPException(409, "请选择已完成训练的产物")
+    if len(set(body.checkpoints)) != len(body.checkpoints) or len(set(body.strengths)) != len(body.strengths):
+        raise HTTPException(422, "checkpoint 或强度有重复")
+    if len(body.checkpoints) * len(body.strengths) > studio.GRID_MAX_COLUMNS:
+        raise HTTPException(422, f"checkpoint × 强度最多 {studio.GRID_MAX_COLUMNS} 列")
+    edit = run.spec.get("mode") == "edit"
+    if edit and (body.group is None) == (body.inputs_token is None):
+        raise HTTPException(422, "编辑任务的网格对比需要选择样本组或上传输入图(二选一)")
+    if not edit and (body.group is not None or body.inputs_token is not None):
+        raise HTTPException(422, "普通任务的网格对比不接受输入图")
+    data = studio.settings().data
+    for name in body.checkpoints:
+        path = data / "runs" / run_id / name
+        if not path.is_file() or path.is_symlink():
+            raise HTTPException(404, f"Checkpoint 不存在:{name}")
+    # 按训练顺序排列各列(用户勾选顺序不定)
+    checkpoints = sorted(body.checkpoints, key=studio.artifact_order)
+    spec = {
+        **body.model_dump(exclude={"group", "inputs_token", "checkpoints"}),
+        "kind": "samples", "manual": True, "source_run": run_id, "checkpoints": checkpoints,
+        "edit_images": await _edit_inputs(run, body.group, body.inputs_token) or [],
+    }
+    return await _enqueue(session, run.dataset_id, f"{run.name[:105]} · 网格对比", spec)
 
 
 def _takes_preview_inputs(run: TrainingRun) -> bool:

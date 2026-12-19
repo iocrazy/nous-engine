@@ -42,6 +42,48 @@ afterEach(() => {
 })
 
 describe('PreviewTab', () => {
+  it('submits a grid as one job and shows it as a labelled table', async () => {
+    const GRID = 'e'.repeat(32)
+    const trainingDetail: RunDetail = { ...training, step: 10, log: '', artifacts: ['epoch-0.safetensors', 'epoch-1.safetensors'], loss: [] }
+    const gridRun = run(GRID, {
+      name: '猫猫风格 · 网格对比', kind: 'samples', grid: true, source_run: TRAINING, seed: 42, total_steps: 6,
+      prompts: ['一只猫', '一座灯塔'], checkpoints: ['epoch-1.safetensors'],
+      columns: [{ stem: 'epoch-1-s0', checkpoint: 'epoch-1.safetensors', strength: 0.5 },
+        { stem: 'epoch-1-s1', checkpoint: 'epoch-1.safetensors', strength: 1 }],
+    })
+    const posted: unknown[] = []
+    let created = false
+    apiFetchMock.mockImplementation(async (url: string, init?: { method?: string; body?: string }) => {
+      if (init?.method === 'POST') { posted.push([url, JSON.parse(init.body ?? '{}')]); created = true; return gridRun }
+      if (url.endsWith('/runs')) return created ? [gridRun, training] : [training]
+      if (url.endsWith('/loras')) return { root_configured: false, items: [] }
+      if (url.endsWith(`/runs/${TRAINING}`)) return trainingDetail
+      if (url.endsWith(`/runs/${GRID}`)) return { ...gridRun, step: 6, log: '', artifacts: [], loss: [] }
+      throw new Error('unexpected ' + url)
+    })
+    const setJobId = vi.fn()
+    const { rerender } = render(wrap(<PreviewTab active viewing jobId="" setJobId={setJobId} setStatus={() => {}} divider={50}
+      setDivider={() => {}} pair={null} onPick={() => {}} onError={() => {}} />))
+    fireEvent.click(await screen.findByRole('radio', { name: '网格对比' }))
+    expect(screen.queryByRole('radio', { name: 'LoRA 库' })).toBeNull()
+    fireEvent.change(screen.getByLabelText(/强度\(逗号分开/), { target: { value: '0.5, 1' } })
+    fireEvent.change(screen.getByLabelText(/提示词\(每行一条/), { target: { value: '一只猫\n一座灯塔' } })
+    expect(await screen.findByText('2 条提示词 × (底模 + 2 列) = 6 张,一个任务')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '生成网格' }))
+    await waitFor(() => expect(setJobId).toHaveBeenCalledWith(GRID))
+    expect(posted).toEqual([[`/api/v1/training/runs/${TRAINING}/grid`, {
+      checkpoints: ['epoch-1.safetensors'], strengths: [0.5, 1], prompts: ['一只猫', '一座灯塔'], seed: 42, size: 768, steps: 25,
+    }]])
+
+    rerender(wrap(<PreviewTab active viewing jobId={GRID} setJobId={setJobId} setStatus={() => {}} divider={50}
+      setDivider={() => {}} pair={null} onPick={() => {}} onError={() => {}} />))
+    expect(await screen.findByRole('columnheader', { name: 'epoch-1 ×0.5' })).toBeTruthy()
+    expect(screen.getByRole('columnheader', { name: 'epoch-1 ×1' })).toBeTruthy()
+    fireEvent.click(screen.getByAltText('epoch-1 ×0.5 2'))
+    expect(screen.getByAltText('底模样图').getAttribute('src')).toBe(`/api/v1/training/runs/${GRID}/samples/base-p1.png`)
+    expect(screen.getByAltText('epoch-1 ×0.5 样图').getAttribute('src')).toBe(`/api/v1/training/runs/${GRID}/samples/epoch-1-s0-p1.png`)
+  })
+
   it('shows a LoRA test from the album with its LoRAs and says when the LoRA library is not configured', async () => {
     const testDetail: RunDetail = { ...test, step: 2, log: '', artifacts: [], loss: [] }
     const trainingDetail: RunDetail = { ...training, step: 10, log: '', artifacts: ['epoch-0.safetensors'], loss: [] }

@@ -34,7 +34,7 @@ ENTRY_SCRIPT = Path(__file__).with_name("training_entry.py")
 ACTIVE = ("preparing", "running", "cancelling")
 ARTIFACT = re.compile(r"(?:step|epoch)-[0-9]+\.safetensors")
 # 样图文件名是前后端契约:底模 base-p{i}.png,LoRA {checkpoint 去掉扩展名}-p{i}.png
-SAMPLE_IMAGE = re.compile(r"^(?:base|(?:step|epoch)-[0-9]+)-p[0-3]\.png$")
+SAMPLE_IMAGE = re.compile(r"^(?:base|(?:step|epoch)-[0-9]+(?:-s[0-4])?)-p[0-3]\.png$")
 GPU_UUID = re.compile(r"GPU-[0-9a-fA-F-]{36}")
 MIN_FREE_MIB = 40 * 1024
 # 「空闲」允许的已占用量(总量 − 空闲,含驱动自身预留约 0.6 GiB)。训练卡与 ComfyUI 共用:ComfyUI 托管过
@@ -388,9 +388,27 @@ def test_command(config: TrainingConfig, model: Path, output: Path, spec: dict) 
 
 
 
+GRID_MAX_COLUMNS = 16  # 网格对比最多这么多列(checkpoint × 强度,不含底模)
+
+
+def sample_columns(spec: dict) -> list[dict]:
+    """样图任务除底模外的各列,按出图顺序。自动样图(没有 strengths)每个 checkpoint 一列、文件名不带强度;
+    网格对比每个 checkpoint 按 strengths 顺序各一列,文件名带强度序号 `-s{k}`。"""
+    strengths = spec.get("strengths")
+    columns = []
+    for name in spec["checkpoints"]:
+        stem = name.removesuffix(".safetensors")
+        if strengths is None:
+            columns.append({"stem": stem, "checkpoint": name, "strength": 1.0})
+        else:
+            columns.extend({"stem": f"{stem}-s{k}", "checkpoint": name, "strength": value}
+                           for k, value in enumerate(strengths))
+    return columns
+
+
 def sample_images(spec: dict) -> list[str]:
-    """样图任务应产出的全部文件名:先各提示词的底模图,再逐个 checkpoint。"""
-    stems = ["base", *(name.removesuffix(".safetensors") for name in spec["checkpoints"])]
+    """样图任务应产出的全部文件名:先各提示词的底模图,再逐列(checkpoint,网格对比再按强度)。"""
+    stems = ["base", *(column["stem"] for column in sample_columns(spec))]
     return [f"{stem}-p{index}.png" for stem in stems for index in range(len(spec["prompts"]))]
 
 
@@ -406,6 +424,7 @@ def samples_command(config: TrainingConfig, model: Path, output: Path, spec: dic
     config_file.write_text(json.dumps({
         **{key: spec[key] for key in ("prompts", "seed", "size", "steps")},
         "checkpoints": checkpoints, "edit_images": _edit_image_paths(config, spec), "output": str(output),
+        **({"strengths": spec["strengths"]} if "strengths" in spec else {}),
         "processor": str(model / "processor"), "weights": weight_paths(model),
     }, ensure_ascii=False), encoding="utf-8")
     return [str(config.trainer / ".venv/bin/python"), str(SAMPLE_SHEET_SCRIPT), str(config_file)]
