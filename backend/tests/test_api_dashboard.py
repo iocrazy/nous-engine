@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from src.api.routes import dashboard as dashboard_route
 from src.models.api_gateway import AlertRule, ApiKeyGrant, ResourcePack
 from src.models.instance_api_key import InstanceApiKey
 from src.models.llm_usage import LLMUsage
@@ -18,13 +19,26 @@ from src.models.service_instance import ServiceInstance
 from src.models.tts_usage import TTSUsage
 
 
+# A fixed mid-day clock for the route and the seed alike. With the real clock,
+# rows seeded "a few minutes ago" land on yesterday when the suite runs just
+# after UTC midnight, and the route's own now() can cross midnight after seeding.
+FROZEN_NOW = datetime(2026, 6, 15, 12, 0, tzinfo=timezone.utc)
+
+
+class _FrozenDatetime(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return FROZEN_NOW if tz is not None else FROZEN_NOW.replace(tzinfo=None)
+
+
 @pytest.fixture
-async def seeded(db_session):
+async def seeded(db_session, monkeypatch):
     """Seeds 3 today-LLM + 1 yesterday-LLM + 1 today-TTS plus 3 keys
     (one bound, one orphan, one with active grant). Uses small offsets
-    from `now` so the window math doesn't trip on the start-of-day
-    boundary regardless of when the test runs."""
-    now = datetime.now(timezone.utc)
+    from a frozen mid-day `now` (see FROZEN_NOW), so the today / yesterday
+    windows hold whatever the wall clock says."""
+    monkeypatch.setattr(dashboard_route, "datetime", _FrozenDatetime)
+    now = FROZEN_NOW
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
     one_min = timedelta(minutes=1)
 
