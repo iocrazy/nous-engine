@@ -4,7 +4,6 @@ import LaunchTab from './training/LaunchTab'
 import ModelsTab from './training/ModelsTab'
 import PreviewTab from './training/PreviewTab'
 import RunsTab from './training/RunsTab'
-import TesterTab from './training/TesterTab'
 import { ACTIVE, TABS, useRuns, type Tab } from './training/api'
 import type { SamplePair } from './training/samples'
 import { orderPickedForLaunch } from './training/dataset/selection'
@@ -83,9 +82,6 @@ export default function TrainingStudio() {
         <PreviewTab active={tab === '效果预览'} viewing={viewing} jobId={jobId} setJobId={setJobId}
           setStatus={setStatus} divider={divider} setDivider={setDivider}
           pair={pair} onPick={pickJob} onError={report['效果预览']} />
-      </div>
-      <div hidden={hide('LoRA 测试')}>
-        <TesterTab active={tab === 'LoRA 测试'} onError={report['LoRA 测试']} />
       </div>
     </main>
   )

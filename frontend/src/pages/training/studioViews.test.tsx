@@ -7,7 +7,7 @@ import type { Hardware, Run, RunDetail } from './api'
 const apiFetchMock = vi.fn()
 vi.mock('../../api/client', () => ({ apiFetch: (...args: unknown[]) => apiFetchMock(...args) }))
 
-const { default: TesterTab } = await import('./TesterTab')
+const { default: PreviewTab } = await import('./PreviewTab')
 const { default: HardwarePanel } = await import('./HardwarePanel')
 const { default: RunsTab } = await import('./RunsTab')
 
@@ -41,21 +41,28 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-describe('TesterTab', () => {
-  it('lists test runs with their LoRAs and says when the LoRA library is not configured', async () => {
+describe('PreviewTab', () => {
+  it('shows a LoRA test from the album with its LoRAs and says when the LoRA library is not configured', async () => {
+    const testDetail: RunDetail = { ...test, step: 2, log: '', artifacts: [], loss: [] }
+    const trainingDetail: RunDetail = { ...training, step: 10, log: '', artifacts: ['epoch-0.safetensors'], loss: [] }
     apiFetchMock.mockImplementation(async (url: string) => {
       if (url.endsWith('/runs')) return [test, training]
       if (url.endsWith('/loras')) return { root_configured: false, items: [] }
+      if (url.endsWith(`/runs/${TEST}`)) return testDetail
+      if (url.endsWith(`/runs/${TRAINING}`)) return trainingDetail
       throw new Error('unexpected ' + url)
     })
-    render(wrap(<TesterTab active onError={() => {}} />))
-    fireEvent.click(await screen.findByRole('button', { name: /对比一下/ }))
-    expect(screen.getByText('猫猫风格 · epoch-0 × 0.6')).toBeTruthy()
+    const setJobId = vi.fn()
+    render(wrap(<PreviewTab active viewing jobId={TEST} setJobId={setJobId} setStatus={() => {}} divider={50}
+      setDivider={() => {}} pair={null} onPick={() => {}} onError={() => {}} />))
+    expect(await screen.findByText('猫猫风格 · epoch-0 × 0.6')).toBeTruthy()
     expect(screen.getByText('qwen2.1/style.safetensors × 1')).toBeTruthy()
     expect(screen.getByAltText('LoRA 样图').getAttribute('src')).toBe(`/api/v1/training/runs/${TEST}/preview/lora`)
-    expect(screen.getByText('至少选择一个 LoRA')).toBeTruthy()
+    // The newest checkpoint of the finished training is ticked; the prompt is still missing.
+    expect((await screen.findByLabelText('epoch-0') as HTMLInputElement).checked).toBe(true)
+    expect(screen.getByText('提示词未填写')).toBeTruthy()
 
-    fireEvent.click(screen.getByLabelText('LoRA 库'))
+    fireEvent.click(screen.getByRole('radio', { name: 'LoRA 库' }))
     expect(await screen.findByText('尚未配置 ComfyUI 的 LoRA 根目录')).toBeTruthy()
   })
 })

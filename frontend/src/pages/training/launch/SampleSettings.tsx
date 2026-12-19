@@ -23,18 +23,22 @@ export default function SampleSettings({ value, setValue, groups }: Props) {
   const setPrompt = (index: number, text: string) =>
     setValue(previous => ({ ...previous, prompts: previous.prompts.map((old, i) => i === index ? text : old) }))
   return (
-    <fieldset className="training-samples">
-      <label className="training-check"><input type="checkbox" checked={value.enabled}
-        onChange={e => patch({ enabled: e.target.checked })} />自动生成样图</label>
+    <section className="training-launch-card" aria-label="样图">
+      <div className="training-card-title">
+        <strong>样图</strong>
+        <div className="training-chips" role="radiogroup" aria-label="出图时机">
+          {WHEN.map(({ value: when, label }) => (
+            <button type="button" role="radio" key={when} aria-checked={value.enabled && value.when === when}
+              aria-pressed={value.enabled && value.when === when} title={label}
+              onClick={() => patch({ enabled: true, when })}>{when === 'during' ? '训练中' : '训练完成后'}</button>
+          ))}
+          <button type="button" role="radio" aria-checked={!value.enabled} aria-pressed={!value.enabled}
+            onClick={() => patch({ enabled: false })}>不出</button>
+        </div>
+      </div>
+      {!value.enabled && <small className="training-hint">不自动出样图。训练完成后可在「效果预览」里手动对比。</small>}
       {value.enabled && (
         <>
-          <div className="training-toolbar" role="radiogroup" aria-label="出图时机">
-            出图时机
-            {WHEN.map(({ value: when, label }) => (
-              <label className="training-check" key={when}><input type="radio" name="training-sample-when" value={when}
-                checked={value.when === when} onChange={() => patch({ when })} />{label}</label>
-            ))}
-          </div>
           {value.prompts.map((prompt, index) => (
             <div className="training-toolbar" key={index}>
               <label>提示词 {index + 1}<input value={prompt} maxLength={2000} onChange={e => setPrompt(index, e.target.value)} /></label>
@@ -59,6 +63,9 @@ export default function SampleSettings({ value, setValue, groups }: Props) {
           </div>
         </>
       )}
-    </fieldset>
+      {value.enabled && <small className="training-hint">{value.when === 'during'
+        ? '每保存一个 checkpoint,就用这些提示词各出一张,第一列是底模作对照'
+        : '训练结束后按 checkpoint × 提示词出一张网格,第一列是底模作对照'}</small>}
+    </section>
   )
 }

@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 import { apiFetch } from '../../api/client'
 
 export const ROOT = '/api/v1/training'
-export const TABS = ['数据集', '发起训练', '训练记录', '效果预览', 'LoRA 测试', '模型与环境'] as const
+export const TABS = ['数据集', '发起训练', '训练记录', '效果预览', '模型与环境'] as const
 export type Tab = typeof TABS[number]
 export const RUN_STATUS: Record<string, string> = {
   queued: '排队中', preparing: '准备数据', running: '训练中', completed: '已完成',
