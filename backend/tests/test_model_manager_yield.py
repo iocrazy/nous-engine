@@ -46,11 +46,13 @@ class _FakeAdapter(InferenceAdapter):
 
 def _put(mm: ModelManager, mid: str, *, gpu: int = 1, last_used: float | None = None,
          active: int | None = 0, resident: bool = False, vram_mb: int = 1000,
-         stashed: bool = False) -> _FakeAdapter:
+         stashed: bool = False, loaded_at: float | None = None) -> _FakeAdapter:
     adapter = _FakeAdapter(active)
     spec = ModelSpec(id=mid, model_type="llm", adapter_class="fake",
                      paths={"main": "/m/x"}, vram_mb=vram_mb, resident=resident)
     entry = LoadedModel(spec=spec, adapter=adapter, gpu_index=gpu, stashed=stashed)
+    # 默认早已加载完(过了 IDLE_GRACE_SECONDS),否则刚加载的保护期会让它不算闲着。
+    entry.loaded_at = time.monotonic() - 3600 if loaded_at is None else loaded_at
     if last_used is not None:
         entry.last_used = last_used
     mm._models[mid] = entry
@@ -99,6 +101,19 @@ async def test_unknown_activity_falls_back_to_last_used(mm):
     _put(mm, "old", active=None, last_used=now - 90)
     assert mm.IDLE_GRACE_SECONDS == 60.0
     assert await mm.idle_models_on(1) == ["old"]
+
+
+@pytest.mark.asyncio
+async def test_a_freshly_loaded_model_is_never_idle(mm):
+    """刚加载不到 IDLE_GRACE_SECONDS 的模型不算闲着(哪怕引擎报 0 个请求):
+    否则下一次 GPU 1 加载或渲染会在调用方用上它之前就把它让掉。"""
+    now = time.monotonic()
+    _put(mm, "fresh", active=0, loaded_at=now - 10)
+    _put(mm, "settled", active=0, loaded_at=now - 90)
+    _put(mm, "fresh_unknown", active=None, loaded_at=now - 10, last_used=now - 600)
+    assert await mm.idle_models_on(1) == ["settled"]
+    assert await mm.yield_model("fresh", "x") is False
+    assert mm.is_loaded("fresh")
 
 
 @pytest.mark.asyncio

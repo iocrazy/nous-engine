@@ -10,6 +10,10 @@
 
 不介入(照旧加载):后端之外的 ModelManager(runner 子进程)、模型不落在这张卡、
 不知道要多少、量不到显存(nvidia-smi 抽风 / CI)、或本来就够。
+
+**渲染方向**:`make_room_for_render` 由 `comfy_bridge.render_serialized` 在拿着渲染锁、
+提交给 ComfyUI 之前调用 —— 引擎模型在这张卡上占得太多(给 ComfyUI 留不出 `comfy_min_gb()`)
+时按最久未用卸闲着的。只试锁、不等锁,出错只记 warning,绝不让渲染失败。
 """
 from __future__ import annotations
 
@@ -144,11 +148,14 @@ async def room_for_load(
         manager._load_waits.pop(model_id, None)
         _notify(manager)
 
-        try:
-            await free_and_settle(client)
-        except (ComfyError, httpx.HTTPError) as exc:
-            logger.warning("加载 %r 前请 ComfyUI 释放显存失败,跳过:%s", model_id, exc)
+        # 等到的那个渲染可能已经把显存还回来了:重量一次,够了就不请 ComfyUI 释放、不卸模型。
         free = await _free_gb(card)
+        if free < need_gb:
+            try:
+                await free_and_settle(client)
+            except (ComfyError, httpx.HTTPError) as exc:
+                logger.warning("加载 %r 前请 ComfyUI 释放显存失败,跳过:%s", model_id, exc)
+            free = await _free_gb(card)
 
         if free < need_gb:
             reason = f"为了加载 {model_id} 让出 GPU {card}"
@@ -167,3 +174,42 @@ async def room_for_load(
             _notify(manager)
         if acquired:
             sem.release()
+
+
+async def make_room_for_render(manager: ModelManager | None) -> list[str]:
+    """ComfyUI 渲染前(`render_serialized` 拿着渲染锁时)让这张卡上闲着的引擎模型让位。
+
+    引擎模型在这张卡上占的超过「总量 − `comfy_min_gb()`」时,按最久未用逐个 `yield_model`,
+    每让一个重算一次,够了就停。在处理请求的、锁被占的(可能是加载方向拿着它在等渲染锁)
+    一律跳过,不等。返回已让位的 id。
+
+    不介入(返回 []):没有 manager、不是后端主进程、让位已关闭、量不到显存总量。
+    **绝不让渲染失败**:任何异常记 warning,返回已让的。
+    """
+    yielded: list[str] = []
+    try:
+        card = comfy_card()
+        if manager is None or not manager.coordinate_with_comfy or card is None:
+            return yielded
+        total, _free = await asyncio.to_thread(group_budget_gb, [card])
+        if total <= 0:  # 量不到 → 不介入
+            return yielded
+        limit = total - comfy_min_gb()
+        # held_gb 可能对每个 vLLM 模型跑 nvidia-smi → 丢线程池,别卡事件循环。
+        held = await asyncio.to_thread(manager.held_gb, card)
+        if held <= limit:
+            return yielded
+        reason = f"为 ComfyUI 渲染让出 GPU {card}"
+        for mid in await manager.idle_models_on(card):
+            if not await manager.yield_model(mid, reason):
+                continue
+            yielded.append(mid)
+            held = await asyncio.to_thread(manager.held_gb, card)
+            if held <= limit:
+                break
+        if held > limit:
+            logger.info("渲染前 GPU %d 上引擎模型仍占 %.1fG(给 ComfyUI 留 %.1fG 需 ≤ %.1fG),"
+                        "其余在用或正忙,照旧渲染", card, held, comfy_min_gb(), limit)
+    except Exception as exc:  # noqa: BLE001 — 让位是尽力而为,绝不让渲染失败
+        logger.warning("渲染前让位失败,照旧渲染(已让位 %s):%s", yielded, exc, exc_info=True)
+    return yielded

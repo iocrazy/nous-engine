@@ -57,6 +57,7 @@ def _put(mm: ModelManager, mid: str, *, gpu: int = 1, last_used: float | None = 
     spec = ModelSpec(id=mid, model_type="llm", adapter_class="fake",
                      paths={"main": "/m/x"}, vram_mb=vram_mb)
     entry = LoadedModel(spec=spec, adapter=_FakeAdapter(), gpu_index=gpu)
+    entry.loaded_at = time.monotonic() - 3600  # 过了刚加载的保护期
     if last_used is not None:
         entry.last_used = last_used
     mm._models[mid] = entry
@@ -151,7 +152,7 @@ async def test_unknown_free_memory_touches_nothing(mm, env, sem):
 
 @pytest.mark.asyncio
 async def test_comfy_frees_first_and_engine_models_stay(mm, env, sem):
-    env["free"] = [20.0, 40.0]
+    env["free"] = [20.0, 20.0, 40.0]
     _put(mm, "a", last_used=0)
     mm.yield_model = MagicMock(side_effect=AssertionError("must not yield"))
     async with gpu_yield.room_for_load(mm, "m", 38.0, [1]):
@@ -163,7 +164,7 @@ async def test_comfy_frees_first_and_engine_models_stay(mm, env, sem):
 
 @pytest.mark.asyncio
 async def test_idle_engine_models_go_next_oldest_first(mm, env, sem):
-    env["free"] = [20.0, 20.0, 60.0]
+    env["free"] = [20.0, 20.0, 20.0, 60.0]
     _put(mm, "a", last_used=200)
     _put(mm, "b", last_used=100)
     async with gpu_yield.room_for_load(mm, "m", 38.0, [1]):
@@ -172,6 +173,21 @@ async def test_idle_engine_models_go_next_oldest_first(mm, env, sem):
     assert mm.is_loaded("a")
     assert "为了加载 m 让出 GPU 1" in (mm.yield_note("b") or "")
     assert mm.yield_note("a") is None
+
+
+@pytest.mark.asyncio
+async def test_room_freed_by_the_render_skips_settle_and_yield(mm, env, sem):
+    """拿到渲染锁(等完队列)后重量一次:刚结束的渲染已把显存还回来 → 不请 ComfyUI 释放、
+    不卸引擎模型,但加载期间仍拿着渲染锁。"""
+    env["free"] = [20.0, 40.0]
+    _put(mm, "b", last_used=100)
+    mm.yield_model = MagicMock(side_effect=AssertionError("must not yield"))
+    async with gpu_yield.room_for_load(mm, "m", 38.0, [1]):
+        assert sem.locked()
+    assert not sem.locked()
+    assert env["settle_calls"] == 0
+    assert env["budget_calls"] == 2
+    assert mm.is_loaded("b")
 
 
 @pytest.mark.asyncio
@@ -259,7 +275,7 @@ async def test_cancelled_while_waiting_releases_nothing_it_does_not_hold(mm, env
 
 @pytest.mark.asyncio
 async def test_offline_comfy_does_not_block(mm, env, sem):
-    env["free"] = [20.0, 20.0, 60.0]
+    env["free"] = [20.0, 20.0, 20.0, 60.0]
     env["comfy"] = _Comfy({"online": False})
     env["settle_exc"] = httpx.ConnectError("refused")
     _put(mm, "b", last_used=100)
@@ -302,7 +318,7 @@ async def test_zero_need_is_left_alone(mm, env, sem):
 
 @pytest.mark.asyncio
 async def test_load_model_makes_room_before_loading(mm, env, sem):
-    env["free"] = [20.0, 40.0]
+    env["free"] = [20.0, 20.0, 40.0]
     mm._registry._specs["m"] = ModelSpec(
         id="m", model_type="llm", adapter_class="fake", paths={"main": "/m/x"},
         vram_mb=38 * 1024, gpu=1)

@@ -1095,7 +1095,12 @@ class ModelManager:
     async def _is_idle(self, model_id: str, entry: LoadedModel, *, lock_held: bool = False) -> bool:
         """闲着 = 非常驻(当前生效口径)、无引用、不在 infer、未 stash、没在加载/卸载
         (模型锁空着;`lock_held=True` 表示锁是调用方自己拿的),且引擎报的在处理请求数为 0;
-        引擎报不了(None)时改为 last_used 早于 IDLE_GRACE_SECONDS。"""
+        引擎报不了(None)时改为 last_used 早于 IDLE_GRACE_SECONDS。
+
+        刚加载不到 IDLE_GRACE_SECONDS 的模型一律不算闲着(不论适配器):否则下一次 GPU 1 加载
+        或渲染会在调用方用上它之前就把它让掉。"""
+        if time.monotonic() - entry.loaded_at < self.IDLE_GRACE_SECONDS:
+            return False
         if self._live_policy(model_id, entry)[0]:
             return False
         if self._references.get(model_id) or model_id in self._in_use or entry.stashed:
