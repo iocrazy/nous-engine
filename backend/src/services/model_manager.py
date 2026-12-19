@@ -79,6 +79,8 @@ class ModelManager:
     UNKNOWN_ACTIVITY_GRACE_SECONDS: float = 600.0
     # 问一个引擎在处理几个请求最多等这么久;超时等同报不了(None)。各模型同时问。
     ACTIVITY_PROBE_TIMEOUT_SECONDS: float = 2.0
+    # load_wait_seconds 只对这两个等待阶段报秒数(等卡锁 / 等渲染锁或 ComfyUI 队列)。
+    LOAD_WAIT_PHASES: frozenset[str] = frozenset({"waiting_load", "waiting_render"})
     # 只有后端主进程(main.py)置 True:加载前与 ComfyUI 协调腾显存。runner 子进程保持 False。
     coordinate_with_comfy: bool = False
     # 模型状态因让位而变化时调用(main.py 接上 invalidate("engines"));服务层不 import API 层。
@@ -875,9 +877,10 @@ class ModelManager:
                 del self._models[model_id]
             logger.warning("Unload of %r was cancelled; waiting for its thread to finish",
                            model_id)
+            # asyncio.wait 不把 future 的异常抛出来(shield 会):线程出错不能顶替 CancelledError。
             while not unloading.done():
                 with suppress(asyncio.CancelledError):
-                    await asyncio.shield(unloading)
+                    await asyncio.wait({unloading})
             if not unloading.cancelled() and unloading.exception() is not None:
                 logger.error("Unloading %r failed after the caller was cancelled: %s",
                              model_id, unloading.exception())
@@ -1217,8 +1220,6 @@ class ModelManager:
         today = time.localtime(time.time())
         fmt = "%H:%M" if when[:3] == today[:3] else "%m-%d %H:%M"
         return f"{reason} · {time.strftime(fmt, when)}"
-
-    LOAD_WAIT_PHASES = frozenset({"waiting_load", "waiting_render"})
 
     def set_load_phase(self, model_id: str, phase: str | None) -> None:
         """记下加载走到哪一步(None = 清掉),变了就通知 on_state_change(引擎列表刷新)。"""

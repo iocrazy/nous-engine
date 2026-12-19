@@ -88,8 +88,6 @@ def env(monkeypatch, sem):
     monkeypatch.delenv("NOUS_GPU_YIELD_HOLD_SECONDS", raising=False)
     monkeypatch.setattr(gpu_yield, "QUEUE_POLL_SECONDS", 0.02)
     monkeypatch.setattr(gpu_yield, "SETTLE_POLL_SECONDS", 0.01)
-    # 卡锁是模块级的;每个用例新建一份(asyncio.Lock 争用时会绑到当时的事件循环)。
-    monkeypatch.setattr(gpu_yield, "_card_locks", {})
     state = {"free": [60.0], "budget_calls": 0, "settle_calls": 0, "settle_exc": None,
              "comfy": _Comfy()}
 
@@ -566,6 +564,27 @@ async def test_a_hung_load_gives_the_render_lock_back(mm, env, sem, monkeypatch,
     assert not sem.locked()
     assert sem._value == 1  # 没有重复释放
     assert not gpu_yield._card_lock(1).locked()  # 卡锁照旧持有到加载结束,然后释放
+
+
+@pytest.mark.asyncio
+async def test_hold_timer_does_not_cover_the_queue_wait(mm, env, sem, monkeypatch):
+    """计时只管加载本身:等 ComfyUI 队列超过 HOLD 也不会在加载开始前把渲染锁还回去。"""
+    monkeypatch.setenv("NOUS_GPU_YIELD_HOLD_SECONDS", "0.1")
+    env["free"] = [20.0, 40.0]
+    comfy = _Comfy({"online": True, "queue_depth": 1})
+    env["comfy"] = comfy
+
+    async def drain():
+        await asyncio.sleep(0.3)  # 队列 0.3 秒后才空(> HOLD)
+        comfy._health = {"online": True, "queue_depth": 0}
+
+    task = asyncio.create_task(drain())
+    async with gpu_yield.room_for_load(mm, "m", 38.0, [1]):
+        assert sem.locked()  # 加载开始时仍拿着渲染锁
+        await asyncio.sleep(0.2)
+        assert not sem.locked()  # 加载卡住超过 HOLD → 还给出图
+    await task
+    assert sem._value == 1
 
 
 @pytest.mark.asyncio

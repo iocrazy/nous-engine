@@ -489,6 +489,43 @@ async def test_a_cancelled_unload_holds_the_model_lock_until_the_thread_ends(mm)
 
 
 @pytest.mark.asyncio
+async def test_a_cancelled_unload_whose_thread_fails_still_ends_cancelled(mm, caplog):
+    """被取消后线程才抛错:任务仍以 CancelledError 结束(不是线程的异常),错误记日志,
+    模型锁在线程结束后才释放。"""
+    import asyncio
+    import logging
+    import threading
+
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    adapter = _put(mm, "a")
+
+    def failing_unload():
+        started.set()
+        release.wait(5)
+        finished.set()
+        raise RuntimeError("kill failed")
+
+    adapter.unload = failing_unload
+    with caplog.at_level(logging.ERROR, logger="src.services.model_manager"):
+        task = asyncio.create_task(mm.unload_model("a"))
+        assert await asyncio.to_thread(started.wait, 5)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        task.cancel()  # 等待期间再被取消一次也照样等
+        await asyncio.sleep(0.05)
+        assert mm._lock_for("a").locked()
+        assert not task.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert finished.is_set()
+    assert not mm._lock_for("a").locked()
+    assert any("kill failed" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
 async def test_idle_probes_run_concurrently(mm):
     """各模型的 active_requests 同时问,不一个个排队(每个最多 2 秒,卡上模型多了会很慢)。"""
     import asyncio

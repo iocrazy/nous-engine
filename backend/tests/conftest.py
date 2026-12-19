@@ -359,6 +359,13 @@ async def _reset_memoized_session_factory():
 
 
 @pytest.fixture(autouse=True)
+def _reset_gpu_card_locks(monkeypatch):
+    """gpu_yield 的卡锁是模块级 asyncio.Lock,争用时会绑到当时的事件循环 —— 每个用例一份新的。"""
+    from src.services import gpu_yield
+    monkeypatch.setattr(gpu_yield, "_card_locks", {})
+
+
+@pytest.fixture(autouse=True)
 def _reset_runtime_override_cache():
     """runtime_override_store 进程级 _CACHE(数据加载统一 2026-06-16):API 测试调
     set_override 会改全局缓存,测试间清掉防跨测试污染。"""

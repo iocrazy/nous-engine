@@ -203,20 +203,6 @@ async def room_for_load(
             if not await _acquire_by(sem, deadline):
                 raise _timeout(model_id, wait)
             sem_held = True
-            hold = hold_seconds()
-            if hold > 0:
-                async def _give_back() -> None:
-                    nonlocal sem_held, gave_back
-                    await asyncio.sleep(hold)
-                    # 同步段内改标志 + 释放:finally 看到 gave_back 就不再释放。
-                    gave_back = True
-                    sem_held = False
-                    sem.release()
-                    logger.warning("加载 %r 拿着渲染锁超过 %s 秒仍未结束,先把渲染锁还给出图"
-                                   "(GPU %d 的卡锁仍持有到加载结束)", model_id, hold, card)
-
-                timer = asyncio.create_task(_give_back())
-
             client = get_comfy_client()
             await _wait_for_comfy_queue(client, deadline, model_id, wait)
 
@@ -252,6 +238,21 @@ async def room_for_load(
                             model_id, card, free, need_gb)
 
         manager.set_load_phase(model_id, "loading")
+        # 卡死兜底只管加载本身(不含上面等 ComfyUI 队列、腾地方的时间)。
+        hold = hold_seconds()
+        if sem_held and hold > 0:
+            async def _give_back() -> None:
+                nonlocal sem_held, gave_back
+                await asyncio.sleep(hold)
+                # 同步段内改标志 + 释放:finally 看到 gave_back 就不再释放。
+                gave_back = True
+                sem_held = False
+                sem.release()
+                logger.warning("加载 %r 拿着渲染锁超过 %s 秒仍未结束,先把渲染锁还给出图"
+                               "(GPU %d 的卡锁仍持有到加载结束)", model_id, hold, card)
+
+            timer = asyncio.create_task(_give_back())
+
         yield
     finally:
         if timer is not None:
