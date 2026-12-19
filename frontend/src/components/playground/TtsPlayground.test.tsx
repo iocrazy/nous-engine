@@ -130,18 +130,40 @@ it('says why the model left GPU 1', () => {
 it('says a load is waiting for ComfyUI to finish rendering', () => {
   engineStatus = 'loading'
   statusDetail = '等待 ComfyUI 渲染结束(已等 12 秒)'
+  comfy = { running_render: { task_id: 1, held_seconds: 3 }, queue_depth: 0 }
   show()
   expect(screen.getByText('等待 ComfyUI 渲染结束(已等 12 秒)')).toBeInTheDocument()
+  expect(screen.queryByText('ComfyUI 正在出图,现在加载会等它渲染完再开始。')).not.toBeInTheDocument()
 })
 
-it.each(['Starting...', 'Loading model...'])(
-  'does not show the English placeholder %s while loading (the badge already says 加载中…)', detail => {
+it.each([
+  ['Starting...', '启动中…'],
+  ['Applying launch parameters...', '正在应用启动参数…'],
+])('shows the load phase %s in Chinese', (detail, chinese) => {
+  engineStatus = 'loading'
+  statusDetail = detail
+  show()
+  expect(screen.queryByText(detail)).not.toBeInTheDocument()
+  expect(screen.getByText(chinese)).toBeInTheDocument()
+})
+
+it.each(['Loading model...', '加载中'])(
+  'says 加载中… once for the phase %s (the badge already says it)', detail => {
     engineStatus = 'loading'
     statusDetail = detail
     show()
     expect(screen.queryByText(detail)).not.toBeInTheDocument()
-    expect(screen.getByText('加载中…')).toBeInTheDocument()
+    expect(screen.getAllByText('加载中…')).toHaveLength(1)
   })
+
+it('shows only the wait reason while a load waits, not the rendering hint as well', () => {
+  engineStatus = 'loading'
+  statusDetail = '等待 GPU 1 上另一个模型加载完(已等 5 秒)'
+  comfy = { running_render: { task_id: 1, held_seconds: 3 }, queue_depth: 1 }
+  show()
+  expect(screen.getByText('等待 GPU 1 上另一个模型加载完(已等 5 秒)')).toBeInTheDocument()
+  expect(screen.queryByText(/ComfyUI 正在出图/)).not.toBeInTheDocument()
+})
 
 it('still shows a load failure as an alert', () => {
   engineStatus = 'failed'

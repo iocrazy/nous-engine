@@ -145,8 +145,10 @@
   `client.submit` —— 绕过去的任务不排队、取消不了、自动上线的闸门也看不见它。
   它在拿到信号量之后、提交之前调 `gpu_yield.make_room_for_render`:引擎模型在 ComfyUI 那张卡上
   占得太多时卸掉闲着的(GPU 1 双向让位,见 CLAUDE.md)。只试锁不等锁、出错只 warning,
-  不会让渲染失败;排队期间被取消的任务不触发让位。反方向(引擎加载)会拿着同一个 `_SEM`
-  等渲染结束并在加载期间不放,所以加载 GPU 1 模型时后面的渲染要排队。
+  不会让渲染失败;排队期间被取消的任务不触发让位(这一步在进度里报 `making_room`,前端显示
+  「为出图腾显存」)。反方向(引擎加载)在显存不够时拿同一个 `_SEM` 等渲染结束,加载期间不放,
+  所以加载 GPU 1 模型时后面的渲染要排队;加载本身超过 `NOUS_GPU_YIELD_HOLD_SECONDS`(默认 300)
+  还没完就先把 `_SEM` 还给出图。渲染路径**不拿**加载方向的卡锁(同卡加载排队用的那把)。
 - sidecar 是独立 systemd 单元 `nous-engine-comfyui`,**首装** disabled(装机时模板
   路径 `/opt/comfyui` 多半还没铺,`enginectl restart` 不会强启一个禁用单元——2026-08-10
   设计修正,见 `infra/systemd/enginectl`)。启用前置只剩一条:核对单元里的

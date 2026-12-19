@@ -130,7 +130,7 @@ The UI route `/api-keys` is the React Router path users see; the backend endpoin
   (`GPU-d24ed424-5712-55e9-9b95-77d997ac80dc`)**ComfyUI 主用**(三个按需例外,都是 `gpu: 1`、非常驻,与 ComfyUI 互让显存(见下方「GPU 1 双向让位」):2026-09-27 的
   Qwen3-VL-Reranker-8B(ttl 1h),2026-12-17 的 WeMM-Video 35B NVFP4(~38 GiB,ttl 10 分钟,调用方可用 API key 唤醒,
   见 `docs/wemm-video.md`)和 Fish Audio Drama 3(~43 GiB,ttl 1h,见「Fish Audio Drama 3」节)。
-  **后两个装不下同一张卡**:ComfyUI 空闲 47 + 38 + 43 > 95.6 GiB,后加载的一方会先让闲着的一方让位,对方在忙(腾完仍差超过 1 GiB)或等 ComfyUI 渲染超过 `NOUS_GPU_YIELD_WAIT_SECONDS`(600 秒)都报 `ModelLoadError`),systemd 单元用 UUID 钉卡
+  **后两个装不下同一张卡**:ComfyUI 空闲 47 + 38 + 43 > 95.6 GiB,后加载的一方会先让闲着的一方让位,对方在忙(腾完仍差超过 1 GiB)或等 ComfyUI 渲染超过 `NOUS_GPU_YIELD_WAIT_SECONDS`(600 秒)都报 `GpuBusyError`(503 `gpu_busy`,下次调用重试)),systemd 单元用 UUID 钉卡
   (索引随插拔漂移,UUID 不会;MOSS ASR 子进程同理用 UUID)。2026-09-20 原先两张 RTX 3090
   (旧索引 0/2,NVLink 互联)已物理拔除,`hardware.yaml` 的跨卡组 `llm-tp` 随之删除,现在
   只有 `llm`/`tts` 两个**单卡组**(`image` 组已随图像引擎删除,见「图像引擎」节),**没有
@@ -140,21 +140,26 @@ The UI route `/api-keys` is the React Router path users see; the backend endpoin
   以下 TP 相关代码路径原样保留,只是现在走不到,除非将来买入同型号第二张卡。
 - **GPU 1 双向让位**(2026-12-18,spec `docs/superpowers/specs/2026-12-18-gpu1-yield-design.md`,
   唯一实现 `services/gpu_yield.py`):要显存的一方让**闲着**的一方卸载,在跑的绝不打断。
-  加载方向(`load_model` → `room_for_load`,只看显式钉到这张卡的模型):不够时拿渲染锁 → 等
-  ComfyUI 队列空(上限 `NOUS_GPU_YIELD_WAIT_SECONDS`,默认 600,超时 `ModelLoadError`)→ 重量,
-  仍不够才请 ComfyUI 释放 → 再不够按最久未用卸闲着的引擎模型 → 还差超过 1 GiB(剩下的都在忙)就
-  `ModelLoadError` 点名它们,不去起必然 OOM 的服务(量不到显存则照旧加载);**加载期间一直拿着渲染锁**。
-  渲染方向(`render_serialized` 提交前 → `make_room_for_render`):引擎模型在这张卡上占得超过
-  「总量 − `NOUS_COMFY_MIN_GB`(默认 48)」(95.6 − 48 = 47.6 GiB)时卸闲着的 —— **单独一个 Drama 3(43)或
+  加载方向(`load_model` → `room_for_load`,只管显式钉到这张卡的模型;自动选卡落到这张卡的不排队、不让位):
+  先拿**卡锁**(同卡加载一个接一个,量显存在拿到之后)→ 不够时拿渲染锁 → 等 ComfyUI 队列空(等卡锁与等渲染
+  共用 `NOUS_GPU_YIELD_WAIT_SECONDS` 一个截止,默认 600,≤0 = 不等、忙就立刻失败)→ 重量,仍不够才请 ComfyUI
+  释放并等读数落定(≤10 秒)→ 再不够按最久未用卸闲着的引擎模型 → 还差超过 1 GiB 就失败,点名正忙的引擎模型
+  (卡上没有就说是 ComfyUI/其它进程占着),不去起必然 OOM 的服务(量不到显存则照旧加载)。等超时与腾不够都是
+  `GpuBusyError`(`gpu_busy`,503):**不粘住** —— 不记进 `_load_failures`,画布下次运行重试,warmup 下次
+  不带 `retry=true` 也重新加载。加载本身超过 `NOUS_GPU_YIELD_HOLD_SECONDS`(默认 300,≤0 关;从加载开始计,
+  不含排队)就把渲染锁还给出图,卡锁仍拿到加载结束。
+  渲染方向(`render_serialized` 提交前 → `make_room_for_render`,前端进度显示「为出图腾显存」):引擎模型在这张卡上
+  占得超过「总量 − `NOUS_COMFY_MIN_GB`(默认 48)」(95.6 − 48 = 47.6 GiB)时卸闲着的 —— **单独一个 Drama 3(43)或
   WeMM-Video(38)不超线,渲染不会让它让位**,要两个同时在卡上才会;只试锁不等锁,出错只 warning,**绝不让渲染失败**。
   让位卸完后提交前再查一次任务是否已取消。
-  闲着 = 非常驻、无引用、不在 `_in_use`、锁空着、加载满 60 秒,且引擎报的在处理请求数为 0
-  **并且** `last_used` 早于 60 秒(`IDLE_GRACE_SECONDS`;vLLM 只数进了调度器的请求,还在接收/分词的大请求
-  读出来是 0)—— 数据面请求 manager 看不见,vLLM 靠 `/metrics` 的 running + waiting 判忙;报不了
-  (Strata、Fish Drama 3)就只看 `last_used` 早于 600 秒(`UNKNOWN_ACTIVITY_GRACE_SECONDS`,last_used 是
-  请求开始时记的,长生成远超 60 秒)。让位 = 非 force 卸载,不 stash;引擎列表的 `status_detail` 写原因
-  (「为 ComfyUI 渲染让出 GPU 1 · HH:MM」,不是今天的写 `MM-DD HH:MM`/「为了加载 X 让出 GPU 1 · …」,等待中「等待 ComfyUI
-  渲染结束(已等 N 秒)」)。卡号 `NOUS_COMFY_GPU`(默认 "1",空 = 关);只在后端主进程
+  闲着 = 非常驻、无引用、不在 `_in_use`(画布 llm/audio 节点运行期间会标记)、锁空着、加载满 60 秒、卸载真能还显存
+  (`unload_frees_gpu`;只断连接的 —— 普通 LocalChat/Strata、连上别人起的 vLLM —— 永不让位),且引擎自报在处理
+  请求数为 0 **并且** `last_used` 早于 60 秒(`IDLE_GRACE_SECONDS`)。自报:vLLM `/metrics` running + waiting,
+  Fish 数在处理的请求,Strata 读 llama.cpp `/slots` 的 `is_processing`;报不了的就只看 `last_used` 早于 600 秒
+  (`UNKNOWN_ACTIVITY_GRACE_SECONDS`)。让位 = 非 force 卸载,不 stash;被取消的卸载会等卸载线程结束再放模型锁。
+  引擎列表 `status_detail`:让位原因(「为 ComfyUI 渲染让出 GPU 1 · HH:MM」,不是今天的写 `MM-DD HH:MM`/「为了加载 X
+  让出 GPU 1 · …」)与加载阶段(「等待 GPU 1 上另一个模型加载完(已等 N 秒)」「等待 ComfyUI 渲染结束(已等 N 秒)」
+  「正在为它腾出 GPU 1 的显存」「加载中」)。卡号 `NOUS_COMFY_GPU`(默认 "1",空 = 关);只在后端主进程
   (`coordinate_with_comfy=True`)生效,nvidia-smi 量不到就完全不介入。
 - **放置决策只在 `ModelManager._resolve_placement` 一处**。适配器(vLLM/SGLang)只执行
   传下来的 `device`/`gpus`,**绝不自己换卡** —— 适配器自作主张换卡会造成「预算按 A 卡算、

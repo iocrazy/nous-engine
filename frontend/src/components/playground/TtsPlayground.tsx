@@ -57,8 +57,13 @@ function clipSummary(voice: LibraryVoice): string {
   return `${voice.clips.length} 段${seconds ? ` · ${seconds.toFixed(0)} 秒` : ''}`
 }
 
-/** 后端 `_loading_states` 的英文占位(加载进行中的阶段名):徽标已写「加载中…」,不再重复显示。 */
-const LOADING_PLACEHOLDERS = new Set(['Starting...', 'Loading model...'])
+/** 后端 `_loading_states` 的英文阶段名与 `_load_phase_detail` 的「加载中」→ 显示的中文。 */
+const LOAD_PHASE_TEXT: Record<string, string> = {
+  'Starting...': '启动中…',
+  'Loading model...': '加载中…',
+  'Applying launch parameters...': '正在应用启动参数…',
+  '加载中': '加载中…',
+}
 
 function ModelPanel({ model, models, onModel }: {
   model: string; models: string[]; onModel: (m: string) => void
@@ -76,6 +81,10 @@ function ModelPanel({ model, models, onModel }: {
   const label = status === 'loaded' ? '已加载' : status === 'loading' ? '加载中…'
     : hosted ? '由 ComfyUI 托管'
     : status === 'failed' ? '加载失败' : status === 'unloaded' ? '未加载' : '查询中…'
+  const rawDetail = engine?.status_detail ?? ''
+  const detail = LOAD_PHASE_TEXT[rawDetail] ?? rawDetail
+  // 加载在排队(等另一个加载 / 等渲染):那条 detail 已经说清楚了,不再叠一句通用提示。
+  const waiting = status === 'loading' && detail.startsWith('等待')
   return (
     <section className="tts-block" aria-label="模型">
       <h3>模型</h3>
@@ -96,7 +105,7 @@ function ModelPanel({ model, models, onModel }: {
           disabled={status !== 'unloaded' && status !== 'failed' || load.isPending}
           onClick={() => load.mutate(model)}>{hosted ? '改由引擎加载' : '加载模型'}</button>
       )}
-      {status !== 'loaded' && (
+      {status !== 'loaded' && !waiting && (
         <p className="tts-hint" role="status">
           {rendering
             ? hosted
@@ -107,10 +116,11 @@ function ModelPanel({ model, models, onModel }: {
             : '加载约 40 秒。加载后 GPU 1 只剩 2–6 GiB,ComfyUI 暂时不能出图;闲置 1 小时自动卸载。'}
         </p>
       )}
-      {engine?.status_detail && !LOADING_PLACEHOLDERS.has(engine.status_detail) && (engine.status === 'failed'
-        ? <p className="tts-error" role="alert">{engine.status_detail}</p>
-        // 未加载 / 加载中也说原因:为 ComfyUI 让出了 GPU 1、在等渲染结束(列表缓存约 30 秒,可能滞后)。
-        : engine.status !== 'loaded' && <p className="tts-hint">{engine.status_detail}</p>)}
+      {detail && detail !== label && (engine?.status === 'failed'
+        ? <p className="tts-error" role="alert">{detail}</p>
+        // 未加载 / 加载中也说原因与阶段:为 ComfyUI 让出了 GPU 1、在等渲染结束、启动中
+        // (徽标已写「加载中…」的不重复;列表缓存约 30 秒,可能滞后)。
+        : engine?.status !== 'loaded' && <p className="tts-hint">{detail}</p>)}
     </section>
   )
 }

@@ -21,12 +21,19 @@ from src.models.tts_usage import TTSUsage
 @pytest.fixture
 async def seeded(db_session):
     """Seeds 3 today-LLM + 1 yesterday-LLM + 1 today-TTS plus 3 keys
-    (one bound, one orphan, one with active grant). Uses small offsets
-    from `now` so the window math doesn't trip on the start-of-day
-    boundary regardless of when the test runs."""
+    (one bound, one orphan, one with active grant).
+
+    "Today" is the endpoint's: from UTC midnight up to the request. The
+    today rows sit inside that window as fractions of the time elapsed
+    since midnight — fixed minutes before `now` fell into yesterday when
+    the suite ran in the first few minutes after UTC midnight."""
     now = datetime.now(timezone.utc)
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    one_min = timedelta(minutes=1)
+    elapsed = now - today_start
+
+    def today_at(i: int) -> datetime:
+        """i = 1 newest … 4 oldest, all within [today_start, now]."""
+        return today_start + elapsed * (5 - i) / 5
 
     svc_a = ServiceInstance(
         name="svc-a", type="inference", status="active",
@@ -77,17 +84,17 @@ async def seeded(db_session):
         LLMUsage(
             instance_id=svc_a.id, api_key_id=key_with_grant.id,
             model="qwen", prompt_tokens=10, completion_tokens=20, total_tokens=30,
-            duration_ms=100, created_at=now - one_min,
+            duration_ms=100, created_at=today_at(1),
         ),
         LLMUsage(
             instance_id=svc_a.id, api_key_id=key_with_grant.id,
             model="qwen", prompt_tokens=5, completion_tokens=15, total_tokens=20,
-            duration_ms=150, created_at=now - 2 * one_min,
+            duration_ms=150, created_at=today_at(2),
         ),
         LLMUsage(
             instance_id=svc_b.id, api_key_id=key_with_grant.id,
             model="claude", prompt_tokens=100, completion_tokens=200, total_tokens=300,
-            duration_ms=200, created_at=now - 3 * one_min,
+            duration_ms=200, created_at=today_at(3),
         ),
         # yesterday — clearly before today_start
         LLMUsage(
@@ -97,7 +104,7 @@ async def seeded(db_session):
         ),
         TTSUsage(
             engine="cosyvoice", characters=10, duration_ms=80,
-            created_at=now - 4 * one_min,
+            created_at=today_at(4),
         ),
     ])
     await db_session.commit()
