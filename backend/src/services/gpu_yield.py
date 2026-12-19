@@ -103,6 +103,18 @@ def comfy_min_gb() -> float:
     return _env_float("NOUS_COMFY_MIN_GB", 48.0)
 
 
+def park_seconds() -> float:
+    """让位休眠的模型最多睡多久(秒),到点杀进程;`NOUS_GPU_PARK_SECONDS`,默认 1800,
+    ≤ 0 = 不休眠(让位一律照旧杀进程)。spec 2026-12-19 wemm-video-sleep-on-yield。"""
+    return _env_float("NOUS_GPU_PARK_SECONDS", 1800.0)
+
+
+def park_min_free_ram_gb() -> float:
+    """休眠后整机至少还要剩这么多可用内存(GB);`NOUS_GPU_PARK_MIN_FREE_RAM_GB`,默认 16。
+    休眠前按「备份量 + 它」查,休眠期间低于它就从最早休眠的开始杀。"""
+    return _env_float("NOUS_GPU_PARK_MIN_FREE_RAM_GB", 16.0)
+
+
 async def _budget(card: int) -> tuple[float, float]:
     """(总量, 空闲) GB;量不到是 (0, 0)。"""
     return await asyncio.to_thread(group_budget_gb, [card])

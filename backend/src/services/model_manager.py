@@ -6,6 +6,7 @@ import inspect
 import logging
 import time
 from contextlib import suppress
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Awaitable, Callable, Collection
 
@@ -22,7 +23,7 @@ logger = logging.getLogger(__name__)
 # Re-export so existing `from src.services.model_manager import
 # ModelLoadError, ModelNotFoundError` keeps working (these moved to
 # src.errors so they share the NousError envelope path).
-__all__ = ["GpuBusyError", "ModelLoadError", "ModelManager", "ModelNotFoundError"]
+__all__ = ["GpuBusyError", "ModelLoadError", "ModelManager", "ModelNotFoundError", "ParkedModel"]
 
 
 class _Placement(BaseModel):
@@ -59,12 +60,33 @@ class LoadedModel(BaseModel):
         self.last_used = time.monotonic()
 
     def cards(self) -> list[int]:
-        """这个模型占着哪几张卡 —— 「gpu_indices 优先、退回主卡」这条回退逻辑的唯一实现
-        (evict_lru 等处共用)。"""
-        idxs = [int(i) for i in (self.gpu_indices or []) if i is not None and i >= 0]
-        if idxs:
-            return idxs
-        return [self.gpu_index] if self.gpu_index is not None and self.gpu_index >= 0 else []
+        """这个模型占着哪几张卡(evict_lru 等处共用)。"""
+        return _cards_of(self.gpu_index, self.gpu_indices)
+
+
+def _cards_of(gpu_index: int | None, gpu_indices: list[int] | None) -> list[int]:
+    """「gpu_indices 优先、退回主卡」这条回退逻辑的唯一实现(LoadedModel 与 ParkedModel 共用)。"""
+    idxs = [int(i) for i in (gpu_indices or []) if i is not None and i >= 0]
+    if idxs:
+        return idxs
+    return [gpu_index] if gpu_index is not None and gpu_index >= 0 else []
+
+
+@dataclass
+class ParkedModel:
+    """让位时休眠的模型(spec 2026-12-19 wemm-video-sleep-on-yield):进程还在、权重在内存,
+    下次 load_model 几秒唤醒。**不在 `_models` 里** —— 对数据面、TTL、held_gb、闲着判断来说它
+    就是没加载(数据面照旧 503,不会把请求发给在睡的 vLLM)。与旧的 stash(`LoadedModel.stashed`,
+    条目留在 `_models`)无关。"""
+
+    spec: ModelSpec
+    adapter: InferenceAdapter
+    gpu_index: int
+    gpu_indices: list[int] = field(default_factory=list)
+    parked_at: float = field(default_factory=time.monotonic)
+
+    def cards(self) -> list[int]:
+        return _cards_of(self.gpu_index, self.gpu_indices)
 
 
 class ModelManager:
@@ -125,6 +147,9 @@ class ModelManager:
         self._last_attempt_gpus: dict[str, list[int]] = {}
         # GPU 1 让位:model_id → (原因, time.time())。让位卸载时写,重新加载成功后清。
         self._yields: dict[str, tuple[str, float]] = {}
+        # GPU 1 让位时休眠的模型(spec 2026-12-19):model_id → ParkedModel。只有 yield_model 放进来;
+        # 唤醒成功挪回 _models,到期 / 进程死了 / 内存紧 / 手动卸载 / 唤醒失败时杀进程并删掉。
+        self._parked: dict[str, ParkedModel] = {}
         # GPU 1 让位:在 ComfyUI 那张卡上加载的模型走到哪一步(`room_for_load` 写,退出时清):
         # waiting_load(等卡锁)/ waiting_render(等渲染锁或 ComfyUI 队列)/ making_room / loading。
         self._load_phase: dict[str, str] = {}
@@ -742,7 +767,11 @@ class ModelManager:
                     need = await asyncio.to_thread(self.needed_gb, model_id, spec, cards)
                 except Exception:  # noqa: BLE001 — 量不出来 = 不介入,照旧加载
                     logger.exception("估算 %r 要多少显存失败,跳过 GPU 让位", model_id)
+            # 让位时休眠的模型也走同一个 room_for_load(排队、等渲染、腾地方):唤醒要把权重搬回显存,
+            # 和冷启动一样是放置变化。唤醒不了(进程死了 / 唤醒失败)就杀掉旧进程,在块内照旧冷启动。
             async with gpu_yield.room_for_load(self, model_id, need, cards):
+                if model_id in self._parked and await self._wake_parked(model_id):
+                    return
                 await self._place_and_load(model_id, spec, adapter_factory)
 
     async def _place_and_load(
@@ -857,7 +886,49 @@ class ModelManager:
         unloaded unless *force=True*.
         """
         async with self._lock_for(model_id):
+            if model_id not in self._models and model_id in self._parked:
+                # 休眠中的模型:手动卸载(不论 force)= 杀掉休眠的进程。
+                return await self._discard_parked_holding_lock(model_id)
             return await self._unload_holding_lock(model_id, force)
+
+    async def _kill_adapter(
+        self, model_id: str, adapter: InferenceAdapter, forget: Callable[[], None]
+    ) -> None:
+        """在线程里跑 adapter.unload(杀进程),调用方被取消也等它跑完 —— 「杀适配器、扛住取消」
+        的唯一实现(卸载已加载的、杀休眠的共用)。
+
+        unload 同步杀 vLLM 子进程(SIGTERM→wait(10s)→SIGKILL→wait(5s),最长 ~15s)。
+        直接在事件循环上跑会冻结所有 API/SSE/WS(round-review C2)。
+
+        线程里的 unload 取消不了:调用方被取消时它照样跑完、适配器照样被卸掉。所以被取消时先
+        `forget()`(摘掉指向它的条目),否则字典里留一个指向已卸载适配器的条目(get_adapter 会把它
+        交给下一个请求)。摘掉之后**仍拿着模型锁等线程跑完**再抛 CancelledError:否则同一模型的
+        重新加载会在旧进程还没退出时开始(两份同时占卡)。等待期间再被取消也继续等,线程的异常
+        只记日志。正常结束时不调 `forget`,由调用方自己摘;线程的异常照常抛给调用方。
+        """
+        unloading = asyncio.ensure_future(asyncio.to_thread(adapter.unload))
+        try:
+            await asyncio.shield(unloading)
+        except asyncio.CancelledError:
+            forget()
+            logger.warning("Unload of %r was cancelled; waiting for its thread to finish",
+                           model_id)
+            # asyncio.wait 不把 future 的异常抛出来(shield 会):线程出错不能顶替 CancelledError。
+            while not unloading.done():
+                with suppress(asyncio.CancelledError):
+                    await asyncio.wait({unloading})
+            if not unloading.cancelled() and unloading.exception() is not None:
+                logger.error("Unloading %r failed after the caller was cancelled: %s",
+                             model_id, unloading.exception())
+            raise
+
+    def _forget_loaded(self, model_id: str, entry: LoadedModel) -> None:
+        if self._models.get(model_id) is entry:
+            del self._models[model_id]
+
+    def _forget_parked(self, model_id: str, rec: ParkedModel) -> None:
+        if self._parked.get(model_id) is rec:
+            del self._parked[model_id]
 
     async def _unload_holding_lock(self, model_id: str, force: bool) -> bool:
         """unload_model 的本体;调用方必须已持有该模型的锁(yield_model 只试一次拿锁)。"""
@@ -888,34 +959,173 @@ class ModelManager:
                 )
                 return False
 
-        # unload 同步杀 vLLM 子进程(SIGTERM→wait(10s)→SIGKILL→wait(5s),最长 ~15s)。
-        # 直接在事件循环上跑会冻结所有 API/SSE/WS。in-use 硬守卫上面已在锁内查过 →
-        # to_thread 安全(不会卸载正在 infer 的 adapter)。round-review C2。
-        #
-        # 线程里的 unload 取消不了:调用方被取消时它照样跑完、适配器照样被卸掉。所以被取消也要
-        # 摘掉条目,否则 _models 留一个指向已卸载适配器的条目(get_adapter 会把它交给下一个请求)。
-        # 摘掉之后**仍拿着模型锁等线程跑完**再抛 CancelledError:否则同一模型的重新加载会在旧
-        # 进程还没退出时开始(两份同时占卡)。等待期间再被取消也继续等,线程的异常只记日志。
-        unloading = asyncio.ensure_future(asyncio.to_thread(entry.adapter.unload))
-        try:
-            await asyncio.shield(unloading)
-        except asyncio.CancelledError:
-            if self._models.get(model_id) is entry:
-                del self._models[model_id]
-            logger.warning("Unload of %r was cancelled; waiting for its thread to finish",
-                           model_id)
-            # asyncio.wait 不把 future 的异常抛出来(shield 会):线程出错不能顶替 CancelledError。
-            while not unloading.done():
-                with suppress(asyncio.CancelledError):
-                    await asyncio.wait({unloading})
-            if not unloading.cancelled() and unloading.exception() is not None:
-                logger.error("Unloading %r failed after the caller was cancelled: %s",
-                             model_id, unloading.exception())
-            raise
-        if self._models.get(model_id) is entry:
-            del self._models[model_id]
+        # in-use 硬守卫上面已在锁内查过 → to_thread 安全(不会卸载正在 infer 的 adapter)。
+        await self._kill_adapter(model_id, entry.adapter,
+                                 lambda: self._forget_loaded(model_id, entry))
+        self._forget_loaded(model_id, entry)
         logger.info("Unloaded model %r", model_id)
         return True
+
+    # ------------------------------------------------------------------
+    # 让位休眠(spec 2026-12-19 wemm-video-sleep-on-yield)
+    # ------------------------------------------------------------------
+
+    def parked_model_ids(self) -> list[str]:
+        """让位时休眠、还没被杀的模型(进程在、权重在内存)。"""
+        return list(self._parked)
+
+    def is_parked(self, model_id: str) -> bool:
+        return model_id in self._parked
+
+    @staticmethod
+    def _available_ram_gb() -> float:
+        import psutil  # noqa: PLC0415 — 经模块读,测试 monkeypatch psutil.virtual_memory
+
+        return psutil.virtual_memory().available / 1024**3
+
+    @staticmethod
+    def _parked_alive(rec: ParkedModel) -> bool:
+        try:
+            return bool(rec.adapter.process_alive())  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001 — 问不出来当它死了:杀掉比唤醒一个不明状态的进程稳
+            return False
+
+    async def _try_park(self, model_id: str, entry: LoadedModel) -> bool:
+        """让位时尝试休眠代替杀进程;调用方已拿模型锁且确认闲着。成功 → 条目从 `_models` 挪到
+        `_parked`,True。不能休眠(适配器不支持 / 关了 / 内存不够)或休眠失败 → False,调用方照旧杀。
+        休眠中被取消 → 杀掉进程、两边都不留,再抛 CancelledError。"""
+        from src.services import gpu_yield  # noqa: PLC0415
+
+        adapter = entry.adapter
+        if not adapter.supports_sleep or gpu_yield.park_seconds() <= 0:
+            return False
+        try:
+            free_gb = self._available_ram_gb()
+        except Exception:  # noqa: BLE001 — 量不到内存就不冒险休眠
+            logger.warning("读不到可用内存,让位时不休眠 %r,照旧杀进程", model_id)
+            return False
+        need_gb = adapter.sleep_ram_gb + gpu_yield.park_min_free_ram_gb()
+        if free_gb < need_gb:
+            logger.info("让位时不休眠 %r:可用内存 %.1fG < 备份 %.1fG + 留 %.1fG,照旧杀进程",
+                        model_id, free_gb, adapter.sleep_ram_gb, need_gb - adapter.sleep_ram_gb)
+            return False
+        start = time.monotonic()
+        try:
+            await adapter.sleep()  # type: ignore[attr-defined]
+        except asyncio.CancelledError:
+            # 睡到一半的进程状态不明:杀掉、两边都不留(_parked 里本来就没有它)。
+            logger.warning("休眠 %r 时被取消,杀掉进程", model_id)
+            try:
+                await self._kill_adapter(model_id, adapter,
+                                         lambda: self._forget_loaded(model_id, entry))
+            except Exception:  # noqa: BLE001 — 线程的异常不能顶替 CancelledError
+                logger.exception("杀掉休眠到一半的 %r 时出错", model_id)
+            finally:
+                self._forget_loaded(model_id, entry)
+            raise
+        except Exception as exc:  # noqa: BLE001 — 休眠失败照旧杀进程
+            logger.warning("休眠 %r 失败,照旧杀进程:%s", model_id, exc)
+            return False
+        self._forget_loaded(model_id, entry)
+        self._parked[model_id] = ParkedModel(
+            spec=entry.spec, adapter=adapter, gpu_index=entry.gpu_index,
+            gpu_indices=list(entry.gpu_indices))
+        logger.info("让位休眠模型 %r 用时 %.1fs(权重约 %.1fG 进内存)",
+                    model_id, time.monotonic() - start, adapter.sleep_ram_gb)
+        return True
+
+    async def _wake_parked(self, model_id: str) -> bool:
+        """load_model 在 room_for_load 块内调(已拿模型锁)。唤醒成功 → 挪回 `_models`,True。
+        进程已死 / 唤醒失败 → 杀掉旧进程、删掉记录,False(调用方接着冷启动,绝不让新旧两份同时
+        占卡)。唤醒中被取消 → 杀掉、删掉,再抛 CancelledError。"""
+        rec = self._parked[model_id]
+        if not self._parked_alive(rec):
+            logger.warning("休眠的 %r 进程已经没了,冷启动", model_id)
+            await self._kill_quietly(model_id, rec)
+            return False
+        start = time.monotonic()
+        try:
+            await rec.adapter.wake_up()  # type: ignore[attr-defined]
+        except asyncio.CancelledError:
+            logger.warning("唤醒 %r 时被取消,杀掉进程", model_id)
+            await self._kill_quietly(model_id, rec)
+            raise
+        except Exception as exc:  # noqa: BLE001 — 唤醒失败就冷启动
+            logger.warning("唤醒 %r 失败,杀掉后冷启动:%s", model_id, exc)
+            await self._kill_quietly(model_id, rec)
+            return False
+        self._forget_parked(model_id, rec)
+        self._models[model_id] = LoadedModel(
+            spec=rec.spec, adapter=rec.adapter, gpu_index=rec.gpu_index,
+            gpu_indices=list(rec.gpu_indices))
+        self._references.setdefault(model_id, set())
+        self._load_failures.pop(model_id, None)
+        self._yields.pop(model_id, None)
+        logger.info("唤醒 %r 用时 %.1fs", model_id, time.monotonic() - start)
+        return True
+
+    async def _kill_quietly(self, model_id: str, rec: ParkedModel) -> None:
+        """杀掉休眠的进程并删掉记录;unload 线程自己的异常只记日志(进程状态已不可信,记录照删)。"""
+        try:
+            await self._kill_adapter(model_id, rec.adapter,
+                                     lambda: self._forget_parked(model_id, rec))
+        except Exception:  # noqa: BLE001
+            logger.exception("杀掉休眠的 %r 时出错", model_id)
+        finally:
+            self._forget_parked(model_id, rec)
+
+    async def _discard_parked_holding_lock(self, model_id: str) -> bool:
+        rec = self._parked.get(model_id)
+        if rec is None:
+            return False
+        await self._kill_quietly(model_id, rec)
+        logger.info("杀掉休眠的模型 %r", model_id)
+        self._notify_state_change(model_id)
+        return True
+
+    async def discard_parked(self, model_id: str) -> bool:
+        """杀掉一个休眠的模型(拿模型锁);True = 确实杀了一个。"""
+        async with self._lock_for(model_id):
+            return await self._discard_parked_holding_lock(model_id)
+
+    async def discard_parked_on(self, card: int) -> list[str]:
+        """杀掉落在 `card` 上的所有休眠模型,返回它们的 id。"""
+        killed: list[str] = []
+        for mid, rec in list(self._parked.items()):
+            if card in rec.cards() and await self.discard_parked(mid):
+                killed.append(mid)
+        return killed
+
+    async def _check_parked(self) -> None:
+        """check_idle_models 的休眠部分:到期的、进程死了的杀掉;整机可用内存低于下限时
+        从最早休眠的开始杀,每杀一个重量一次。模型锁被占的(正在唤醒)跳过。"""
+        from src.services import gpu_yield  # noqa: PLC0415
+
+        limit = gpu_yield.park_seconds()
+        now = time.monotonic()
+        for mid, rec in list(self._parked.items()):
+            if self._lock_for(mid).locked():
+                continue
+            if limit <= 0 or now - rec.parked_at > limit:
+                logger.info("休眠到期,杀掉 %s", mid)
+            elif not self._parked_alive(rec):
+                logger.warning("休眠的 %s 进程已经没了,清掉记录", mid)
+            else:
+                continue
+            await self.discard_parked(mid)
+
+        floor = gpu_yield.park_min_free_ram_gb()
+        for mid, rec in sorted(self._parked.items(), key=lambda kv: kv[1].parked_at):
+            try:
+                free_gb = self._available_ram_gb()
+            except Exception:  # noqa: BLE001
+                return
+            if free_gb >= floor:
+                return
+            if self._lock_for(mid).locked():
+                continue
+            logger.warning("可用内存 %.1fG 低于 %.1fG,杀掉最早休眠的 %s", free_gb, floor, mid)
+            await self.discard_parked(mid)
 
     def set_model_resident(self, model_id: str, resident: bool) -> bool:
         """切模型的常驻位 —— resident=True → evict_lru/unload(非 force)
@@ -945,7 +1155,8 @@ class ModelManager:
     def get_pid_map(self) -> dict[int, str]:
         """Return {pid: model_id} for all managed processes that have a PID."""
         result: dict[int, str] = {}
-        for mid, entry in self._models.items():
+        # 休眠的进程也还占着 GPU(CUDA 上下文约 3.3G),一并认领,免得显存页把它当成不明进程。
+        for mid, entry in [*self._parked.items(), *self._models.items()]:
             pid = getattr(entry.adapter, "pid", None)
             if pid is not None:
                 result[pid] = mid
@@ -1075,6 +1286,7 @@ class ModelManager:
         for mid in to_unload:
             logger.info("TTL expired: unloading %s", mid)
             await self.unload_model(mid)
+        await self._check_parked()
 
     async def stash_model(self, model_id: str) -> bool:
         """整模型 adapter RAM stash(spec 2026-06-12 PR-2):权重挪 CPU,entry 保留,
@@ -1223,22 +1435,28 @@ class ModelManager:
             entry = self._models.get(model_id)
             if entry is None or not await self._is_idle(model_id, entry, lock_held=True):
                 return False
-            if not await self._unload_holding_lock(model_id, force=False):
+            # 能休眠的(spec 2026-12-19:yaml sleep_on_yield、内存够)先休眠;不行再照旧杀进程。
+            parked = await self._try_park(model_id, entry)
+            if not parked and not await self._unload_holding_lock(model_id, force=False):
                 return False
             self._yields[model_id] = (reason, time.time())
         finally:
             lock.release()
-        logger.info("让位卸载模型 %r:%s", model_id, reason)
-        if self.on_state_change is not None:
-            try:
-                self.on_state_change()
-            except Exception:  # noqa: BLE001 — 回调是尽力而为
-                logger.exception("on_state_change callback failed after yielding %s", model_id)
+        logger.info("让位%s模型 %r:%s", "休眠" if parked else "卸载", model_id, reason)
+        self._notify_state_change(model_id)
         return True
+
+    def _notify_state_change(self, model_id: str) -> None:
+        if self.on_state_change is None:
+            return
+        try:
+            self.on_state_change()
+        except Exception:  # noqa: BLE001 — 回调是尽力而为
+            logger.exception("on_state_change callback failed after changing %s", model_id)
 
     def yield_note(self, model_id: str) -> str | None:
         """被让位卸载的模型的说明:「原因 · HH:MM」(本地时间;不是今天让的写「MM-DD HH:MM」);
-        重新加载成功后为 None。"""
+        还在休眠的写「已休眠:原因 · HH:MM,再次加载约几秒」;重新加载成功后为 None。"""
         rec = self._yields.get(model_id)
         if rec is None:
             return None
@@ -1246,7 +1464,10 @@ class ModelManager:
         when = time.localtime(ts)
         today = time.localtime(time.time())
         fmt = "%H:%M" if when[:3] == today[:3] else "%m-%d %H:%M"
-        return f"{reason} · {time.strftime(fmt, when)}"
+        note = f"{reason} · {time.strftime(fmt, when)}"
+        if model_id in self._parked:
+            return f"已休眠:{note},再次加载约几秒"
+        return note
 
     def set_load_phase(self, model_id: str, phase: str | None) -> None:
         """记下加载走到哪一步(None = 清掉),变了就通知 on_state_change(引擎列表刷新)。"""
