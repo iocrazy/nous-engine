@@ -134,6 +134,15 @@ it('says a load is waiting for ComfyUI to finish rendering', () => {
   expect(screen.getByText('等待 ComfyUI 渲染结束(已等 12 秒)')).toBeInTheDocument()
 })
 
+it.each(['Starting...', 'Loading model...'])(
+  'does not show the English placeholder %s while loading (the badge already says 加载中…)', detail => {
+    engineStatus = 'loading'
+    statusDetail = detail
+    show()
+    expect(screen.queryByText(detail)).not.toBeInTheDocument()
+    expect(screen.getByText('加载中…')).toBeInTheDocument()
+  })
+
 it('still shows a load failure as an alert', () => {
   engineStatus = 'failed'
   statusDetail = '等 ComfyUI 渲染结束超过 600 秒,没有加载'

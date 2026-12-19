@@ -101,7 +101,7 @@ The UI route `/api-keys` is the React Router path users see; the backend endpoin
   `import src.models.xxx` 列表**,否则建表时不存在、用到它的用例报 UndefinedTable。
   被 SIGKILL 的跑批不走 atexit,残留库手动
   `DROP DATABASE "nous_test_…"`。别用 `NOUS_TEST_USE_REAL_DB=1`(直连真库的逃生口,会污染生产数据)。
-- conftest 默认 `NOUS_COMFY_GPU=""`(GPU 1 让位关闭,建 app 的用例不经让位代码跑 nvidia-smi);让位测试自己 monkeypatch 卡号。
+- conftest 直接赋值 `NOUS_COMFY_GPU=""`(不是 setdefault)(GPU 1 让位关闭,建 app 的用例不经让位代码跑 nvidia-smi);让位测试自己 monkeypatch 卡号。
 - **并行**:`uv run pytest tests -n 8`(pytest-xdist,每 worker 各自临时库)本地约 65s,
   串行约 6 分钟;`-n 16` 不会更快。CI 用 `-n auto`。PG `max_connections=100` 是 worker
   数上限的天花板,别在 48 核机器上 `-n auto`。
@@ -130,7 +130,7 @@ The UI route `/api-keys` is the React Router path users see; the backend endpoin
   (`GPU-d24ed424-5712-55e9-9b95-77d997ac80dc`)**ComfyUI 主用**(三个按需例外,都是 `gpu: 1`、非常驻,与 ComfyUI 互让显存(见下方「GPU 1 双向让位」):2026-09-27 的
   Qwen3-VL-Reranker-8B(ttl 1h),2026-12-17 的 WeMM-Video 35B NVFP4(~38 GiB,ttl 10 分钟,调用方可用 API key 唤醒,
   见 `docs/wemm-video.md`)和 Fish Audio Drama 3(~43 GiB,ttl 1h,见「Fish Audio Drama 3」节)。
-  **后两个装不下同一张卡**:ComfyUI 空闲 47 + 38 + 43 > 95.6 GiB,后加载的一方会先让闲着的一方让位,双方都在忙才报 `ModelLoadError`),systemd 单元用 UUID 钉卡
+  **后两个装不下同一张卡**:ComfyUI 空闲 47 + 38 + 43 > 95.6 GiB,后加载的一方会先让闲着的一方让位,对方在忙(腾完仍差超过 1 GiB)或等 ComfyUI 渲染超过 `NOUS_GPU_YIELD_WAIT_SECONDS`(600 秒)都报 `ModelLoadError`),systemd 单元用 UUID 钉卡
   (索引随插拔漂移,UUID 不会;MOSS ASR 子进程同理用 UUID)。2026-09-20 原先两张 RTX 3090
   (旧索引 0/2,NVLink 互联)已物理拔除,`hardware.yaml` 的跨卡组 `llm-tp` 随之删除,现在
   只有 `llm`/`tts` 两个**单卡组**(`image` 组已随图像引擎删除,见「图像引擎」节),**没有
@@ -142,13 +142,18 @@ The UI route `/api-keys` is the React Router path users see; the backend endpoin
   唯一实现 `services/gpu_yield.py`):要显存的一方让**闲着**的一方卸载,在跑的绝不打断。
   加载方向(`load_model` → `room_for_load`,只看显式钉到这张卡的模型):不够时拿渲染锁 → 等
   ComfyUI 队列空(上限 `NOUS_GPU_YIELD_WAIT_SECONDS`,默认 600,超时 `ModelLoadError`)→ 重量,
-  仍不够才请 ComfyUI 释放 → 再不够按最久未用卸闲着的引擎模型;**加载期间一直拿着渲染锁**。
+  仍不够才请 ComfyUI 释放 → 再不够按最久未用卸闲着的引擎模型 → 还差超过 1 GiB(剩下的都在忙)就
+  `ModelLoadError` 点名它们,不去起必然 OOM 的服务(量不到显存则照旧加载);**加载期间一直拿着渲染锁**。
   渲染方向(`render_serialized` 提交前 → `make_room_for_render`):引擎模型在这张卡上占得超过
-  「总量 − `NOUS_COMFY_MIN_GB`(默认 48)」时卸闲着的;只试锁不等锁,出错只 warning,**绝不让渲染失败**。
-  闲着 = 非常驻、无引用、不在 `_in_use`、锁空着、加载满 60 秒,且引擎报的在处理请求数为 0 ——
-  数据面请求 manager 看不见,vLLM 靠 `/metrics` 的 running + waiting 判忙,报不了就改看
-  `last_used` 早于 60 秒。让位 = 非 force 卸载,不 stash;引擎列表的 `status_detail` 写原因
-  (「为 ComfyUI 渲染让出 GPU 1 · HH:MM」/「为了加载 X 让出 GPU 1 · …」,等待中「等待 ComfyUI
+  「总量 − `NOUS_COMFY_MIN_GB`(默认 48)」(95.6 − 48 = 47.6 GiB)时卸闲着的 —— **单独一个 Drama 3(43)或
+  WeMM-Video(38)不超线,渲染不会让它让位**,要两个同时在卡上才会;只试锁不等锁,出错只 warning,**绝不让渲染失败**。
+  让位卸完后提交前再查一次任务是否已取消。
+  闲着 = 非常驻、无引用、不在 `_in_use`、锁空着、加载满 60 秒,且引擎报的在处理请求数为 0
+  **并且** `last_used` 早于 60 秒(`IDLE_GRACE_SECONDS`;vLLM 只数进了调度器的请求,还在接收/分词的大请求
+  读出来是 0)—— 数据面请求 manager 看不见,vLLM 靠 `/metrics` 的 running + waiting 判忙;报不了
+  (Strata、Fish Drama 3)就只看 `last_used` 早于 600 秒(`UNKNOWN_ACTIVITY_GRACE_SECONDS`,last_used 是
+  请求开始时记的,长生成远超 60 秒)。让位 = 非 force 卸载,不 stash;引擎列表的 `status_detail` 写原因
+  (「为 ComfyUI 渲染让出 GPU 1 · HH:MM」,不是今天的写 `MM-DD HH:MM`/「为了加载 X 让出 GPU 1 · …」,等待中「等待 ComfyUI
   渲染结束(已等 N 秒)」)。卡号 `NOUS_COMFY_GPU`(默认 "1",空 = 关);只在后端主进程
   (`coordinate_with_comfy=True`)生效,nvidia-smi 量不到就完全不介入。
 - **放置决策只在 `ModelManager._resolve_placement` 一处**。适配器(vLLM/SGLang)只执行
@@ -350,8 +355,9 @@ The UI route `/api-keys` is the React Router path users see; the backend endpoin
   (`tests/test_fish_drama3_model_config.py`)。conftest 的 Popen 护栏已认 `tools/api_server.py`,
   适配器测试一律 mock `subprocess.Popen`。
 - **放在 GPU 1(Pro 6000)且绝不设常驻**(用户 2026-12-17 决定):ComfyUI 空闲时自己占 ~47 GiB,
-  本模型在载时整卡只剩 2–6 GiB,两边基本不能同时干活 —— 闲着时 ComfyUI 渲染前会让它让位卸载(见「GPU 1 双向让位」)。显存是纯 PyTorch 按需分配,没有比例旋钮。
-  同卡的 WeMM-Video(38 GiB)也和它互斥:后加载的一方先让闲着的那个让位,对方正在处理请求时才加载失败(唤醒 WeMM-Video 拿到 503)。
+  本模型在载时整卡只剩 2–6 GiB,两边基本不能同时干活 —— 单独在卡上时(43 < 95.6 − 48)ComfyUI 渲染**不会**让它让位,
+  只有和 WeMM-Video 一起在卡上(合计超过 47.6 GiB)时渲染前才卸闲着的那个(见「GPU 1 双向让位」)。显存是纯 PyTorch 按需分配,没有比例旋钮。
+  同卡的 WeMM-Video(38 GiB)也和它互斥:后加载的一方先让闲着的那个让位,对方正在处理请求(或等渲染超过 600 秒)时加载失败(唤醒 WeMM-Video 拿到 503)。
 
 - **第二条加载路径:ComfyUI 托管**(2026-12-18,节点 `comfy_nodes/nous_drama3/`,说明 `docs/drama3-in-comfyui.md`)。
   ComfyUI 的显存管理替它让位,但 ComfyUI 必须带 `--disable-cuda-malloc`(否则预热时整个进程 abort),节点的依赖只能

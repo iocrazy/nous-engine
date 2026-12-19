@@ -129,7 +129,8 @@ def _build_engine_info(key: str, cfg: dict, meta, local_dirs: set[str], request:
         status_detail = None
 
     # GPU 1 让位(spec 2026-12-18 gpu1-yield):加载在等 ComfyUI 渲染结束 → 说等了多久;
-    # 被让位卸载的模型 → 说为谁让的。/warmup、画布按需加载不经 _loading_states,这里补成 loading。
+    # 被让位卸载的模型 → 说为谁让的。管理面加载与 /warmup(都经 load_engine)写 _loading_states,
+    # 只有画布按需加载不经它 —— 这里把它补成 loading。
     manager = _get_model_manager(request) if request is not None else None
     if manager is not None and not loaded:
         waited = manager.load_wait_seconds(key)

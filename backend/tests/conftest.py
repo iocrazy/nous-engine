@@ -155,8 +155,9 @@ os.environ["ADMIN_SESSION_SECRET"] = "tests-only-do-not-use-in-prod"
 # routes that test fixtures register on the app after create_app() returns.
 os.environ["NOUS_DISABLE_FRONTEND_MOUNT"] = "1"
 
-# GPU 1 让位默认关:建 app 的用例不经让位代码去跑 nvidia-smi。让位测试自己 monkeypatch 卡号。
-os.environ.setdefault("NOUS_COMFY_GPU", "")
+# GPU 1 让位默认关(直接赋值,不 setdefault:开发机 .env / shell 里的卡号不能漏进测试):
+# 建 app 的用例不经让位代码去跑 nvidia-smi。让位测试自己 monkeypatch 卡号。
+os.environ["NOUS_COMFY_GPU"] = ""
 
 # Image output storage writes to ~/.gstack/outputs/images by default.
 # Redirect to a tmp dir so tests never pollute the developer's real home.

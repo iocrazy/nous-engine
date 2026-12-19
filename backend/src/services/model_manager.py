@@ -69,9 +69,13 @@ class LoadedModel(BaseModel):
 class ModelManager:
     """Unified model lifecycle manager: load, unload, evict, reference-count."""
 
-    # GPU 1 让位(spec 2026-12-18 gpu1-yield):引擎报不了在处理几个请求
-    # (active_requests() → None)时,last_used 早于这么多秒才算闲着。
+    # GPU 1 让位(spec 2026-12-18 gpu1-yield):引擎报在处理 0 个请求时,last_used 还要早于
+    # 这么多秒才算闲着 —— vLLM 只在请求进了调度器才计数,还在接收/解码/分词的大请求读出来是 0。
+    # 也是刚加载的保护期。
     IDLE_GRACE_SECONDS: float = 60.0
+    # 引擎报不了在处理几个请求(active_requests() → None)时,last_used 早于这么多秒才算闲着:
+    # last_used 是请求开始时记的,一次长生成(Strata / Fish Drama 3)远超 60 秒。
+    UNKNOWN_ACTIVITY_GRACE_SECONDS: float = 600.0
     # 只有后端主进程(main.py)置 True:加载前与 ComfyUI 协调腾显存。runner 子进程保持 False。
     coordinate_with_comfy: bool = False
     # 模型状态因让位而变化时调用(main.py 接上 invalidate("engines"));服务层不 import API 层。
@@ -1094,8 +1098,9 @@ class ModelManager:
 
     async def _is_idle(self, model_id: str, entry: LoadedModel, *, lock_held: bool = False) -> bool:
         """闲着 = 非常驻(当前生效口径)、无引用、不在 infer、未 stash、没在加载/卸载
-        (模型锁空着;`lock_held=True` 表示锁是调用方自己拿的),且引擎报的在处理请求数为 0;
-        引擎报不了(None)时改为 last_used 早于 IDLE_GRACE_SECONDS。
+        (模型锁空着;`lock_held=True` 表示锁是调用方自己拿的),且引擎报的在处理请求数为 0
+        **并且** last_used 早于 IDLE_GRACE_SECONDS(vLLM 不计还没进调度器的请求);
+        引擎报不了(None)时改为 last_used 早于 UNKNOWN_ACTIVITY_GRACE_SECONDS。
 
         刚加载不到 IDLE_GRACE_SECONDS 的模型一律不算闲着(不论适配器):否则下一次 GPU 1 加载
         或渲染会在调用方用上它之前就把它让掉。"""
@@ -1113,9 +1118,10 @@ class ModelManager:
             active = await entry.adapter.active_requests()
         except Exception:  # noqa: BLE001 — 报错等同「不知道」
             active = None
+        quiet_for = time.monotonic() - entry.last_used
         if active is None:
-            return time.monotonic() - entry.last_used > self.IDLE_GRACE_SECONDS
-        return active == 0
+            return quiet_for >= self.UNKNOWN_ACTIVITY_GRACE_SECONDS
+        return active == 0 and quiet_for >= self.IDLE_GRACE_SECONDS
 
     async def idle_models_on(self, card: int) -> list[str]:
         """落在 `card` 上、闲着的模型,按 last_used 升序(最久没用的先让)。"""
@@ -1160,12 +1166,16 @@ class ModelManager:
         return True
 
     def yield_note(self, model_id: str) -> str | None:
-        """被让位卸载的模型的说明:「原因 · HH:MM」(本地时间);重新加载成功后为 None。"""
+        """被让位卸载的模型的说明:「原因 · HH:MM」(本地时间;不是今天让的写「MM-DD HH:MM」);
+        重新加载成功后为 None。"""
         rec = self._yields.get(model_id)
         if rec is None:
             return None
         reason, ts = rec
-        return f"{reason} · {time.strftime('%H:%M', time.localtime(ts))}"
+        when = time.localtime(ts)
+        today = time.localtime()
+        fmt = "%H:%M" if when[:3] == today[:3] else "%m-%d %H:%M"
+        return f"{reason} · {time.strftime(fmt, when)}"
 
     def load_wait_seconds(self, model_id: str) -> int | None:
         """这个模型的加载已经等了几秒(在等 ComfyUI 渲染结束);没在等 → None。"""

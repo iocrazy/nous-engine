@@ -54,8 +54,9 @@ ComfyUI 托管的 Drama 3 再加 43。
 一个已加载的引擎模型同时满足才算闲着:非常驻(读当前生效的 resident)、没有引用、不在 `_in_use`、没有正在加载、
 没有 stash,并且:
 
-- 适配器能报告在跑的请求数(vLLM:`/metrics` 的 `vllm:num_requests_running` + `vllm:num_requests_waiting`)→ 为 0;
-- 报告不了 → 最后一次使用在 60 秒之前。
+- 适配器能报告在跑的请求数(vLLM:`/metrics` 的 `vllm:num_requests_running` + `vllm:num_requests_waiting`)→ 为 0,
+  **且**最后一次使用在 60 秒之前(vLLM 只数进了调度器的请求,还在接收/解码/分词的大请求读出来是 0);
+- 报告不了 → 最后一次使用在 600 秒之前(最后一次使用是请求开始时记的,一次长生成远超 60 秒)。
 
 数据面请求(`/v1/chat/completions` 等)不标 `_in_use`,所以必须问 vLLM 本身;否则会在 WeMM-Video 处理视频时把它卸掉。
 

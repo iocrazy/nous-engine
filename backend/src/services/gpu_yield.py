@@ -3,7 +3,8 @@
 本模块管**加载方向**:`ModelManager.load_model` 落到 ComfyUI 那张卡、而卡上不够时,
 `room_for_load` 先拿渲染锁(`comfy_bridge._SEM`)→ 等 ComfyUI 自己的队列空 → 请 ComfyUI
 释放 → 还不够就按最久未用卸载这张卡上闲着的引擎模型,然后**拿着渲染锁**让调用方加载,
-防止刚腾出的显存被新渲染抢走。
+防止刚腾出的显存被新渲染抢走。腾完仍差超过 `SHORTFALL_TOLERANCE_GB`(剩下的引擎模型都在忙)
+→ ModelLoadError,不加载。
 
 锁的顺序:模型锁(load_model 已拿)→ 渲染锁(这里)→ 全局加载锁(load_model 内部)。
 卸别的模型走 `ModelManager.yield_model`,它对模型锁只试一次,不会在这里等出死锁。
@@ -38,6 +39,8 @@ logger = logging.getLogger(__name__)
 
 # 等 ComfyUI 自己的队列(直接在 ComfyUI 界面提交的任务)清空时的轮询间隔(测试改小)。
 QUEUE_POLL_SECONDS = 2.0
+# 腾完仍差超过这么多(GiB)就不加载(卡上剩下的引擎模型都在忙);差得更少算量的口径误差,照旧加载。
+SHORTFALL_TOLERANCE_GB = 1.0
 
 
 def comfy_card() -> int | None:
@@ -113,8 +116,9 @@ async def room_for_load(
 ) -> AsyncIterator[None]:
     """在 ComfyUI 那张卡上为 `model_id`(要 `need_gb`)腾地方;块内(加载期间)一直拿着渲染锁。
 
-    渲染锁在任何退出路径(加载失败、等待超时、被取消)都会释放。腾完仍不够也照旧放行 ——
-    装不装得下由加载本身(显式钉卡的容量检查 / 适配器)判定并报错。
+    渲染锁在任何退出路径(加载失败、等待超时、被取消)都会释放。腾完仍差超过
+    `SHORTFALL_TOLERANCE_GB` → ModelLoadError,点名卡上还在的(正忙的)引擎模型 —— 不去起
+    一个必然 OOM 的服务。差得更少、或腾完量不到显存(free 0)照旧放行,由加载本身判定。
     """
     card = comfy_card()
     if (not manager.coordinate_with_comfy or card is None or card not in cards
@@ -165,6 +169,13 @@ async def room_for_load(
                 free = await _free_gb(card)
                 if free >= need_gb:
                     break
+        if 0 < free < need_gb - SHORTFALL_TOLERANCE_GB:
+            busy = sorted(mid for mid, entry in manager._models.items()
+                          if mid != model_id and card in entry.cards())
+            raise ModelLoadError(
+                model_id,
+                f"GPU {card} 腾完仍只剩 {free:.1f}G(要 {need_gb:.1f}G);"
+                f"这张卡上的引擎模型正忙,没有让位:{', '.join(busy) or '无'}")
         if free < need_gb:
             logger.info("为加载 %r 腾完 GPU %d 仍只剩 %.1fG(要 %.1fG),照旧尝试加载",
                         model_id, card, free, need_gb)

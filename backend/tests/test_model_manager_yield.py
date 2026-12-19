@@ -53,8 +53,8 @@ def _put(mm: ModelManager, mid: str, *, gpu: int = 1, last_used: float | None = 
     entry = LoadedModel(spec=spec, adapter=adapter, gpu_index=gpu, stashed=stashed)
     # 默认早已加载完(过了 IDLE_GRACE_SECONDS),否则刚加载的保护期会让它不算闲着。
     entry.loaded_at = time.monotonic() - 3600 if loaded_at is None else loaded_at
-    if last_used is not None:
-        entry.last_used = last_used
+    # 默认早已用过(过了 IDLE_GRACE_SECONDS / UNKNOWN_ACTIVITY_GRACE_SECONDS)。
+    entry.last_used = time.monotonic() - 3600 if last_used is None else last_used
     mm._models[mid] = entry
     mm._references.setdefault(mid, set())
     return adapter
@@ -95,12 +95,28 @@ async def test_model_whose_lock_is_held_is_not_idle(mm):
 
 
 @pytest.mark.asyncio
-async def test_unknown_activity_falls_back_to_last_used(mm):
+async def test_unknown_activity_falls_back_to_a_long_last_used_grace(mm):
+    """引擎报不了在处理几个请求(Strata / Fish Drama 3)时,last_used 是请求**开始**时记的:
+    一次超过 60 秒的生成仍在跑。所以要 last_used 早于 UNKNOWN_ACTIVITY_GRACE_SECONDS(600)。"""
     now = time.monotonic()
     _put(mm, "recent", active=None, last_used=now - 30)
-    _put(mm, "old", active=None, last_used=now - 90)
-    assert mm.IDLE_GRACE_SECONDS == 60.0
+    _put(mm, "long_generation", active=None, last_used=now - 120)
+    _put(mm, "old", active=None, last_used=now - 700)
+    assert mm.UNKNOWN_ACTIVITY_GRACE_SECONDS == 600.0
     assert await mm.idle_models_on(1) == ["old"]
+
+
+@pytest.mark.asyncio
+async def test_zero_active_requests_still_needs_a_quiet_minute(mm):
+    """vLLM 只在请求进了调度器才计数:还在接收/解码/分词的大请求(base64 视频)读出来是 0。
+    所以报 0 也要 last_used 早于 IDLE_GRACE_SECONDS(60)才算闲着。"""
+    now = time.monotonic()
+    _put(mm, "just_called", active=0, last_used=now - 10)
+    _put(mm, "quiet", active=0, last_used=now - 90)
+    assert mm.IDLE_GRACE_SECONDS == 60.0
+    assert await mm.idle_models_on(1) == ["quiet"]
+    assert await mm.yield_model("just_called", "x") is False
+    assert mm.is_loaded("just_called")
 
 
 @pytest.mark.asyncio
@@ -262,3 +278,15 @@ async def test_vllm_active_requests_without_matching_samples_is_unknown():
     adapter._client = httpx.AsyncClient(
         transport=httpx.MockTransport(lambda r: httpx.Response(200, text="")))
     assert await adapter.active_requests() is None
+
+
+def test_yield_note_names_the_day_when_it_was_not_today(mm):
+    """今天让的只写 HH:MM;更早的写 MM-DD HH:MM,免得把昨天的让位读成今天的。"""
+    now = time.time()
+    mm._yields["today"] = ("为 ComfyUI 渲染让出 GPU 1", now)
+    mm._yields["earlier"] = ("为 ComfyUI 渲染让出 GPU 1", now - 2 * 86400)
+    assert mm.yield_note("today") == (
+        f"为 ComfyUI 渲染让出 GPU 1 · {time.strftime('%H:%M', time.localtime(now))}")
+    then = time.localtime(now - 2 * 86400)
+    assert mm.yield_note("earlier") == (
+        f"为 ComfyUI 渲染让出 GPU 1 · {time.strftime('%m-%d %H:%M', then)}")

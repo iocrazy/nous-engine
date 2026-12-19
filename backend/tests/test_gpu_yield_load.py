@@ -115,6 +115,11 @@ def mm():
     return m
 
 
+def test_conftest_turns_yielding_off():
+    """conftest 直接赋值关掉让位:开发机 shell / .env 里的 NOUS_COMFY_GPU 不能漏进测试。"""
+    assert gpu_yield.comfy_card() is None
+
+
 def test_settings_read_env_each_call(monkeypatch):
     monkeypatch.delenv("NOUS_COMFY_GPU", raising=False)
     monkeypatch.delenv("NOUS_GPU_YIELD_WAIT_SECONDS", raising=False)
@@ -283,6 +288,42 @@ async def test_offline_comfy_does_not_block(mm, env, sem):
         assert sem.locked()
     assert env["settle_calls"] == 1
     assert not mm.is_loaded("b")
+
+
+@pytest.mark.asyncio
+async def test_still_short_after_freeing_fails_naming_the_busy_models(mm, env, sem):
+    """ComfyUI 释放了、闲着的也让了,还差超过 1 GiB:卡上剩下的引擎模型都在忙 → ModelLoadError
+    点名它们,不去起一个必然 OOM 的服务;渲染锁照样释放。"""
+    env["free"] = [20.0, 20.0, 25.0]
+    _put(mm, "busy", last_used=100)
+    mm._models["busy"].adapter._active = 1
+    _put(mm, "other_card", gpu=0, last_used=100)
+    with pytest.raises(ModelLoadError) as ei:
+        async with gpu_yield.room_for_load(mm, "m", 38.0, [1]):
+            raise AssertionError("must not enter")
+    msg = str(ei.value)
+    assert "busy" in msg and "other_card" not in msg
+    assert not sem.locked()
+    assert mm.load_wait_seconds("m") is None
+    assert mm.is_loaded("busy")
+
+
+@pytest.mark.asyncio
+async def test_short_by_at_most_one_gib_still_loads(mm, env, sem):
+    """差 ≤ 1 GiB(量的口径误差)照旧放行,由加载本身判定。"""
+    env["free"] = [20.0, 20.0, 37.2]
+    async with gpu_yield.room_for_load(mm, "m", 38.0, [1]):
+        assert sem.locked()
+    assert not sem.locked()
+
+
+@pytest.mark.asyncio
+async def test_unknown_free_after_freeing_still_loads(mm, env, sem):
+    """腾完后量不到(nvidia-smi 抽风 → free 0)不拦。"""
+    env["free"] = [20.0, 20.0, 0.0]
+    async with gpu_yield.room_for_load(mm, "m", 38.0, [1]):
+        assert sem.locked()
+    assert not sem.locked()
 
 
 @pytest.mark.asyncio

@@ -253,3 +253,29 @@ async def test_render_runs_without_a_manager(monkeypatch):
     seen: list = []
     await comfy_bridge.render_serialized(_Client(seen), {}, None)
     assert seen == ["submit"]
+
+
+@pytest.mark.asyncio
+async def test_render_rechecks_cancel_after_yielding(monkeypatch):
+    """让位卸模型可能很慢;期间任务被取消 → 不提交给 ComfyUI,抛同一个「任务已取消」。"""
+    sem = asyncio.Semaphore(1)
+    monkeypatch.setattr(comfy_bridge, "_SEM", sem)
+    state = {"cancelled": False}
+
+    async def cancelled(task_id):
+        assert task_id == 7
+        return state["cancelled"]
+
+    monkeypatch.setattr(comfy_bridge, "_task_is_cancelled", cancelled)
+    seen: list = []
+
+    async def make_room(m):
+        seen.append("make_room")
+        state["cancelled"] = True  # 卸模型期间被取消
+        return ["wemm"]
+
+    monkeypatch.setattr(gpu_yield, "make_room_for_render", make_room)
+    with pytest.raises(comfy_bridge.ComfyError, match="任务已取消,渲染跳过"):
+        await comfy_bridge.render_serialized(_Client(seen), {}, 7)
+    assert seen == ["make_room"]
+    assert not sem.locked()

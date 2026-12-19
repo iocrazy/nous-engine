@@ -20,8 +20,9 @@ curl --noproxy '*' -sS "${auth[@]}" -X POST "$BASE/api/v1/engines/fishaudio_dram
 然后给要调用它的 API key 授权这个服务(和其他服务一样)。
 
 加载要 GPU 1 有约 44 GiB 空闲。不够时引擎先等 ComfyUI 渲染结束(最多 10 分钟),请 ComfyUI 释放显存,再卸掉同卡
-闲着的引擎模型(如 WeMM-Video);只有对方正在处理请求时才加载失败。反过来,Drama 3 闲着时,ComfyUI 渲染前或
-WeMM-Video 被唤醒时会让它让位卸载 —— 之后要再用引擎那一份,得在模型页重新加载(模型页和 Playground 会写明让位原因)。
+闲着的引擎模型(如 WeMM-Video);对方正在处理请求、或等渲染超过 10 分钟时加载失败。反过来,Drama 3 闲着时,
+WeMM-Video 被唤醒会让它让位卸载;ComfyUI 渲染只在 GPU 1 上的引擎模型合计超过 47.6 GiB(总量 − `NOUS_COMFY_MIN_GB` 48,
+即 Drama 3 和 WeMM-Video 同时在卡上)时才让闲着的让位,单独一个 Drama 3 不会被渲染卸掉 —— 之后要再用引擎那一份,得在模型页重新加载(模型页和 Playground 会写明让位原因)。
 
 **两条加载路径,服务按现状选:**
 

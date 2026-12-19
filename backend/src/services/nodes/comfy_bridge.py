@@ -268,6 +268,9 @@ async def render_serialized(client, graph: dict, task_id) -> tuple[dict, set[str
             from src.services import gpu_yield, workflow_executor  # noqa: PLC0415 — 避免导入环
 
             await gpu_yield.make_room_for_render(workflow_executor._model_manager)
+            # 让位卸模型可能要好几秒:期间被取消的,同样不提交。
+            if task_id is not None and await _task_is_cancelled(task_id):
+                raise ComfyError("任务已取消,渲染跳过")
             track({"phase": "submitting"})
             prompt_id = await client.submit(graph)
             track({"phase": "queued"})
