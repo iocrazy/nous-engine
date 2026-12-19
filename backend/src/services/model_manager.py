@@ -7,7 +7,7 @@ import logging
 import time
 from contextlib import suppress
 from pathlib import Path
-from typing import Awaitable, Callable
+from typing import Awaitable, Callable, Collection
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -300,13 +300,14 @@ class ModelManager:
             total, _free = group_budget_gb(cards)
         return self._needed_gb_given_total(model_id, spec, cards, total)
 
-    def held_gb(self, card: int) -> float:
-        """这张卡上已加载、未 stash 的引擎模型占的 GB 之和(多卡模型只算落在这张卡的那份)。"""
+    def held_gb(self, card: int, among: Collection[str] | None = None) -> float:
+        """这张卡上已加载、未 stash 的引擎模型占的 GB 之和(多卡模型只算落在这张卡的那份)。
+        给了 `among` 就只算其中的模型。"""
         held = 0.0
         # 常在线程池里跑(asyncio.to_thread),事件循环可能同时增删 _models:先 list() 拍快照,
         # 别直接迭代字典(迭代中改字典 → RuntimeError)。
         for mid, entry in list(self._models.items()):
-            if entry.stashed:
+            if entry.stashed or (among is not None and mid not in among):
                 continue
             cards = entry.cards()
             if card not in cards:

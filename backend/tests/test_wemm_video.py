@@ -87,8 +87,8 @@ async def test_warmup_grant_and_readiness(api_client, bearer_headers, monkeypatc
 
 @pytest.mark.asyncio
 async def test_warmup_is_not_stuck_after_a_busy_card(api_client, bearer_headers, monkeypatch):
-    """卡忙(GpuBusyError)只让那一次加载失败:下一次 warmup 直接开始新的加载,不要求 retry=true;
-    真正的加载失败照旧粘住(503,直到 retry=true)。"""
+    """卡忙(GpuBusyError)只让那一次加载失败:紧接着的一次 warmup 回 503 `gpu_busy`(带原因)报给
+    调用方,再下一次直接开始新的加载,不要求 retry=true;真正的加载失败照旧粘住(503,直到 retry=true)。"""
     from src.errors import GpuBusyError
 
     manager = api_client.app.state.model_manager
@@ -116,6 +116,13 @@ async def test_warmup_is_not_stuck_after_a_busy_card(api_client, bearer_headers,
         key = (await session.scalars(select(InstanceApiKey))).first()
         session.add(ApiKeyGrant(api_key_id=key.id, service_id=service.id, status="active"))
         await session.commit()
+        busy_reply = await api_client.post(URL, headers=bearer_headers)
+        assert busy_reply.status_code == 503, busy_reply.text
+        error = busy_reply.json()["error"]
+        assert error["code"] == "gpu_busy"
+        assert "等 ComfyUI 渲染结束超过 600 秒" in error["message"]
+        assert spawned == []  # 这一次只报告,不开始加载
+        assert ENGINE not in engines._loading_states  # 报过一次就清掉
         response = await api_client.post(URL, headers=bearer_headers)
         assert response.status_code == 202, response.text
         assert spawned == [True]

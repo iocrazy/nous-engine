@@ -267,9 +267,11 @@ async def render_serialized(client, graph: dict, task_id) -> tuple[dict, set[str
             # 闲着的引擎模型让位(只试锁不等锁、出错只 warning,绝不让渲染失败)。
             from src.services import gpu_yield, workflow_executor  # noqa: PLC0415 — 避免导入环
 
-            # 让位可能要好几秒(卸 vLLM 子进程):先报进度,前端显示「为出图腾显存」。
-            track({"phase": "making_room"})
-            await gpu_yield.make_room_for_render(workflow_executor._model_manager)
+            # 让位可能要好几秒(卸 vLLM 子进程):真要让位时(卸第一个之前)先报进度,前端显示
+            # 「为出图腾显存」;没有要让的(大多数渲染)不报。
+            await gpu_yield.make_room_for_render(
+                workflow_executor._model_manager,
+                on_yield=lambda: track({"phase": "making_room"}))
             # 让位卸模型可能要好几秒:期间被取消的,同样不提交。
             if task_id is not None and await _task_is_cancelled(task_id):
                 raise ComfyError("任务已取消,渲染跳过")

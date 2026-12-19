@@ -142,13 +142,15 @@ The UI route `/api-keys` is the React Router path users see; the backend endpoin
   唯一实现 `services/gpu_yield.py`):要显存的一方让**闲着**的一方卸载,在跑的绝不打断。
   加载方向(`load_model` → `room_for_load`,只管显式钉到这张卡的模型;自动选卡落到这张卡的不排队、不让位):
   先拿**卡锁**(同卡加载一个接一个,量显存在拿到之后)→ 不够时拿渲染锁 → 等 ComfyUI 队列空(等卡锁与等渲染
-  共用 `NOUS_GPU_YIELD_WAIT_SECONDS` 一个截止,默认 600,≤0 = 不等、忙就立刻失败)→ 重量,仍不够才请 ComfyUI
-  释放并等读数落定(≤10 秒)→ 再不够按最久未用卸闲着的引擎模型 → 还差超过 1 GiB 就失败,点名正忙的引擎模型
-  (卡上没有就说是 ComfyUI/其它进程占着),不去起必然 OOM 的服务(量不到显存则照旧加载)。等超时与腾不够都是
-  `GpuBusyError`(`gpu_busy`,503):**不粘住** —— 不记进 `_load_failures`,画布下次运行重试,warmup 下次
-  不带 `retry=true` 也重新加载。加载本身超过 `NOUS_GPU_YIELD_HOLD_SECONDS`(默认 300,≤0 关;从加载开始计,
+  共用 `NOUS_GPU_YIELD_WAIT_SECONDS` 一个截止,默认 600,≤0 = 不等、忙就立刻失败)→ 重量,仍不够时先算「总量 −
+  让不了的引擎模型(不闲着的,含 `unload_frees_gpu=False`)」,这都放不下就直接失败、不请 ComfyUI 释放(只会冷掉它的
+  缓存)→ 否则请 ComfyUI 释放并等读数落定(≤10 秒)→ 再不够按最久未用卸闲着的引擎模型 → 还差超过 1 GiB 就失败,
+  点名正忙的引擎模型、另列「不由引擎释放显存的模型」(卡上都没有就说是 ComfyUI/其它进程占着),不去起必然 OOM 的
+  服务(量不到显存则照旧加载)。等超时与腾不够都是 `GpuBusyError`(`gpu_busy`,503):**不粘住** —— 不记进
+  `_load_failures`,画布下次运行重试;warmup 唤醒失败一次返回 503 `gpu_busy`(带原因),再次唤醒会重新尝试
+  (不要 `retry=true`;真的加载失败照旧粘住到 `retry=true`)。加载本身超过 `NOUS_GPU_YIELD_HOLD_SECONDS`(默认 300,≤0 关;从加载开始计,
   不含排队)就把渲染锁还给出图,卡锁仍拿到加载结束。
-  渲染方向(`render_serialized` 提交前 → `make_room_for_render`,前端进度显示「为出图腾显存」):引擎模型在这张卡上
+  渲染方向(`render_serialized` 提交前 → `make_room_for_render`;真要让位时前端进度才显示「为出图腾显存」):引擎模型在这张卡上
   占得超过「总量 − `NOUS_COMFY_MIN_GB`(默认 48)」(95.6 − 48 = 47.6 GiB)时卸闲着的 —— **单独一个 Drama 3(43)或
   WeMM-Video(38)不超线,渲染不会让它让位**,要两个同时在卡上才会;只试锁不等锁,出错只 warning,**绝不让渲染失败**。
   让位卸完后提交前再查一次任务是否已取消。

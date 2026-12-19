@@ -26,7 +26,7 @@ import logging
 import os
 import time
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, AsyncIterator
+from typing import TYPE_CHECKING, AsyncIterator, Callable
 
 import httpx
 
@@ -93,9 +93,31 @@ def comfy_min_gb() -> float:
     return _env_float("NOUS_COMFY_MIN_GB", 48.0)
 
 
+async def _budget(card: int) -> tuple[float, float]:
+    """(总量, 空闲) GB;量不到是 (0, 0)。"""
+    return await asyncio.to_thread(group_budget_gb, [card])
+
+
 async def _free_gb(card: int) -> float:
-    _total, free = await asyncio.to_thread(group_budget_gb, [card])
+    _total, free = await _budget(card)
     return free
+
+
+def _shortfall_reason(manager: ModelManager, model_id: str, card: int) -> str:
+    """腾完仍不够时说明卡上还剩谁:卸了也不还显存的模型(`unload_frees_gpu` 为 False)单独列,
+    其余(在处理请求、常驻、被引用……)说成正忙;卡上没有别的引擎模型就说是 ComfyUI 或其它进程。"""
+    on_card = [(mid, entry) for mid, entry in list(manager._models.items())
+               if mid != model_id and card in entry.cards()]
+    busy = sorted(mid for mid, entry in on_card
+                  if getattr(entry.adapter, "unload_frees_gpu", True))
+    kept = sorted(mid for mid, entry in on_card
+                  if not getattr(entry.adapter, "unload_frees_gpu", True))
+    parts = []
+    if busy:
+        parts.append(f"这张卡上的引擎模型正忙,没有让位:{', '.join(busy)}")
+    if kept:
+        parts.append(f"不由引擎释放显存的模型:{', '.join(kept)}")
+    return ";".join(parts) or "显存被 ComfyUI 或其它进程占着,引擎这边没有可让的模型"
 
 
 async def _wait_for_comfy_queue(client, deadline: float, model_id: str, wait: float) -> None:
@@ -166,6 +188,9 @@ async def room_for_load(
     `NOUS_GPU_YIELD_WAIT_SECONDS` 一个截止时间)。渲染锁最多拿 `NOUS_GPU_YIELD_HOLD_SECONDS`,
     加载卡死也会还给出图。
 
+    卡总量减去让不了的引擎模型(不闲着,含 `unload_frees_gpu` 为 False 的)已经放不下 →
+    不请 ComfyUI 释放,直接 GpuBusyError。
+
     两把锁在任何退出路径(加载失败、等待超时、被取消)都会释放。腾完仍差超过
     `SHORTFALL_TOLERANCE_GB` → GpuBusyError,点名卡上还在的(正忙的)引擎模型;卡上没有别的
     引擎模型就说是 ComfyUI 或其它进程占着。差得更少、或量不到显存(free 0)照旧放行。
@@ -192,7 +217,7 @@ async def room_for_load(
                 model_id, f"等 GPU {card} 上另一个模型加载完超过 {int(wait)} 秒,没有加载")
         card_locked = True
 
-        free = await _free_gb(card) if need_gb > 0 else 0.0
+        total, free = await _budget(card) if need_gb > 0 else (0.0, 0.0)
         if 0 < free < need_gb:
             from src.services.nodes import comfy_bridge  # noqa: PLC0415 — 避免服务层导入环
 
@@ -210,6 +235,18 @@ async def room_for_load(
             # 等到的那个渲染可能已经把显存还回来了:重量一次,够了就不请 ComfyUI 释放、不卸模型。
             free = await _free_gb(card)
             if free < need_gb:
+                # 让不了的引擎模型(不闲着,含卸了也不还显存的)已经占到「总量 − 它们」放不下:
+                # 请 ComfyUI 释放也救不了,只会冷掉它的缓存 → 直接报卡忙。
+                idle = set(await manager.idle_models_on(card))
+                stuck = [mid for mid, entry in list(manager._models.items())
+                         if mid != model_id and card in entry.cards() and mid not in idle]
+                stuck_gb = await asyncio.to_thread(manager.held_gb, card, stuck) if stuck else 0.0
+                if stuck_gb > 0 and total - stuck_gb < need_gb - SHORTFALL_TOLERANCE_GB:
+                    raise GpuBusyError(
+                        model_id,
+                        f"GPU {card} 共 {total:.1f}G,让不了的引擎模型占 {stuck_gb:.1f}G,"
+                        f"腾完也放不下(要 {need_gb:.1f}G);"
+                        f"{_shortfall_reason(manager, model_id, card)}")
                 try:
                     await free_and_settle(client)
                 except (ComfyError, httpx.HTTPError) as exc:
@@ -225,14 +262,9 @@ async def room_for_load(
                     if free >= need_gb:
                         break
             if 0 < free < need_gb - SHORTFALL_TOLERANCE_GB:
-                busy = sorted(mid for mid, entry in manager._models.items()
-                              if mid != model_id and card in entry.cards())
-                if busy:
-                    why = f"这张卡上的引擎模型正忙,没有让位:{', '.join(busy)}"
-                else:
-                    why = "显存被 ComfyUI 或其它进程占着,引擎这边没有可让的模型"
                 raise GpuBusyError(
-                    model_id, f"GPU {card} 腾完仍只剩 {free:.1f}G(要 {need_gb:.1f}G);{why}")
+                    model_id, f"GPU {card} 腾完仍只剩 {free:.1f}G(要 {need_gb:.1f}G);"
+                    f"{_shortfall_reason(manager, model_id, card)}")
             if free < need_gb:
                 logger.info("为加载 %r 腾完 GPU %d 仍只剩 %.1fG(要 %.1fG),照旧尝试加载",
                             model_id, card, free, need_gb)
@@ -266,12 +298,15 @@ async def room_for_load(
         manager.set_load_phase(model_id, None)
 
 
-async def make_room_for_render(manager: ModelManager | None) -> list[str]:
+async def make_room_for_render(
+    manager: ModelManager | None, on_yield: Callable[[], None] | None = None
+) -> list[str]:
     """ComfyUI 渲染前(`render_serialized` 拿着渲染锁时)让这张卡上闲着的引擎模型让位。
 
     引擎模型在这张卡上占的超过「总量 − `comfy_min_gb()`」时,按最久未用逐个 `yield_model`,
     每让一个重算一次,够了就停。在处理请求的、锁被占的(可能是加载方向拿着它在等渲染锁)
-    一律跳过,不等。返回已让位的 id。
+    一律跳过,不等。返回已让位的 id。`on_yield` 在真要让位(超线且有闲着的)时、卸第一个之前
+    调一次(渲染据此报 making_room 进度);没有要让的就不调。
 
     不介入(返回 []):没有 manager、不是后端主进程、让位已关闭、量不到显存总量。
     **绝不让渲染失败**:任何异常记 warning,返回已让的。
@@ -290,7 +325,10 @@ async def make_room_for_render(manager: ModelManager | None) -> list[str]:
         if held <= limit:
             return yielded
         reason = f"为 ComfyUI 渲染让出 GPU {card}"
-        for mid in await manager.idle_models_on(card):
+        idle = await manager.idle_models_on(card)
+        if idle and on_yield is not None:
+            on_yield()
+        for mid in idle:
             if not await manager.yield_model(mid, reason):
                 continue
             yielded.append(mid)

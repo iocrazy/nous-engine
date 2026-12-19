@@ -15,7 +15,7 @@ from src.api.service_access import Auth, auth_bearer_or_admin_session, resolve_s
 from src.api.deps_admin import require_admin
 from src.api.response_cache import cached, invalidate
 from src.config import LAUNCH_PARAM_WHITELIST
-from src.errors import ConflictError, EngineUnloadRefusedError, GpuBusyError
+from src.errors import ConflictError, EngineUnloadRefusedError, GpuBusyError, ServiceUnavailableError
 from src.services.model_scanner import scan_models, _VLLM_ADAPTER
 from src.gpu.detector import gpu_summary
 from src.models.database import get_async_session
@@ -370,7 +370,16 @@ async def warmup_service(
         manager.get_adapter(engine)
         return {"model": name, "status": "ready"}
     state = _loading_states.get(engine, {})
-    if not retry and state.get("status") == "failed" and not state.get("retryable"):
+    if not retry and state.get("status") == "failed":
+        if state.get("retryable"):
+            # 卡忙(GpuBusyError)只报一次:清掉这次的失败,回 503 gpu_busy 带原因;下一次调用重新加载。
+            _loading_states.pop(engine, None)
+            invalidate("engines")
+            raise ServiceUnavailableError(
+                state.get("detail") or "GPU 忙,这次没有加载",
+                code="gpu_busy",
+                fix="The GPU is busy; call warmup again to retry the load",
+            )
         raise HTTPException(503, detail="模型加载失败，请检查显存和引擎日志后使用 retry=true 重试")
     result = await load_engine(engine, request)
     if result.status == "loaded":
@@ -437,8 +446,8 @@ async def _load_in_background(name: str, model_mgr):
         await ws_manager.broadcast_model_status(name, "loaded", f"Ready ({elapsed}s)")
         logger.info("Model %s loaded in %.2fs", name, elapsed)
     except Exception as e:
-        # 卡忙(GpuBusyError)是暂时的:照样显示 failed 和原因,但标 retryable —— /warmup 不要求
-        # retry=true,下一次调用直接开始新的加载。真的加载失败照旧粘住。
+        # 卡忙(GpuBusyError)是暂时的:照样显示 failed 和原因,但标 retryable —— /warmup 把它报一次
+        # (503 gpu_busy)并清掉,再下一次调用直接开始新的加载,不要求 retry=true。真的加载失败照旧粘住。
         _loading_states[name] = {"status": "failed", "detail": str(e),
                                  "retryable": isinstance(e, GpuBusyError)}
         invalidate("engines")

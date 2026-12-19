@@ -707,3 +707,51 @@ def test_gpu_busy_error_has_its_own_code():
     assert err.code == "gpu_busy"
     assert err.http_status == 503
     assert err.to_dict()["error"]["code"] == "gpu_busy"
+
+
+@pytest.mark.asyncio
+async def test_skips_comfy_free_when_models_that_cannot_yield_leave_too_little(mm, env, sem):
+    """卡总量减去让不了的引擎模型(正忙 / 卸了也不还显存)已经放不下:不请 ComfyUI 释放(那只会
+    冷掉它的缓存),直接 GpuBusyError,点名那些模型。"""
+    env["free"] = [20.0, 20.0, 60.0]
+    _put(mm, "busy", last_used=100, vram_mb=40 * 1024)
+    mm._models["busy"].adapter._active = 1
+    _put(mm, "pinned", last_used=100, vram_mb=30 * 1024)
+    mm._models["pinned"].adapter.unload_frees_gpu = False
+    _put(mm, "idle", last_used=100, vram_mb=5 * 1024)  # 闲着的能让,不算进去
+    with pytest.raises(GpuBusyError) as ei:
+        async with gpu_yield.room_for_load(mm, "m", 38.0, [1]):
+            raise AssertionError("must not enter")
+    msg = str(ei.value)
+    assert env["settle_calls"] == 0
+    assert "busy" in msg and "pinned" in msg
+    assert mm.is_loaded("idle")
+    assert not sem.locked()
+
+
+@pytest.mark.asyncio
+async def test_comfy_is_still_asked_when_yieldable_room_is_enough(mm, env, sem):
+    """让不了的模型之外还放得下:照常请 ComfyUI 释放。"""
+    env["free"] = [20.0, 20.0, 40.0]
+    _put(mm, "busy", last_used=100, vram_mb=40 * 1024)
+    mm._models["busy"].adapter._active = 1
+    async with gpu_yield.room_for_load(mm, "m", 38.0, [1]):
+        pass
+    assert env["settle_calls"] == 1
+
+
+@pytest.mark.asyncio
+async def test_shortfall_lists_models_that_do_not_free_memory_separately(mm, env, sem):
+    """卸了也不还显存的模型(unload_frees_gpu=False)单独列出,不说成「正忙」。"""
+    env["free"] = [20.0, 20.0, 25.0]
+    _put(mm, "busy", last_used=100)
+    mm._models["busy"].adapter._active = 1
+    _put(mm, "pinned", last_used=100)
+    mm._models["pinned"].adapter.unload_frees_gpu = False
+    with pytest.raises(GpuBusyError) as ei:
+        async with gpu_yield.room_for_load(mm, "m", 38.0, [1]):
+            raise AssertionError("must not enter")
+    msg = str(ei.value)
+    assert "这张卡上的引擎模型正忙,没有让位:busy;" in msg
+    assert "不由引擎释放显存的模型:pinned" in msg
+    assert env["settle_calls"] == 1

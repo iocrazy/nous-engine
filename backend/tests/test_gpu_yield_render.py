@@ -213,7 +213,7 @@ async def test_render_yields_before_submit(monkeypatch):
     monkeypatch.setattr(workflow_executor, "_model_manager", manager)
     seen: list = []
 
-    async def make_room(m):
+    async def make_room(m, on_yield=None):
         assert m is manager
         assert sem.locked()  # 拿着渲染锁让位,刚腾出的显存不会被别的加载抢走
         seen.append("make_room")
@@ -236,7 +236,7 @@ async def test_render_skips_the_yield_when_cancelled(monkeypatch):
     monkeypatch.setattr(comfy_bridge, "_task_is_cancelled", cancelled)
     calls: list = []
 
-    async def make_room(m):
+    async def make_room(m, on_yield=None):
         calls.append(m)
         return []
 
@@ -269,7 +269,7 @@ async def test_render_rechecks_cancel_after_yielding(monkeypatch):
     monkeypatch.setattr(comfy_bridge, "_task_is_cancelled", cancelled)
     seen: list = []
 
-    async def make_room(m):
+    async def make_room(m, on_yield=None):
         seen.append("make_room")
         state["cancelled"] = True  # 卸模型期间被取消
         return ["wemm"]
@@ -300,10 +300,59 @@ async def test_render_reports_making_room_before_yielding(monkeypatch):
     monkeypatch.setattr(comfy_bridge.ws_manager, "broadcast_task_progress", broadcast)
     seen: list = []
 
-    async def make_room(m):
+    async def make_room(m, on_yield=None):
         seen.append(dict(comfy_bridge._running_progress or {}))
+        on_yield()  # 真要让位了
+        seen.append(dict(comfy_bridge._running_progress or {}))
+        return ["wemm"]
+
+    monkeypatch.setattr(gpu_yield, "make_room_for_render", make_room)
+    await comfy_bridge.render_serialized(_Client([]), {}, 7)
+    assert seen == [{}, {"phase": "making_room"}]
+
+
+@pytest.mark.asyncio
+async def test_render_reports_no_making_room_when_nothing_yields(monkeypatch):
+    """没有要让位的(大多数渲染):不报 making_room,前端不会每次都闪「为出图腾显存」。"""
+    monkeypatch.setattr(comfy_bridge, "_SEM", asyncio.Semaphore(1))
+    monkeypatch.setattr(workflow_executor, "_model_manager", object())
+
+    async def not_cancelled(task_id):
+        return False
+
+    monkeypatch.setattr(comfy_bridge, "_task_is_cancelled", not_cancelled)
+    phases: list = []
+    async def broadcast(owner, payload):
+        phases.append(payload["comfy"].get("phase"))
+
+    monkeypatch.setattr(comfy_bridge.ws_manager, "broadcast_task_progress", broadcast)
+    seen: list = []
+
+    async def make_room(m, on_yield=None):
+        assert on_yield is not None
+        seen.append(comfy_bridge._running_progress)
         return []
 
     monkeypatch.setattr(gpu_yield, "make_room_for_render", make_room)
     await comfy_bridge.render_serialized(_Client([]), {}, 7)
-    assert seen == [{"phase": "making_room"}]
+    assert seen == [None]
+    assert "making_room" not in phases
+
+
+@pytest.mark.asyncio
+async def test_make_room_calls_on_yield_only_when_yielding(mm, budget):
+    calls: list = []
+    _put(mm, "wemm", 38, last_used=100)
+    assert await gpu_yield.make_room_for_render(mm, on_yield=lambda: calls.append(1)) == []
+    assert calls == []  # 一个不超线:不让位,不报
+
+    _put(mm, "drama3", 43, last_used=200)
+    assert await gpu_yield.make_room_for_render(
+        mm, on_yield=lambda: calls.append(1)) == ["wemm"]
+    assert calls == [1]  # 报一次,在卸之前
+
+    calls.clear()
+    _put(mm, "wemm", 38, last_used=100, active=1)
+    _put(mm, "drama3", 43, last_used=200, active=1)
+    assert await gpu_yield.make_room_for_render(mm, on_yield=lambda: calls.append(1)) == []
+    assert calls == []  # 超线但都在忙:没有可让的,不报
