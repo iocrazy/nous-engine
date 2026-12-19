@@ -26,6 +26,9 @@ class LocalChatAdapter(InferenceAdapter):
     """Connect ModelManager to a local chat runtime."""
 
     modality = MediaModality.TEXT
+    # unload 只关 HTTP 连接,服务进程不归它管:卸了腾不出显存(GPU 1 让位不挑它)。
+    # 自己启停服务的子类(ManagedStrataAdapter / ManagedBasaltAdapter)改回 True。
+    unload_frees_gpu = False
     runtime_name: str
     service_name: str
     runtime_version: str | None = None

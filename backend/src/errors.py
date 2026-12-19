@@ -148,6 +148,19 @@ class ModelLoadError(ServiceUnavailableError):
         )
 
 
+class GpuBusyError(ModelLoadError):
+    """加载因卡忙而没做(GPU 1 让位:等 ComfyUI / 等别的加载超时,或腾完仍不够)。
+
+    暂时的:`ModelManager.get_loaded_adapter` / `get_or_load` 照样抛给调用方,但**不记进**
+    `_load_failures`,下一次调用重新尝试。是 ModelLoadError 的子类,503 映射与
+    load_engine 的 failed 状态照旧。
+    """
+
+    def __init__(self, model_id: str, reason: str, **kwargs):
+        super().__init__(model_id, reason, **kwargs)
+        self.fix = "The GPU is busy; the next call retries the load"
+
+
 class ModelNotReadyError(ServiceUnavailableError):
     """503 — 模型已授权给该 key 但当前未加载(含 loading 中)。
 

@@ -111,6 +111,9 @@ class FishSpeechAdapter(InferenceAdapter):
             limits=httpx.Limits(max_connections=10), trust_env=False)
         self._stdout_tail: deque[str] = deque(maxlen=200)
         self._drain_thread: threading.Thread | None = None
+        # 在途请求数(speak / infer 进入 +1、finally −1),给 GPU 1 让位判断在忙用。
+        # 只在事件循环里改,不用锁。
+        self._in_flight = 0
 
     # ------------------------------------------------------------------
     # 子进程构建
@@ -287,6 +290,14 @@ class FishSpeechAdapter(InferenceAdapter):
     # 请求
     # ------------------------------------------------------------------
 
+    async def active_requests(self) -> int:
+        """本适配器发出、还没收到答复的请求数(spec 2026-12-18 gpu1-yield)。
+
+        官方服务端不报队列;所有请求都从这个适配器出去(画布节点、语音多合一),所以自己数
+        就是准的。>0 时 GPU 1 让位不会卸它,不论 last_used 多久以前。
+        """
+        return self._in_flight
+
     async def speak(self, payload: dict[str, Any]) -> bytes:
         """把 payload 原样交给服务端的 `/v1/tts`,返回音频字节。
 
@@ -294,6 +305,13 @@ class FishSpeechAdapter(InferenceAdapter):
         `references: [{audio: <base64>, text, speaker?}]`、`format`、`temperature`、`top_p`、
         `max_new_tokens` 等。校验留给服务端,它答非 200 时抛 FishSpeechError。
         """
+        self._in_flight += 1
+        try:
+            return await self._post_tts(payload)
+        finally:
+            self._in_flight -= 1
+
+    async def _post_tts(self, payload: dict[str, Any]) -> bytes:
         client = self._client
         if not self.is_loaded or client is None or not self.base_url:
             raise RuntimeError("fish-speech server is not loaded")
@@ -306,6 +324,14 @@ class FishSpeechAdapter(InferenceAdapter):
     async def infer(self, req: InferenceRequest) -> InferenceResult:
         if not isinstance(req, AudioRequest):
             raise TypeError(f"FishSpeechAdapter expects AudioRequest, got {type(req).__name__}")
+        # 整个 infer(含读参考音)算一个在途请求;里面走 _post_tts,不经 speak,不重复计数。
+        self._in_flight += 1
+        try:
+            return await self._infer_audio(req)
+        finally:
+            self._in_flight -= 1
+
+    async def _infer_audio(self, req: AudioRequest) -> InferenceResult:
         payload: dict[str, Any] = {"text": req.text, "format": "wav"}
         if req.reference_audio:
             clip = await asyncio.to_thread(Path(req.reference_audio).read_bytes)
@@ -314,7 +340,7 @@ class FishSpeechAdapter(InferenceAdapter):
                 "text": req.reference_text or "",
             }]
         t0 = time.monotonic()
-        audio = await self.speak(payload)
+        audio = await self._post_tts(payload)
         sample_rate, seconds = wav_info(audio)
         return InferenceResult(
             media_type="audio/wav",

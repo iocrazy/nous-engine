@@ -20,6 +20,7 @@ class ManagedBasaltAdapter(LocalChatAdapter):
     runtime_id = "basalt"
     service_name = "basalt"
     supports_gpu_selection = False
+    unload_frees_gpu = True  # unload 停它的 systemd 实例
 
     def __init__(
         self,

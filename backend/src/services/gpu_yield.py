@@ -4,7 +4,8 @@
 `room_for_load` 先拿渲染锁(`comfy_bridge._SEM`)→ 等 ComfyUI 自己的队列空 → 请 ComfyUI
 释放 → 还不够就按最久未用卸载这张卡上闲着的引擎模型,然后**拿着渲染锁**让调用方加载,
 防止刚腾出的显存被新渲染抢走。腾完仍差超过 `SHORTFALL_TOLERANCE_GB`(剩下的引擎模型都在忙)
-→ ModelLoadError,不加载。
+→ GpuBusyError(ModelLoadError 的子类;卡忙是暂时的,
+ModelManager 不记进 `_load_failures`,下一次调用重新尝试),不加载。
 
 锁的顺序:模型锁(load_model 已拿)→ 渲染锁(这里)→ 全局加载锁(load_model 内部)。
 卸别的模型走 `ModelManager.yield_model`,它对模型锁只试一次,不会在这里等出死锁。
@@ -27,7 +28,7 @@ from typing import TYPE_CHECKING, AsyncIterator
 
 import httpx
 
-from src.errors import ModelLoadError
+from src.errors import GpuBusyError
 from src.gpu.topology import group_budget_gb
 from src.services.comfy.client import ComfyError, get_comfy_client
 from src.services.comfy.free import free_and_settle
@@ -92,7 +93,7 @@ def _notify(manager: ModelManager) -> None:
 
 
 async def _wait_for_comfy_queue(client, deadline: float, model_id: str, wait: float) -> None:
-    """轮询到 ComfyUI 队列空;连不上 / 不在线 / 没报深度都当空。超过截止时间 → ModelLoadError。"""
+    """轮询到 ComfyUI 队列空;连不上 / 不在线 / 没报深度都当空。超过截止时间 → GpuBusyError。"""
     while True:
         try:
             health = await client.health()
@@ -106,8 +107,8 @@ async def _wait_for_comfy_queue(client, deadline: float, model_id: str, wait: fl
         await asyncio.sleep(min(QUEUE_POLL_SECONDS, remaining))
 
 
-def _timeout(model_id: str, wait: float) -> ModelLoadError:
-    return ModelLoadError(model_id, f"等 ComfyUI 渲染结束超过 {int(wait)} 秒,没有加载")
+def _timeout(model_id: str, wait: float) -> GpuBusyError:
+    return GpuBusyError(model_id, f"等 ComfyUI 渲染结束超过 {int(wait)} 秒,没有加载")
 
 
 @asynccontextmanager
@@ -117,7 +118,7 @@ async def room_for_load(
     """在 ComfyUI 那张卡上为 `model_id`(要 `need_gb`)腾地方;块内(加载期间)一直拿着渲染锁。
 
     渲染锁在任何退出路径(加载失败、等待超时、被取消)都会释放。腾完仍差超过
-    `SHORTFALL_TOLERANCE_GB` → ModelLoadError,点名卡上还在的(正忙的)引擎模型 —— 不去起
+    `SHORTFALL_TOLERANCE_GB` → GpuBusyError,点名卡上还在的(正忙的)引擎模型 —— 不去起
     一个必然 OOM 的服务。差得更少、或腾完量不到显存(free 0)照旧放行,由加载本身判定。
     """
     card = comfy_card()
@@ -172,7 +173,7 @@ async def room_for_load(
         if 0 < free < need_gb - SHORTFALL_TOLERANCE_GB:
             busy = sorted(mid for mid, entry in manager._models.items()
                           if mid != model_id and card in entry.cards())
-            raise ModelLoadError(
+            raise GpuBusyError(
                 model_id,
                 f"GPU {card} 腾完仍只剩 {free:.1f}G(要 {need_gb:.1f}G);"
                 f"这张卡上的引擎模型正忙,没有让位:{', '.join(busy) or '无'}")

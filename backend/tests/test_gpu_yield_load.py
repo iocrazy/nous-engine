@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
 import httpx
 import pytest
 
-from src.errors import ModelLoadError
+from src.errors import GpuBusyError
 from src.services import gpu_yield
 from src.services.gpu_allocator import GPUAllocator
 from src.services.inference.base import InferenceAdapter
@@ -225,7 +225,7 @@ async def test_times_out_and_releases_everything(mm, env, sem, monkeypatch):
     monkeypatch.setenv("NOUS_GPU_YIELD_WAIT_SECONDS", "0.2")
     env["free"] = [20.0]
     env["comfy"] = _Comfy({"online": True, "queue_depth": 1})
-    with pytest.raises(ModelLoadError) as ei:
+    with pytest.raises(GpuBusyError) as ei:
         async with gpu_yield.room_for_load(mm, "m", 38.0, [1]):
             raise AssertionError("must not enter")
     assert "等 ComfyUI 渲染结束" in str(ei.value)
@@ -239,7 +239,7 @@ async def test_times_out_waiting_for_the_render_lock(mm, env, sem, monkeypatch):
     monkeypatch.setenv("NOUS_GPU_YIELD_WAIT_SECONDS", "0.1")
     env["free"] = [20.0]
     await sem.acquire()  # 一个永远不结束的渲染
-    with pytest.raises(ModelLoadError, match="等 ComfyUI 渲染结束超过 0 秒"):
+    with pytest.raises(GpuBusyError, match="等 ComfyUI 渲染结束超过 0 秒"):
         async with gpu_yield.room_for_load(mm, "m", 38.0, [1]):
             raise AssertionError("must not enter")
     assert mm.load_wait_seconds("m") is None
@@ -292,13 +292,13 @@ async def test_offline_comfy_does_not_block(mm, env, sem):
 
 @pytest.mark.asyncio
 async def test_still_short_after_freeing_fails_naming_the_busy_models(mm, env, sem):
-    """ComfyUI 释放了、闲着的也让了,还差超过 1 GiB:卡上剩下的引擎模型都在忙 → ModelLoadError
+    """ComfyUI 释放了、闲着的也让了,还差超过 1 GiB:卡上剩下的引擎模型都在忙 → GpuBusyError
     点名它们,不去起一个必然 OOM 的服务;渲染锁照样释放。"""
     env["free"] = [20.0, 20.0, 25.0]
     _put(mm, "busy", last_used=100)
     mm._models["busy"].adapter._active = 1
     _put(mm, "other_card", gpu=0, last_used=100)
-    with pytest.raises(ModelLoadError) as ei:
+    with pytest.raises(GpuBusyError) as ei:
         async with gpu_yield.room_for_load(mm, "m", 38.0, [1]):
             raise AssertionError("must not enter")
     msg = str(ei.value)
@@ -370,6 +370,26 @@ async def test_load_model_makes_room_before_loading(mm, env, sem):
     assert not sem.locked()
     assert mm.is_loaded("m")
     assert env["settle_calls"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_busy_card_failure_is_retried_on_the_next_call(mm, env, sem, monkeypatch):
+    """等渲染超时(卡忙)只让这一次失败:不记进 _load_failures,下一次调用重新尝试并加载成功。"""
+    monkeypatch.setenv("NOUS_GPU_YIELD_WAIT_SECONDS", "0.1")
+    env["free"] = [20.0]
+    mm._registry._specs["m"] = ModelSpec(
+        id="m", model_type="llm", adapter_class="fake", paths={"main": "/m/x"},
+        vram_mb=38 * 1024, gpu=1)
+    await sem.acquire()  # 一个超过等待上限的渲染
+    with pytest.raises(GpuBusyError, match="等 ComfyUI 渲染结束"):
+        await mm.get_or_load("m", adapter_factory=lambda s: _FakeAdapter())
+    assert "m" not in mm._load_failures
+    sem.release()
+
+    env["free"] = [60.0]
+    env["budget_calls"] = 0
+    adapter = await mm.get_or_load("m", adapter_factory=lambda s: _FakeAdapter())
+    assert adapter.is_loaded and mm.is_loaded("m")
 
 
 @pytest.mark.asyncio

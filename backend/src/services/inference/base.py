@@ -284,6 +284,11 @@ class InferenceAdapter(ABC):
     def restore(self) -> None:
         """stash 的权重搬回原卡。默认 no-op(配合 stash()=False)。"""
 
+    # 卸载是否真把显存还给卡(spec 2026-12-18 gpu1-yield)。只断连接、不停进程的适配器
+    # (连别人起的服务)为 False:GPU 1 让位不挑它 —— 卸了腾不出地方,只会断掉调用方。
+    # 子类按「这次 load 是不是自己起的进程」判断时可改成 property。
+    unload_frees_gpu: bool = True
+
     async def active_requests(self) -> int | None:
         """引擎自己报的「正在处理 + 排队」请求数(spec 2026-12-18 gpu1-yield)。
 
