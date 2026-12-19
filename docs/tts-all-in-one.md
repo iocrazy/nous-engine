@@ -13,14 +13,15 @@
 BASE=http://127.0.0.1:8000; auth=(-H "Authorization: Bearer $ADMIN_TOKEN")
 # 1. 创建服务(幂等;以后升级后端,服务的表单会在启动时自动同步,不用重跑)
 curl --noproxy '*' -sS "${auth[@]}" -X PUT "$BASE/api/v1/tts-all-in-one/service"
-# 2. 在模型页加载 fishaudio_drama3(或下面这条)。先确认 ComfyUI 没在渲染:它占 GPU 1 的 43 GiB
+# 2. 在模型页加载 fishaudio_drama3(或下面这条)。它占 GPU 1 的 43 GiB;ComfyUI 在渲染时会等它渲染完再腾地方
 curl --noproxy '*' -sS "${auth[@]}" -X POST "$BASE/api/v1/engines/fishaudio_drama3/load"
 ```
 
 然后给要调用它的 API key 授权这个服务(和其他服务一样)。
 
-加载前 GPU 1 要有约 44 GiB 空闲:ComfyUI 在出图、或同卡的 WeMM-Video(38 GiB,闲置 10 分钟自动卸载)在载时加载会失败;
-反过来 Drama 3 在载时,调用方唤醒 WeMM-Video 会拿到 503。
+加载要 GPU 1 有约 44 GiB 空闲。不够时引擎先等 ComfyUI 渲染结束(最多 10 分钟),请 ComfyUI 释放显存,再卸掉同卡
+闲着的引擎模型(如 WeMM-Video);只有对方正在处理请求时才加载失败。反过来,Drama 3 闲着时,ComfyUI 渲染前或
+WeMM-Video 被唤醒时会让它让位卸载 —— 之后要再用引擎那一份,得在模型页重新加载(模型页和 Playground 会写明让位原因)。
 
 **两条加载路径,服务按现状选:**
 
@@ -32,9 +33,6 @@ curl --noproxy '*' -sS "${auth[@]}" -X POST "$BASE/api/v1/engines/fishaudio_dram
 **服务不会替人加载引擎里那一份** —— 那是独占一张卡的决定,只能由人在模型页上做。返回里的 `backend`
 (`engine` / `comfyui`)说明这一条走的是哪条路。两条路出的音频不一样:同一个种子在两边得到不同的结果,各自可复现。
 经 ComfyUI 时不给种子就随机抽一个。
-
-ComfyUI 托管着模型时再去模型页加载引擎那一份,要先让 ComfyUI 释放显存(`POST /api/v1/comfy/free?idle_only=true`),
-否则两份装不下同一张卡。
 
 ## 调用
 

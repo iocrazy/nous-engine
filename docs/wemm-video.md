@@ -6,7 +6,7 @@
 
 1. 用有该服务授权的密钥向 `POST /v1/services/nous-wemm-video-35b-a3b-nvfp4/warmup` 发送空请求。HTTP 202 表示加载中，等待 Retry-After 指定的秒数再发相同请求。HTTP 200 表示可用。并发唤醒共享同一次加载。
 2. 收到 200 后，调用 `POST /v1/chat/completions`。冷模型在列表中不可见，直接聊天会得到 503 model_not_ready。此时可以重新唤醒再提交。
-3. 唤醒返回 503 时，检查 GPU 1 空闲显存和模型日志。排除问题后用 `?retry=true` 重试一次。服务密钥无权更换 GPU 或卸载其他模型。
+3. GPU 1 与 ComfyUI 和 Drama 3 共用、互相让位：唤醒时卡上不够，引擎会先等 ComfyUI 当前渲染结束（这期间唤醒仍返回 202），请 ComfyUI 释放显存，再卸掉同卡闲着的模型；反过来模型闲着时也会为 ComfyUI 渲染让位卸载，之后聊天得到 503 model_not_ready，重新唤醒即可。唤醒返回 503 说明对方正在干活或另有问题，检查 GPU 1 空闲显存和模型日志。排除问题后用 `?retry=true` 重试一次。服务密钥无权更换 GPU 或卸载其他模型。
 
 以下示例需要设置 NOUS_ENGINE_URL（不含 /v1）、NOUS_ENGINE_KEY 和 VIDEO_FILE。适用于短 MP4。长视频按镜头分段，保留素材 ID 和原始时间偏移。
 

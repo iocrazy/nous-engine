@@ -6,6 +6,7 @@ const load = vi.fn()
 const save = vi.fn()
 const removeVoice = vi.fn()
 let engineStatus = 'loaded'
+let statusDetail: string | null = null
 let comfy: Record<string, unknown> = { running_render: null, queue_depth: 0 }
 let comfyHosted = false
 let voices = [
@@ -14,7 +15,7 @@ let voices = [
 ]
 
 vi.mock('../../api/engines', () => ({
-  useEngines: () => ({ data: [{ name: 'fishaudio_drama3', status: engineStatus, status_detail: null }], isLoading: false }),
+  useEngines: () => ({ data: [{ name: 'fishaudio_drama3', status: engineStatus, status_detail: statusDetail }], isLoading: false }),
   useLoadEngine: () => ({ mutate: load, isPending: false }),
   useUnloadEngine: () => ({ mutate: vi.fn(), isPending: false }),
 }))
@@ -31,6 +32,7 @@ vi.mock('../../api/voiceLibrary', () => ({
 
 beforeEach(() => {
   engineStatus = 'loaded'
+  statusDetail = null
   comfy = { running_render: null, queue_depth: 0 }
   comfyHosted = false
   vi.clearAllMocks()
@@ -115,6 +117,35 @@ it('says ComfyUI takes the request when the engine copy is not loaded but the no
   // 仍然可以改成引擎独占加载。
   fireEvent.click(screen.getByRole('button', { name: '改由引擎加载' }))
   expect(load).toHaveBeenCalledWith('fishaudio_drama3')
+})
+
+it('says why the model left GPU 1', () => {
+  engineStatus = 'unloaded'
+  statusDetail = '为 ComfyUI 渲染让出 GPU 1 · 14:02'
+  show()
+  expect(screen.getByText('为 ComfyUI 渲染让出 GPU 1 · 14:02')).toBeInTheDocument()
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+})
+
+it('says a load is waiting for ComfyUI to finish rendering', () => {
+  engineStatus = 'loading'
+  statusDetail = '等待 ComfyUI 渲染结束(已等 12 秒)'
+  show()
+  expect(screen.getByText('等待 ComfyUI 渲染结束(已等 12 秒)')).toBeInTheDocument()
+})
+
+it('still shows a load failure as an alert', () => {
+  engineStatus = 'failed'
+  statusDetail = '等 ComfyUI 渲染结束超过 600 秒,没有加载'
+  show()
+  expect(screen.getByRole('alert')).toHaveTextContent('等 ComfyUI 渲染结束超过 600 秒,没有加载')
+})
+
+it('tells the user ComfyUI gives way on its own when the engine loads its copy', () => {
+  engineStatus = 'unloaded'
+  comfyHosted = true
+  show()
+  expect(screen.getByText(/ComfyUI 会先自动让出显存/)).toBeInTheDocument()
 })
 
 it('shows the engine copy as loaded even when ComfyUI could also take it', () => {

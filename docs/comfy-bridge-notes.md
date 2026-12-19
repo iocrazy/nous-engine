@@ -143,6 +143,10 @@
   取消探测、进度、`running_render` 都在里面)。模板渲染和 `nous-tts-all-in-one` 的 ComfyUI 路径
   (`services/tts_comfy.py`)都从它走;再有别的东西要往 ComfyUI 提交任务,也走它,别自己调
   `client.submit` —— 绕过去的任务不排队、取消不了、自动上线的闸门也看不见它。
+  它在拿到信号量之后、提交之前调 `gpu_yield.make_room_for_render`:引擎模型在 ComfyUI 那张卡上
+  占得太多时卸掉闲着的(GPU 1 双向让位,见 CLAUDE.md)。只试锁不等锁、出错只 warning,
+  不会让渲染失败;排队期间被取消的任务不触发让位。反方向(引擎加载)会拿着同一个 `_SEM`
+  等渲染结束并在加载期间不放,所以加载 GPU 1 模型时后面的渲染要排队。
 - sidecar 是独立 systemd 单元 `nous-engine-comfyui`,**首装** disabled(装机时模板
   路径 `/opt/comfyui` 多半还没铺,`enginectl restart` 不会强启一个禁用单元——2026-08-10
   设计修正,见 `infra/systemd/enginectl`)。启用前置只剩一条:核对单元里的
