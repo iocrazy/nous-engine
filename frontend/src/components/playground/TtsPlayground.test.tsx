@@ -155,12 +155,15 @@ it('shows the engine copy as loaded even when ComfyUI could also take it', () =>
   expect(screen.queryByText('由 ComfyUI 托管')).not.toBeInTheDocument()
 })
 
-it('blocks loading while ComfyUI is rendering', () => {
+it('lets the user load while ComfyUI is rendering and says the load waits for it', () => {
   engineStatus = 'unloaded'
   comfy = { running_render: { task_id: 1, held_seconds: 3 }, queue_depth: 0 }
   show()
-  expect(screen.getByRole('button', { name: '加载模型' })).toBeDisabled()
-  expect(screen.getByText(/ComfyUI 正在出图/)).toBeInTheDocument()
+  const button = screen.getByRole('button', { name: '加载模型' })
+  expect(button).toBeEnabled()
+  expect(screen.getByText('ComfyUI 正在出图,现在加载会等它渲染完再开始。')).toBeInTheDocument()
+  fireEvent.click(button)
+  expect(load).toHaveBeenCalledWith('fishaudio_drama3')
 })
 
 it('saves a clip as a new voice only when name, file and transcript are all given', () => {

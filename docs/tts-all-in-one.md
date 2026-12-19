@@ -95,7 +95,7 @@ curl "$BASE/v1/voices" -H "Authorization: Bearer sk-..."
 ## Playground
 
 服务详情页的 Playground 是专用界面(`frontend/src/components/playground/TtsPlayground.tsx`):
-左栏是模型(加载 / 卸载,ComfyUI 在出图时不让加载)、当前模式的声音设置和音色库(试听、删除、存入新片段);
+左栏是模型(加载 / 卸载;ComfyUI 在出图时也能点加载,引擎等它渲染完再开始;让位、等待的原因写在下面)、当前模式的声音设置和音色库(试听、删除、存入新片段);
 中间是文本(对白模式逐句选角色,也可以粘贴带 `<|speaker:N|>` 的整段剧本)、结果和请求预览;右栏是温度、Top P、种子。
 表单里拦的规则与后端一致(`ttsRequest.ts` 对应 `tts_suite.parse_request`),改一边要改另一边。
 

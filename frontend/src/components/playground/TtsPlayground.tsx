@@ -90,7 +90,7 @@ function ModelPanel({ model, models, onModel }: {
         <button type="button" disabled={unload.isPending} onClick={() => unload.mutate(model)}>卸载</button>
       ) : (
         <button type="button" className="tts-primary"
-          disabled={status !== 'unloaded' && status !== 'failed' || rendering || load.isPending}
+          disabled={status !== 'unloaded' && status !== 'failed' || load.isPending}
           onClick={() => load.mutate(model)}>{hosted ? '改由引擎加载' : '加载模型'}</button>
       )}
       {status !== 'loaded' && (
@@ -98,7 +98,7 @@ function ModelPanel({ model, models, onModel }: {
           {rendering
             ? hosted
               ? 'ComfyUI 正在出图,语音请求排在它后面。'
-              : 'ComfyUI 正在出图。这个模型和它共用 GPU 1,等它空下来再加载。'
+              : 'ComfyUI 正在出图,现在加载会等它渲染完再开始。'
             : hosted
               ? '请求交给 ComfyUI:第一次约 30 秒,之后和出图排同一条队,出图要显存时它自动让位。也可以改由引擎加载一份独占的(约 43 GiB),ComfyUI 会先自动让出显存,期间它基本不能出图。'
             : '加载约 40 秒。加载后 GPU 1 只剩 2–6 GiB,ComfyUI 暂时不能出图;闲置 1 小时自动卸载。'}
