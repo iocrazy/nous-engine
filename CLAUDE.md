@@ -163,6 +163,10 @@ The UI route `/api-keys` is the React Router path users see; the backend endpoin
   请求数为 0 **并且** `last_used` 早于 60 秒(`IDLE_GRACE_SECONDS`)。自报:vLLM `/metrics` running + waiting,
   Fish 数在处理的请求,Strata 读 llama.cpp `/slots` 的 `is_processing`;报不了的就只看 `last_used` 早于 600 秒
   (`UNKNOWN_ACTIVITY_GRACE_SECONDS`)。让位 = 非 force 卸载,不 stash;被取消的卸载会等卸载线程结束再放模型锁。
+  例外:yaml `params.sleep_on_yield: true` 的模型(只有 WeMM-Video)让位时 vLLM 休眠(level 1)而不杀进程 —— 挪进
+  `ModelManager._parked`、不算已加载(数据面照旧 503),下次 `load_model` 约 2 秒唤醒,休眠期间占内存约 25 GiB、GPU 1
+  约 3.3 GiB;何时真杀(到期 / 内存低 / 手动卸载 / 关闭 / 三个配置 PATCH / 加载仍不够)见 spec
+  `docs/superpowers/specs/2026-12-19-wemm-video-sleep-on-yield-design.md`。
   引擎列表 `status_detail`:让位原因(「为 ComfyUI 渲染让出 GPU 1 · HH:MM」,不是今天的写 `MM-DD HH:MM`/「为了加载 X
   让出 GPU 1 · …」)与加载阶段(「等待 GPU 1 上另一个模型加载完(已等 N 秒)」「等待 ComfyUI 渲染结束(已等 N 秒)」
   「正在为它腾出 GPU 1 的显存」「加载中」)。卡号 `NOUS_COMFY_GPU`(默认 "1",空 = 关);只在后端主进程

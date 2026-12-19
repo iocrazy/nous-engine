@@ -61,6 +61,14 @@ def _get_model_manager(request: Request):
     return getattr(request.app.state, "model_manager", None)
 
 
+async def _discard_parked_after_config_change(request: Request, name: str) -> None:
+    """启动参数 / 显存预算 / 落卡写库之后:该模型若在让位休眠里,杀掉它 —— 否则下次加载
+    唤醒的还是按旧配置起的进程(spec 2026-12-19 wemm-video-sleep-on-yield)。"""
+    mgr = _get_model_manager(request)
+    if mgr is not None:
+        await mgr.discard_parked(name)
+
+
 def _is_engine_loaded(name: str, request: Request | None = None) -> bool:
     if request is not None:
         mgr = _get_model_manager(request)
@@ -846,6 +854,7 @@ async def set_launch_params(
             )
 
     await runtime_override_store.set_override(session, name, "params", body)
+    await _discard_parked_after_config_change(request, name)
 
     # services 列表带 capabilities.context(= max_model_len),同样要失效。
     invalidate("engines", "services")
@@ -1003,6 +1012,7 @@ async def set_vram_budget(name: str, request: Request, body: dict = Body(...),
 
     if mode == "auto":
         await runtime_override_store.set_override(session, name, "vram_budget", {"mode": "auto"})
+        await _discard_parked_after_config_change(request, name)
         invalidate("engines")
         return {"name": name, "vram_budget": {"mode": "auto"}, "applied": False,
                 "hint": "需重新加载模型生效(unload + load)"}
@@ -1020,6 +1030,7 @@ async def set_vram_budget(name: str, request: Request, body: dict = Body(...),
 
     budget = {"mode": mode, "value": float(val)}
     await runtime_override_store.set_override(session, name, "vram_budget", budget)
+    await _discard_parked_after_config_change(request, name)
     invalidate("engines")
     return {"name": name, "vram_budget": budget, "applied": False,
             "hint": "需重新加载模型生效(unload + load)"}
@@ -1074,6 +1085,7 @@ async def set_gpu(name: str, request: Request, gpu: int | None = None,
     mgr = getattr(request.app.state, "model_manager", None)
     if mgr is not None and getattr(mgr, "_registry", None) is not None:
         mgr._registry.reload()
+    await _discard_parked_after_config_change(request, name)
     invalidate("engines")
     return {**result, "applied": False, "hint": "需重新加载模型生效(unload + load)"}
 

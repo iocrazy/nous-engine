@@ -876,12 +876,22 @@ async def lifespan(app: FastAPI):
         # in-use 守卫仍强于 force(正在 infer 的不卸,避免 segfault)。
         _mm = getattr(app.state, "model_manager", None)
         if _mm is not None:
-            for mid in list(getattr(_mm, "loaded_model_ids", []) or []):
-                try:
-                    await _mm.unload_model(mid, force=True)
-                except Exception:
-                    logger.exception(
-                        "shutdown: force-unload %s failed (vLLM 可能 orphan)", mid)
+            await _shutdown_models(_mm)
+
+
+async def _shutdown_models(mm) -> None:
+    """后端关闭时收掉 model_manager 直接 spawn 的推理子进程:已加载的强制卸载,让位时休眠的
+    (不在 loaded_model_ids 里,进程还活着)全部杀掉。单个失败只记日志,不挡后面的。"""
+    for mid in list(getattr(mm, "loaded_model_ids", []) or []):
+        try:
+            await mm.unload_model(mid, force=True)
+        except Exception:
+            logger.exception("shutdown: force-unload %s failed (vLLM 可能 orphan)", mid)
+    for mid in list(mm.parked_model_ids()):
+        try:
+            await mm.discard_parked(mid)
+        except Exception:
+            logger.exception("shutdown: 杀掉休眠的 %s 失败(vLLM 可能 orphan)", mid)
 
 
 def create_app() -> FastAPI:

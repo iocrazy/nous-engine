@@ -298,6 +298,12 @@ async def room_for_load(
                     free = await _free_gb(card)
                     if free >= need_gb:
                         break
+            if free < need_gb:
+                # 让完闲着的仍不够:杀掉这张卡上休眠的进程(各占约 3.3 GiB 的 CUDA 上下文)。
+                # 正在加载的这个自己若在休眠里,要唤醒它,不能杀;模型锁只试一次(我们已拿着
+                # 自己的模型锁 + 卡锁,等别人的模型锁会互相等死)。
+                if await manager.discard_parked_on(card, exclude=model_id):
+                    free = await _free_gb(card)
             if 0 < free < need_gb - SHORTFALL_TOLERANCE_GB:
                 raise GpuBusyError(
                     model_id, f"GPU {card} 腾完仍只剩 {free:.1f}G(要 {need_gb:.1f}G);"

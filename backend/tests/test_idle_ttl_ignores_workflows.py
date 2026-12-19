@@ -18,6 +18,7 @@ def _mgr_with(entry_last_used: float, refs: set[str]) -> ModelManager:
         )
     }
     mgr._references = {"qwen3_6_35b_a3b_fp8": set(refs)}
+    mgr._parked = {}  # check_idle_models 也查让位休眠的(这里没有)
     mgr.unload_model = AsyncMock(return_value=True)
     return mgr
 

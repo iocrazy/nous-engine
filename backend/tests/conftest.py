@@ -262,7 +262,7 @@ if not _use_real_db:
     _atexit.register(_drop_temp_pg_database)
 
 import sys
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -414,6 +414,8 @@ def _mock_model_manager():
     mgr.is_loaded = MagicMock(return_value=False)
     mgr.get_references = MagicMock(return_value=set())
     mgr.is_in_use = MagicMock(return_value=False)
+    # 三个配置 PATCH 写库后会 await 它(杀掉让位休眠的进程);MagicMock 自动造的不能 await。
+    mgr.discard_parked = AsyncMock(return_value=False)
     return mgr
 
 
