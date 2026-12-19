@@ -11,7 +11,7 @@ vram_mb: 38912
 params:
   allow_api_warmup: true
   max_model_len: 65536
-  max_num_seqs: 1
+  max_num_seqs: 4
   max_num_batched_tokens: 8192
   gpu_memory_utilization: 0.39
   dtype: bfloat16
