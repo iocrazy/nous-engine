@@ -289,3 +289,62 @@ async def test_basalt_launch_params(db_client):
     response = await db_client.patch(url, json=params)
     assert response.status_code == 200, response.text
     assert (await db_client.get(url)).json()["effective"] == params
+
+
+# ── GPU 1 让位时休眠(spec 2026-12-19 wemm-video-sleep-on-yield):前端可开关,不用改 yaml ──
+
+def test_sleep_keys_editable_only_for_vllm():
+    from src.api.routes.engines import _editable_launch_params
+
+    for adapter in ("src.services.inference.llm_vllm.VLLMAdapter",
+                    "src.services.inference.llm_vllm.WeMMVideoAdapter"):
+        assert {"sleep_on_yield", "sleep_ram_gb"} <= _editable_launch_params({"adapter": adapter})
+    fish = _editable_launch_params({"adapter": "src.services.inference.tts_fish.FishSpeechAdapter"})
+    assert not ({"sleep_on_yield", "sleep_ram_gb"} & fish)
+
+
+@pytest.mark.asyncio
+async def test_patch_enables_sleep_with_ram(db_client):
+    name = "qwen3_vl_reranker_8b"
+    r = await db_client.patch(f"/api/v1/engines/{name}/launch-params",
+                              json={"sleep_on_yield": True, "sleep_ram_gb": 20})
+    assert r.status_code == 200, r.text
+    r = await db_client.get(f"/api/v1/engines/{name}/launch-params")
+    body = r.json()
+    assert body["effective"]["sleep_on_yield"] is True and body["effective"]["sleep_ram_gb"] == 20
+    assert {"sleep_on_yield", "sleep_ram_gb"} <= set(body["overridden"])
+    # 关掉不需要内存数
+    r = await db_client.patch(f"/api/v1/engines/{name}/launch-params", json={"sleep_on_yield": False})
+    assert r.status_code == 200, r.text
+
+
+@pytest.mark.asyncio
+async def test_patch_sleep_without_ram_is_rejected(db_client):
+    name = "qwen3_vl_reranker_8b"
+    r = await db_client.patch(f"/api/v1/engines/{name}/launch-params", json={"sleep_on_yield": True})
+    assert r.status_code == 400
+    assert "sleep_ram_gb" in r.text
+    # 清掉内存数而休眠还开着,同样拒绝
+    await db_client.patch(f"/api/v1/engines/{name}/launch-params",
+                          json={"sleep_on_yield": True, "sleep_ram_gb": 20})
+    r = await db_client.patch(f"/api/v1/engines/{name}/launch-params", json={"sleep_ram_gb": None})
+    assert r.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_wemm_video_yaml_ram_counts_for_the_check(db_client):
+    """WeMM-Video 的 yaml 已有 sleep_ram_gb:28,只开关休眠不必再填。"""
+    r = await db_client.patch("/api/v1/engines/wemm_video_35ba3b_nvfp4/launch-params",
+                              json={"sleep_on_yield": False})
+    assert r.status_code == 200, r.text
+    r = await db_client.patch("/api/v1/engines/wemm_video_35ba3b_nvfp4/launch-params",
+                              json={"sleep_on_yield": None})
+    assert r.status_code == 200, r.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [{"sleep_on_yield": 1}, {"sleep_ram_gb": 0},
+                                  {"sleep_ram_gb": True}, {"sleep_ram_gb": "20"}])
+async def test_patch_rejects_bad_sleep_values(db_client, body):
+    r = await db_client.patch("/api/v1/engines/qwen3_vl_reranker_8b/launch-params", json=body)
+    assert r.status_code == 400, r.text

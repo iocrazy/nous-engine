@@ -690,7 +690,33 @@ _LAUNCH_PARAM_VALIDATORS: dict[str, tuple] = {
     "enable_prefix_caching": (lambda v: isinstance(v, bool), "布尔值"),
     "dtype": (lambda v: isinstance(v, str) and v.strip() != "", "非空字符串"),
     "quantization": (lambda v: isinstance(v, str) and v.strip() != "", "非空字符串"),
+    "sleep_on_yield": (lambda v: isinstance(v, bool), "布尔值"),
+    "sleep_ram_gb": (
+        lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and 0 < v <= 1024,
+        "大于 0、不超过 1024 的 GiB 数"),
 }
+
+
+def _check_sleep_needs_ram(name: str, body: dict) -> None:
+    """开休眠必须知道休眠时占多少内存:否则休眠前的内存检查只剩 16 GiB 底线,可能把整机内存吃光。
+    按「yaml → 库里已有覆盖 → 本次 body(null = 清除)」算出生效值再判。"""
+    from src.config import load_model_configs
+    from src.services import runtime_override_store
+
+    if "sleep_on_yield" not in body and "sleep_ram_gb" not in body:
+        return
+    raw = load_model_configs(apply_overrides=False).get(name) or {}
+    effective = dict(raw.get("params") or {})
+    stored = runtime_override_store.get_overrides().get(name, {}).get("params", {}) or {}
+    for src in (stored, body):
+        for k in ("sleep_on_yield", "sleep_ram_gb"):
+            if k in src:
+                effective[k] = src[k]
+    if effective.get("sleep_on_yield") and not (effective.get("sleep_ram_gb") or 0) > 0:
+        raise HTTPException(
+            400,
+            detail="开启「让位时休眠」要同时填 sleep_ram_gb(休眠时占多少内存,GiB);"
+                   "不知道就先填权重大小,真机测一次后再改准")
 
 
 def _editable_launch_params(cfg: dict) -> frozenset[str]:
@@ -822,6 +848,7 @@ async def set_launch_params(
         raise HTTPException(400, detail=detail)
 
     _validate_launch_param_values(body)
+    _check_sleep_needs_ram(name, body)
 
     choices = _launch_param_choices(cfg)
     selected_context = body.get("max_model_len")

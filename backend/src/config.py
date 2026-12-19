@@ -350,6 +350,9 @@ LAUNCH_PARAM_WHITELIST = frozenset({
     "enable_prefix_caching",
     "dtype",
     "quantization",
+    # GPU 1 让位时休眠代替杀进程(spec 2026-12-19 wemm-video-sleep-on-yield);只有 vLLM 适配器接。
+    "sleep_on_yield",
+    "sleep_ram_gb",
 })
 
 

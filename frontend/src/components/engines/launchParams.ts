@@ -12,6 +12,7 @@ export const NUMERIC_KEYS = [
   'vram_reserve_mib',
   'max_num_seqs',
   'max_num_batched_tokens',
+  'sleep_ram_gb',
 ] as const
 export type NumericKey = (typeof NUMERIC_KEYS)[number]
 

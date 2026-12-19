@@ -203,3 +203,34 @@ it('Basalt 校验预留显存并一次应用上下文和显存设置', () => {
     name: 'qwen4', body: { max_model_len: 131072, vram_reserve_mib: 20480 }, reload: true,
   })
 })
+
+describe('LaunchParamsEditor · 让位时休眠', () => {
+  const SLEEP = [...ALL, 'sleep_on_yield', 'sleep_ram_gb']
+
+  it('适配器不接这两个键(非 vLLM)就不显示', () => {
+    render(<LaunchParamsEditor engineName="m" current={CURRENT} editable={ALL} overridden={[]} />)
+    expect(screen.queryByLabelText('sleep_on_yield')).toBeNull()
+    expect(screen.queryByLabelText('sleep_ram_gb')).toBeNull()
+  })
+
+  it('没填内存时不能勾选;填了再勾,一次把两项都存下', () => {
+    render(<LaunchParamsEditor engineName="m" current={CURRENT} editable={SLEEP} overridden={[]} />)
+    const box = screen.getByLabelText('sleep_on_yield') as HTMLInputElement
+    expect(box).toBeDisabled()
+    fireEvent.change(screen.getByLabelText('sleep_ram_gb'), { target: { value: '30' } })
+    expect(box).not.toBeDisabled()
+    fireEvent.click(box)
+    expect(mutate).toHaveBeenCalledWith({ name: 'm', body: { sleep_on_yield: true, sleep_ram_gb: 30 } })
+  })
+
+  it('yaml 已有内存数(WeMM-Video):直接关掉/打开只发开关', () => {
+    render(
+      <LaunchParamsEditor engineName="m" current={{ ...CURRENT, sleep_on_yield: true, sleep_ram_gb: 28 }}
+        editable={SLEEP} overridden={[]} />,
+    )
+    const box = screen.getByLabelText('sleep_on_yield') as HTMLInputElement
+    expect(box.checked).toBe(true)
+    fireEvent.click(box)
+    expect(mutate).toHaveBeenCalledWith({ name: 'm', body: { sleep_on_yield: false } })
+  })
+})
