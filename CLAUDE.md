@@ -144,7 +144,7 @@ The UI route `/api-keys` is the React Router path users see; the backend endpoin
   先拿**卡锁**(同卡加载一个接一个,量显存在拿到之后)→ 不够时拿渲染锁 → 等 ComfyUI 队列空(等卡锁与等渲染
   共用 `NOUS_GPU_YIELD_WAIT_SECONDS` 一个截止,默认 600,≤0 = 不等、忙就立刻失败)→ 重量,仍不够时先算「总量 −
   让不了的引擎模型(不闲着的,含 `unload_frees_gpu=False`)」,这都放不下就直接失败、不请 ComfyUI 释放(只会冷掉它的
-  缓存)→ 否则请 ComfyUI 释放并等读数落定(≤10 秒)→ 再不够按最久未用卸闲着的引擎模型 → 还差超过 1 GiB 就失败,
+  缓存)→ 否则请 ComfyUI 释放并等整卡读数涨到它说放掉的量(≤10 秒;它的 torch 读数先降、nvidia-smi 晚一两秒才涨)→ 再不够按最久未用卸闲着的引擎模型 → 还差超过 1 GiB 就失败,
   点名正忙的引擎模型、另列「不由引擎释放显存的模型」(卡上都没有就说是 ComfyUI/其它进程占着),不去起必然 OOM 的
   服务(量不到显存则照旧加载)。等超时与腾不够都是 `GpuBusyError`(`gpu_busy`,503):**不粘住** —— 不记进
   `_load_failures`,画布下次运行重试;warmup 唤醒失败一次返回 503 `gpu_busy`,再次唤醒会重新尝试(不要 `retry=true`;
