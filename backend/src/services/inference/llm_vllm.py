@@ -391,6 +391,8 @@ class VLLMAdapter(InferenceAdapter):
         # 只用 level 1(level 2 生产机实测唤醒后坏掉)。sleep_ram_gb = 休眠时备份进内存的量。
         self._sleep_on_yield = bool(sleep_on_yield)
         self.sleep_ram_gb = float(sleep_ram_gb or 0.0)
+        # 睡过一次:备份内存唤醒后仍归这个进程(RSS 不降),再睡不再新占(见 sleep_ram_needed_gb)。
+        self._slept_once = False
         # Port resolved lazily in load() if not set
         if self._port:
             self._base_url = f"http://localhost:{self._port}"
@@ -927,6 +929,11 @@ class VLLMAdapter(InferenceAdapter):
         resp.raise_for_status()
         if not await self._is_sleeping():
             raise RuntimeError("vLLM /sleep 返回成功,但 /is_sleeping 不是 true")
+        self._slept_once = True
+
+    @property
+    def sleep_ram_needed_gb(self) -> float:  # type: ignore[override]
+        return 0.0 if self._slept_once else self.sleep_ram_gb
 
     async def wake_up(self) -> None:
         """唤醒。失败抛异常,调用方杀掉进程后冷启动。"""

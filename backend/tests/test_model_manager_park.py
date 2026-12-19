@@ -173,6 +173,21 @@ async def test_yield_kills_when_ram_is_short(mm, ram):
 
 
 @pytest.mark.asyncio
+async def test_repeat_sleep_only_needs_the_floor(mm, ram):
+    """睡过一次的进程(sleep_ram_needed_gb == 0)只要可用内存过底线 16G 就再睡,不再要 26G 备份。"""
+    ram["gb"] = 20.0
+    calls: list[str] = []
+    adapter = _put(mm, "v", calls)
+    type(adapter).sleep_ram_needed_gb = property(lambda self: self._needed)
+    try:
+        adapter._needed = 0.0
+        assert await mm.yield_model("v", "r") is True
+        assert calls == ["v.sleep"] and mm.is_parked("v")
+    finally:
+        del type(adapter).sleep_ram_needed_gb
+
+
+@pytest.mark.asyncio
 async def test_yield_kills_when_sleep_fails(mm, ram):
     calls: list[str] = []
     adapter = _put(mm, "v", calls)

@@ -299,6 +299,12 @@ class InferenceAdapter(ABC):
     # 休眠时备份到内存的量(GiB),manager 休眠前据此查可用内存。0 = 不知道 / 不休眠。
     sleep_ram_gb: float = 0.0
 
+    @property
+    def sleep_ram_needed_gb(self) -> float:
+        """这次休眠还要新占多少内存(GiB)。默认 = sleep_ram_gb;VLLMAdapter 睡过一次后为 0
+        —— 备份用的锁页内存唤醒后不还,再睡复用同一块(生产机 2026-12-18 实测)。"""
+        return self.sleep_ram_gb
+
     async def active_requests(self) -> int | None:
         """引擎自己报的「正在处理 + 排队」请求数(spec 2026-12-18 gpu1-yield)。
 

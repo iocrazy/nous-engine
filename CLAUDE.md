@@ -164,7 +164,7 @@ The UI route `/api-keys` is the React Router path users see; the backend endpoin
   Fish 数在处理的请求,Strata 读 llama.cpp `/slots` 的 `is_processing`;报不了的就只看 `last_used` 早于 600 秒
   (`UNKNOWN_ACTIVITY_GRACE_SECONDS`)。让位 = 非 force 卸载,不 stash;被取消的卸载会等卸载线程结束再放模型锁。
   例外:yaml `params.sleep_on_yield: true` 的模型(只有 WeMM-Video)让位时 vLLM 休眠(level 1)而不杀进程 —— 挪进
-  `ModelManager._parked`、不算已加载(数据面照旧 503),下次 `load_model` 约 2 秒唤醒,休眠时占内存约 27 GiB(实测可用内存降 27 GiB)、GPU 1
+  `ModelManager._parked`、不算已加载(数据面照旧 503),下次 `load_model` 约 2 秒唤醒,第一次休眠起这个进程一直占内存约 27 GiB(唤醒后也不还,再睡复用,故只有第一次休眠查 28 + 16 GiB 可用内存,之后只查 16 的底线;进程被杀才还)、GPU 1
   约 3.3 GiB;唤醒沿用进程启动时的参数(所以三个配置 PATCH 会杀掉它);启动后第一次休眠约 13 秒、之后约 2 秒,
   渲染方向是拿着渲染锁等它睡完;何时真杀(到期 / 内存低 / 手动卸载 / 关闭 / 三个配置 PATCH / 加载仍不够 / 显存守卫
   驱逐前先杀它)见 spec `docs/superpowers/specs/2026-12-19-wemm-video-sleep-on-yield-design.md`。
