@@ -107,6 +107,7 @@ async def test_caption_with_service_posts_to_the_loaded_engine(monkeypatch):
         {"type": "image_url", "image_url": {"url": "data:b"}},
         {"type": "text", "text": "前 1 张是输入图,最后一张是输出图。说说变化"}]}]
     assert usage.await_args.kwargs["instance_id"] == 7 and usage.await_args.kwargs["api_key_id"] is None
+    assert usage.await_args.kwargs["agent_id"] == tc.USAGE_SOURCE == "training-caption"
     mgr.add_reference.assert_called_once()
     mgr.remove_reference.assert_called_once()
 

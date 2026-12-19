@@ -16,6 +16,10 @@ from src.errors import ModelNotReadyError
 from src.models.service_instance import ServiceInstance
 
 
+# 用量表 llm_usage.agent_id 里的来源标记:反推不带 API Key,靠它在用量页单独成行(见 routes/usage.py)
+USAGE_SOURCE = "training-caption"
+
+
 class CaptionServiceMissing(Exception):
     """配置的服务名不存在,或不是 model 服务。"""
 
@@ -57,7 +61,7 @@ async def caption_with_service(
         raise CaptionModelNotReady(instance.name) from exc
     result = await invoke_chat_nonstream(
         model_mgr=model_mgr, endpoint=endpoint, body={"messages": caption_messages(images, question)},
-        instance=instance, api_key=None,
+        instance=instance, api_key=None, agent_id=USAGE_SOURCE,
     )
     if result.data is None:
         raise CaptionUpstreamError(result.status_code)

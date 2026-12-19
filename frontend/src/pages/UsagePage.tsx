@@ -212,6 +212,39 @@ export default function UsagePage() {
             </table>
           )}
         </Panel>
+
+        {topKeys.data?.internal && topKeys.data.internal.length > 0 && (
+          <Panel title="后台调用（不经 API Key，按来源）">
+            <table className="console-table">
+              <thead>
+                <tr style={{ color: 'var(--muted)', fontSize: 11, textAlign: 'left' }}>
+                  <th style={th}>来源</th>
+                  <th style={{ ...th, textAlign: 'right' }}>调用</th>
+                  <th style={{ ...th, textAlign: 'right' }}>Token</th>
+                  <th style={{ ...th, textAlign: 'right' }}>平均延迟</th>
+                </tr>
+              </thead>
+              <tbody>
+                {topKeys.data.internal.map((row) => (
+                  <tr key={row.source ?? '(none)'} style={{ borderTop: '1px solid var(--border)' }}>
+                    <td style={td}>
+                      <strong style={{ color: 'var(--text)' }}>{row.label}</strong>
+                    </td>
+                    <td style={{ ...td, textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>
+                      {fmtCount(row.calls)}
+                    </td>
+                    <td style={{ ...td, textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>
+                      {fmtCount(row.tokens)}
+                    </td>
+                    <td style={{ ...td, textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>
+                      {row.avg_latency_ms != null ? `${(row.avg_latency_ms / 1000).toFixed(2)}s` : '—'}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </Panel>
+        )}
       </div>
     </div>
   )

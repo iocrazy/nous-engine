@@ -143,3 +143,48 @@ async def test_summary_rejects_oob_days(db_client):
     assert r.status_code in (400, 422)
     r = await db_client.get("/api/v1/usage/summary?days=999", headers=_admin_headers())
     assert r.status_code in (400, 422)
+
+
+@pytest.mark.asyncio
+async def test_top_keys_lists_keyless_calls_by_source(db_client, db_session, seeded):
+    from src.api.training_caption import USAGE_SOURCE
+
+    now = datetime.now(timezone.utc)
+    svc = seeded["svc_a"]
+    db_session.add_all([
+        LLMUsage(instance_id=svc.id, api_key_id=None, agent_id=USAGE_SOURCE, model="qwen",
+                 prompt_tokens=300, completion_tokens=100, total_tokens=400, duration_ms=3000,
+                 created_at=now - timedelta(minutes=5)),
+        LLMUsage(instance_id=svc.id, api_key_id=None, agent_id=USAGE_SOURCE, model="qwen",
+                 prompt_tokens=300, completion_tokens=100, total_tokens=400, duration_ms=1000,
+                 created_at=now - timedelta(minutes=6)),
+        LLMUsage(instance_id=svc.id, api_key_id=None, model="qwen",
+                 prompt_tokens=1, completion_tokens=1, total_tokens=2, duration_ms=50,
+                 created_at=now - timedelta(minutes=7)),
+        # 带 key 的调用即便有 agent_id 也只算在 key 下
+        LLMUsage(instance_id=svc.id, api_key_id=seeded["key_mn"].id, agent_id="some-agent", model="qwen",
+                 prompt_tokens=1, completion_tokens=1, total_tokens=2, duration_ms=50,
+                 created_at=now - timedelta(minutes=8)),
+    ])
+    await db_session.commit()
+    data = (await db_client.get("/api/v1/usage/top-keys?days=7", headers=_admin_headers())).json()
+    assert data["internal"] == [
+        {"source": "training-caption", "label": "训练工坊 · AI 反推", "calls": 2, "tokens": 800,
+         "avg_latency_ms": 2000.0},
+        {"source": None, "label": "后台其他调用(Playground 等)", "calls": 1, "tokens": 2, "avg_latency_ms": 50.0},
+    ]
+    assert sum(r["calls"] for r in data["rows"]) == 4  # 3 个种子 + 带 key 的那条
+
+
+@pytest.mark.asyncio
+async def test_top_keys_internal_is_listed_without_any_key_rows(db_client, db_session):
+    svc = ServiceInstance(name="svc-x", type="inference", status="active", source_type="model",
+                          source_name="x", category="llm", meter_dim="tokens")
+    db_session.add(svc)
+    await db_session.flush()
+    db_session.add(LLMUsage(instance_id=svc.id, api_key_id=None, model="x", prompt_tokens=1,
+                            completion_tokens=1, total_tokens=2, duration_ms=10,
+                            created_at=datetime.now(timezone.utc) - timedelta(minutes=1)))
+    await db_session.commit()
+    data = (await db_client.get("/api/v1/usage/top-keys?days=7", headers=_admin_headers())).json()
+    assert data["rows"] == [] and [r["calls"] for r in data["internal"]] == [1]
