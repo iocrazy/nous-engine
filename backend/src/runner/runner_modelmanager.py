@@ -57,6 +57,8 @@ def build_runner_model_manager(
     # (装不下才 spill),修「runner 分配 gpu0 却把模型装到全局最空的 gpu1」隔离漏洞。
     allocator = GPUAllocator(preferred_gpus=gpus or None)
     mm = ModelManager(registry=registry, allocator=allocator)
+    # 组内放不下时不溢出到 ComfyUI 那张卡:runner 不参与 GPU 1 让位,落上去会和 ComfyUI 抢显存。
+    mm.skip_comfy_card_on_auto = True
     logger.info(
         "runner ModelManager built: group=%s gpus=%s yaml=%s fake=%s "
         "(%d specs)",
