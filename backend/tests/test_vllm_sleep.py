@@ -60,12 +60,20 @@ async def test_sleep_flag_and_env_only_when_enabled(tmp_path, monkeypatch, cls):
     assert cmd.count("--enable-sleep-mode") == 1
     assert env["VLLM_SERVER_DEV_MODE"] == "1"
     assert on.sleep_ram_gb == 26.0
+    assert cmd[cmd.index("--host") + 1] == "127.0.0.1"  # 开发模式的调试接口只听回环地址
 
     off = cls(paths={"main": str(tmp_path)})
     cmd, env = await _capture_launch(off)
     assert "--enable-sleep-mode" not in cmd
     assert "VLLM_SERVER_DEV_MODE" not in env
     assert off.sleep_ram_gb == 0.0
+
+
+async def test_sleep_refuses_a_non_loopback_host(tmp_path):
+    adapter = VLLMAdapter(paths={"main": str(tmp_path)}, sleep_on_yield=True,
+                          vllm_args={"host": "0.0.0.0"})
+    with pytest.raises(ValueError, match="127.0.0.1"):
+        await _capture_launch(adapter)
 
 
 def test_sleep_kwargs_are_explicit_not_swallowed():
@@ -176,3 +184,4 @@ def test_wemm_video_yaml_sleeps_on_yield():
     data = yaml.safe_load((CONFIGS / "models.d/wemm_video_35ba3b_nvfp4.yaml").read_text())
     assert data["params"]["sleep_on_yield"] is True
     assert data["params"]["sleep_ram_gb"] == 26
+    assert data["params"]["vllm_args"]["host"] == "127.0.0.1"

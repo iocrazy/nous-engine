@@ -672,8 +672,17 @@ class VLLMAdapter(InferenceAdapter):
             substitute_configs_dir(substitute_model_dir(self._vllm_extra_argv, model_path)),
             label="vLLM",
         )
-        if self._sleep_on_yield and "--enable-sleep-mode" not in cmd:
-            cmd += ["--enable-sleep-mode"]
+        if self._sleep_on_yield:
+            if "--enable-sleep-mode" not in cmd:
+                cmd += ["--enable-sleep-mode"]
+            # 休眠要开发模式(VLLM_SERVER_DEV_MODE),它还会暴露别的调试接口 → 只许听回环地址:
+            # 没写 host 就钉 127.0.0.1,写了别的直接拒绝启动。
+            if "--host" not in cmd:
+                cmd += ["--host", "127.0.0.1"]
+            elif cmd[cmd.index("--host") + 1] not in ("127.0.0.1", "localhost"):
+                raise ValueError(
+                    f"sleep_on_yield 要求 vLLM 只监听 127.0.0.1,vllm_args 里的 host 是 "
+                    f"{cmd[cmd.index('--host') + 1]!r}")
 
         # Set cache directories to persistent storage (avoid re-compilation)
         env = dict(os.environ)
@@ -692,8 +701,7 @@ class VLLMAdapter(InferenceAdapter):
         env.setdefault("VLLM_ATTENTION_BACKEND", self.attention_backend)
         env.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
         if self._sleep_on_yield:
-            # /sleep、/wake_up、/is_sleeping 只在开发模式下注册。开发模式还会暴露别的调试
-            # 接口,开 sleep_on_yield 的模型应在 vllm_args 里写 `host: 127.0.0.1`(WeMM-Video 已写)。
+            # /sleep、/wake_up、/is_sleeping 只在开发模式下注册(只听回环地址,见上面 --host)。
             env["VLLM_SERVER_DEV_MODE"] = "1"
 
         # 落卡:**永远显式钉 CUDA_VISIBLE_DEVICES**(单卡也钉)。见 _placement 的三条不变式。
