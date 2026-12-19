@@ -97,6 +97,7 @@ export function LaunchParamsEditor({
     (draft[k] as number | undefined) ?? (current[k] as number | undefined) ?? ''
 
   const can = (k: keyof LaunchParamsBody) => editable.includes(k)
+  const sleepOn = Boolean(current.sleep_on_yield)
 
   const basalt = can('vram_reserve_mib')
   const onReset = (k: keyof LaunchParamsBody) =>
@@ -236,6 +237,50 @@ export function LaunchParamsEditor({
           Prefix Caching(共享 system prompt 时跳过重复 prefill)
         </label>
         <ResetButton k="enable_prefix_caching" {...resetProps} />
+      </div>
+      )}
+
+      {can('sleep_on_yield') && (
+      <div style={{ borderTop: '1px solid var(--border)', paddingTop: 8, display: 'grid', gap: 6 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <input
+              type="checkbox"
+              aria-label="sleep_on_yield"
+              checked={Boolean(draft.sleep_on_yield ?? current.sleep_on_yield)}
+              disabled={update.isPending || (!sleepOn && !(Number(num('sleep_ram_gb')) > 0))}
+              onChange={(e) => {
+                const ram = Number(num('sleep_ram_gb'))
+                saveAndDropDraft(
+                  e.target.checked && draft.sleep_ram_gb
+                    ? { sleep_on_yield: true, sleep_ram_gb: ram }
+                    : { sleep_on_yield: e.target.checked },
+                )
+              }}
+            />
+            GPU 1 让位时休眠(不杀进程,下次加载几秒唤醒)
+          </label>
+          <ResetButton k="sleep_on_yield" {...resetProps} />
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <label>
+            休眠占内存 (GiB)
+            <input
+              type="number"
+              aria-label="sleep_ram_gb"
+              min={1}
+              value={num('sleep_ram_gb')}
+              onChange={(e) => onNumChange('sleep_ram_gb')(e.target.value)}
+              style={{ width: 70, marginLeft: 6 }}
+            />
+          </label>
+          <ResetButton k="sleep_ram_gb" {...resetProps} />
+        </div>
+        <p style={{ color: 'var(--muted)', margin: 0 }}>
+          只对放在 GPU 1(和 ComfyUI 共用)、不常驻的模型起作用。先填内存再勾选:不知道就填权重大小。
+          第一次休眠起进程一直占这么多内存,直到被卸载。开启前请先真机试一次休眠、唤醒,确认回答正常。
+          改动下次加载生效。
+        </p>
       </div>
       )}
 

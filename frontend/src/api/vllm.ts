@@ -53,6 +53,10 @@ export type LaunchParamsBody = {
   enable_prefix_caching?: boolean | null
   dtype?: string | null
   quantization?: string | null
+  /** GPU 1 让位时休眠代替杀进程(只有 vLLM 模型可设)。开启时必须有 sleep_ram_gb。 */
+  sleep_on_yield?: boolean | null
+  /** 休眠时占多少内存(GiB),休眠前据此查可用内存。 */
+  sleep_ram_gb?: number | null
 }
 
 export interface LaunchParamsInfo {

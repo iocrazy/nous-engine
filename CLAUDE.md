@@ -163,7 +163,7 @@ The UI route `/api-keys` is the React Router path users see; the backend endpoin
   请求数为 0 **并且** `last_used` 早于 60 秒(`IDLE_GRACE_SECONDS`)。自报:vLLM `/metrics` running + waiting,
   Fish 数在处理的请求,Strata 读 llama.cpp `/slots` 的 `is_processing`;报不了的就只看 `last_used` 早于 600 秒
   (`UNKNOWN_ACTIVITY_GRACE_SECONDS`)。让位 = 非 force 卸载,不 stash;被取消的卸载会等卸载线程结束再放模型锁。
-  例外:yaml `params.sleep_on_yield: true` 的模型(只有 WeMM-Video)让位时 vLLM 休眠(level 1)而不杀进程 —— 挪进
+  例外:`params.sleep_on_yield: true` 的模型(yaml 或模型页「启动参数…」里开;现在只有 WeMM-Video)让位时 vLLM 休眠(level 1)而不杀进程 —— 挪进
   `ModelManager._parked`、不算已加载(数据面照旧 503),下次 `load_model` 约 2 秒唤醒,第一次休眠起这个进程一直占内存约 27 GiB(唤醒后也不还,再睡复用,故只有第一次休眠查 28 + 16 GiB 可用内存,之后只查 16 的底线;进程被杀才还)、GPU 1
   约 3.3 GiB;唤醒沿用进程启动时的参数(所以三个配置 PATCH 会杀掉它);启动后第一次休眠约 13 秒、之后约 2 秒,
   渲染方向是拿着渲染锁等它睡完;何时真杀(到期 / 内存低 / 手动卸载 / 关闭 / 三个配置 PATCH / 加载仍不够 / 显存守卫
@@ -263,7 +263,8 @@ The UI route `/api-keys` is the React Router path users see; the backend endpoin
 - 白名单是 `src/config.py` 的 `LAUNCH_PARAM_WHITELIST`(**一个对象,两处消费**:写端点
   与 `ModelManager._instantiate_adapter`;放在配置层是为了不让服务层反向 import API 层):
   `max_model_len` / `max_num_seqs` / `max_num_batched_tokens` /
-  `enable_prefix_caching` / `dtype` / `quantization`。键名之外**还校验值域**
+  `enable_prefix_caching` / `dtype` / `quantization` / `sleep_on_yield` / `sleep_ram_gb`(后两个是 GPU 1 让位时休眠,
+  只有 vLLM 适配器接;开休眠时生效值里必须有 `sleep_ram_gb`,否则 400)。键名之外**还校验值域**
   (三个数字键必须是 >0 的 int 且排除 bool;`enable_prefix_caching` 必须 bool;
   两个字符串键必须非空 str)—— 否则前端一个空输入框就能把 `0` 写进 DB 且退不出来。
 - ⚠️ **白名单之外还有第二道闸:该引擎的适配器接不接受这个键**
