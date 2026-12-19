@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from src.api.routes import dashboard as dashboard_route
 from src.models.api_gateway import AlertRule, ApiKeyGrant, ResourcePack
 from src.models.instance_api_key import InstanceApiKey
 from src.models.llm_usage import LLMUsage
@@ -18,22 +19,28 @@ from src.models.service_instance import ServiceInstance
 from src.models.tts_usage import TTSUsage
 
 
+# A fixed mid-day clock for the route and the seed alike. With the real clock,
+# rows seeded "a few minutes ago" land on yesterday when the suite runs just
+# after UTC midnight, and the route's own now() can cross midnight after seeding.
+FROZEN_NOW = datetime(2026, 6, 15, 12, 0, tzinfo=timezone.utc)
+
+
+class _FrozenDatetime(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return FROZEN_NOW if tz is not None else FROZEN_NOW.replace(tzinfo=None)
+
+
 @pytest.fixture
-async def seeded(db_session):
+async def seeded(db_session, monkeypatch):
     """Seeds 3 today-LLM + 1 yesterday-LLM + 1 today-TTS plus 3 keys
-    (one bound, one orphan, one with active grant).
-
-    "Today" is the endpoint's: from UTC midnight up to the request. The
-    today rows sit inside that window as fractions of the time elapsed
-    since midnight — fixed minutes before `now` fell into yesterday when
-    the suite ran in the first few minutes after UTC midnight."""
-    now = datetime.now(timezone.utc)
+    (one bound, one orphan, one with active grant). Uses small offsets
+    from a frozen mid-day `now` (see FROZEN_NOW), so the today / yesterday
+    windows hold whatever the wall clock says."""
+    monkeypatch.setattr(dashboard_route, "datetime", _FrozenDatetime)
+    now = FROZEN_NOW
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    elapsed = now - today_start
-
-    def today_at(i: int) -> datetime:
-        """i = 1 newest … 4 oldest, all within [today_start, now]."""
-        return today_start + elapsed * (5 - i) / 5
+    one_min = timedelta(minutes=1)
 
     svc_a = ServiceInstance(
         name="svc-a", type="inference", status="active",
@@ -84,17 +91,17 @@ async def seeded(db_session):
         LLMUsage(
             instance_id=svc_a.id, api_key_id=key_with_grant.id,
             model="qwen", prompt_tokens=10, completion_tokens=20, total_tokens=30,
-            duration_ms=100, created_at=today_at(1),
+            duration_ms=100, created_at=now - one_min,
         ),
         LLMUsage(
             instance_id=svc_a.id, api_key_id=key_with_grant.id,
             model="qwen", prompt_tokens=5, completion_tokens=15, total_tokens=20,
-            duration_ms=150, created_at=today_at(2),
+            duration_ms=150, created_at=now - 2 * one_min,
         ),
         LLMUsage(
             instance_id=svc_b.id, api_key_id=key_with_grant.id,
             model="claude", prompt_tokens=100, completion_tokens=200, total_tokens=300,
-            duration_ms=200, created_at=today_at(3),
+            duration_ms=200, created_at=now - 3 * one_min,
         ),
         # yesterday — clearly before today_start
         LLMUsage(
@@ -104,7 +111,7 @@ async def seeded(db_session):
         ),
         TTSUsage(
             engine="cosyvoice", characters=10, duration_ms=80,
-            created_at=today_at(4),
+            created_at=now - 4 * one_min,
         ),
     ])
     await db_session.commit()
