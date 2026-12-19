@@ -166,16 +166,24 @@ async def _acquire_by(lock: asyncio.Lock | asyncio.Semaphore, deadline: float) -
     return True
 
 
-async def _settled_free(card: int, need_gb: float) -> float:
+async def _settled_free(card: int, need_gb: float, freed_gb: float = 0.0) -> float:
     """ComfyUI 的释放是异步的(free_and_settle 只等它自己的读数):再轮询这张卡的空闲显存,
-    直到够了、连续两次读数相差 < SETTLE_DELTA_GB(落定了)、量不到,或等满 SETTLE_MAX_SECONDS。"""
-    free = await _free_gb(card)
+    直到够了、量不到、等满 SETTLE_MAX_SECONDS,或读数落定。
+
+    `freed_gb` 是 ComfyUI 说它放掉的量。它的 torch 读数先降、整卡读数要晚一两秒才涨
+    (2026-12-19 真机:两次读到同一个旧值就当落定,结果把 Drama 3 误判成装不下),所以说放了
+    超过 1G 时要先看到整卡读数涨到「释放前 + freed_gb − 1G」才算落定;说没放什么时,
+    连续两次相差 < SETTLE_DELTA_GB 就算。"""
+    start = free = await _free_gb(card)
+    expect = start + freed_gb - 1.0 if freed_gb > 1.0 else None
     waited = 0.0
     while 0 < free < need_gb and waited < SETTLE_MAX_SECONDS:
+        if expect is not None and free >= expect:
+            break
         await asyncio.sleep(SETTLE_POLL_SECONDS)
         waited += SETTLE_POLL_SECONDS
         prev, free = free, await _free_gb(card)
-        if abs(free - prev) < SETTLE_DELTA_GB:
+        if expect is None and abs(free - prev) < SETTLE_DELTA_GB:
             break
     return free
 
@@ -252,11 +260,13 @@ async def room_for_load(
                         f"腾完也放不下(要 {need_gb:.1f}G);"
                         f"{_shortfall_reason(manager, model_id, card, stuck)}",
                         kind="full")
+                freed_gb = 0.0
                 try:
-                    await free_and_settle(client)
+                    result = await free_and_settle(client)
+                    freed_gb = (result.get("freed_bytes") or 0) / 1024**3
                 except (ComfyError, httpx.HTTPError) as exc:
                     logger.warning("加载 %r 前请 ComfyUI 释放显存失败,跳过:%s", model_id, exc)
-                free = await _settled_free(card, need_gb)
+                free = await _settled_free(card, need_gb, freed_gb)
 
             if free < need_gb:
                 reason = f"为了加载 {model_id} 让出 GPU {card}"

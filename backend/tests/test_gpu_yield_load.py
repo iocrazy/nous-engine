@@ -89,7 +89,7 @@ def env(monkeypatch, sem):
     monkeypatch.setattr(gpu_yield, "QUEUE_POLL_SECONDS", 0.02)
     monkeypatch.setattr(gpu_yield, "SETTLE_POLL_SECONDS", 0.01)
     state = {"free": [60.0], "budget_calls": 0, "settle_calls": 0, "settle_exc": None,
-             "comfy": _Comfy()}
+             "freed_bytes": 0, "comfy": _Comfy()}
 
     def budget(cards, stats=None):
         assert cards == [1]
@@ -102,7 +102,7 @@ def env(monkeypatch, sem):
         state["settle_calls"] += 1
         if state["settle_exc"] is not None:
             raise state["settle_exc"]
-        return {"ok": True}
+        return {"ok": True, "settled": True, "freed_bytes": state["freed_bytes"]}
 
     monkeypatch.setattr(gpu_yield, "group_budget_gb", budget)
     monkeypatch.setattr(gpu_yield, "free_and_settle", settle)
@@ -637,6 +637,32 @@ async def test_settling_stops_when_two_readings_agree(mm, env, sem):
     async with gpu_yield.room_for_load(mm, "m", 55.0, [1]):
         pass
     assert not mm.is_loaded("b")  # 30 → 30.2 落定了,还不够 → 让位
+
+
+@pytest.mark.asyncio
+async def test_settling_waits_for_what_comfyui_said_it_freed(mm, env, sem):
+    """2026-12-19 真机:ComfyUI 说已释放 ~30G,但整卡读数晚一两秒才涨;先读到的两次一样的旧值
+    (27.6、27.6)不能当成「落定了」,否则闲着的模型被白让、正忙时直接报卡忙。"""
+    env["freed_bytes"] = 30 * 1024**3
+    env["free"] = [27.6, 27.6, 27.6, 27.6, 56.0]
+    _put(mm, "b", last_used=100)
+    mm.yield_model = MagicMock(side_effect=AssertionError("must not yield"))
+    async with gpu_yield.room_for_load(mm, "m", 43.0, [1]):
+        assert sem.locked()
+    assert mm.is_loaded("b")
+
+
+@pytest.mark.asyncio
+async def test_a_rise_that_never_comes_still_ends_at_the_limit(mm, env, sem, monkeypatch):
+    """ComfyUI 说放了 30G、整卡读数却一直不涨:等满 SETTLE_MAX_SECONDS 再照常往下走(让位)。"""
+    monkeypatch.setattr(gpu_yield, "SETTLE_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(gpu_yield, "SETTLE_MAX_SECONDS", 0.05)
+    env["freed_bytes"] = 30 * 1024**3
+    env["free"] = [27.6] * 8 + [60.0]
+    _put(mm, "b", last_used=100)
+    async with gpu_yield.room_for_load(mm, "m", 43.0, [1]):
+        pass
+    assert not mm.is_loaded("b")
 
 
 @pytest.mark.asyncio
