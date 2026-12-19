@@ -94,6 +94,7 @@ async def test_warmup_is_not_stuck_after_a_busy_card(api_client, bearer_headers,
     manager = api_client.app.state.model_manager
     manager.is_loaded.return_value = False
     monkeypatch.setattr(engines, "_loading_states", {})
+    monkeypatch.setenv("NOUS_COMFY_GPU", "1")  # 报给调用方的卡号
     spawned = []
 
     def schedule(coro):
@@ -103,7 +104,7 @@ async def test_warmup_is_not_stuck_after_a_busy_card(api_client, bearer_headers,
     monkeypatch.setattr(engines, "_spawn_bg", schedule)
 
     async def busy(name):
-        raise GpuBusyError(name, "等 ComfyUI 渲染结束超过 600 秒,没有加载")
+        raise GpuBusyError(name, "等 ComfyUI 渲染结束超过 600 秒,没有加载", kind="timeout")
 
     manager.load_model = busy
     await engines._load_in_background(ENGINE, manager)
@@ -120,7 +121,7 @@ async def test_warmup_is_not_stuck_after_a_busy_card(api_client, bearer_headers,
         assert busy_reply.status_code == 503, busy_reply.text
         error = busy_reply.json()["error"]
         assert error["code"] == "gpu_busy"
-        assert "等 ComfyUI 渲染结束超过 600 秒" in error["message"]
+        assert error["message"] == "等 GPU 1 上的加载或渲染超时,稍后重新唤醒"  # API key 只看到哪一类
         assert spawned == []  # 这一次只报告,不开始加载
         assert ENGINE not in engines._loading_states  # 报过一次就清掉
         response = await api_client.post(URL, headers=bearer_headers)
@@ -133,3 +134,46 @@ async def test_warmup_is_not_stuck_after_a_busy_card(api_client, bearer_headers,
         manager.load_model = broken
         await engines._load_in_background(ENGINE, manager)
         assert (await api_client.post(URL, headers=bearer_headers)).status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_warmup_busy_reason_is_generic_for_keys_and_full_for_admin(
+        api_client, bearer_headers, monkeypatch):
+    """服务对外网开放:API key 调用方看不到 GPU 1 上别的模型名和显存数字(它没有那些服务的授权),
+    只知道是「被占满」还是「等超时」;管理员会话照旧拿到完整原因。"""
+    from src.errors import GpuBusyError
+
+    manager = api_client.app.state.model_manager
+    manager.is_loaded.return_value = False
+    monkeypatch.setattr(engines, "_loading_states", {})
+    monkeypatch.setattr(engines, "_spawn_bg", lambda coro: coro.close())
+    monkeypatch.setenv("NOUS_COMFY_GPU", "1")  # 报给调用方的卡号
+    full = ("GPU 1 共 95.6G,让不了的引擎模型占 43.0G,腾完也放不下(要 38.0G);"
+            "这张卡上的引擎模型正忙,没有让位:fishaudio_drama3")
+
+    async def busy(name):
+        raise GpuBusyError(name, full, kind="full")
+
+    manager.load_model = busy
+    async with api_client.app.state.async_session_factory() as session:
+        service = ServiceInstance(source_type="model", source_name=ENGINE, name=SERVICE, type="llm", category="llm")
+        session.add(service)
+        await session.commit()
+        key = (await session.scalars(select(InstanceApiKey))).first()
+        session.add(ApiKeyGrant(api_key_id=key.id, service_id=service.id, status="active"))
+        await session.commit()
+
+        await engines._load_in_background(ENGINE, manager)
+        assert full in engines._loading_states[ENGINE]["detail"]  # 引擎列表仍有完整原因
+        reply = await api_client.post(URL, headers=bearer_headers)
+        assert reply.status_code == 503, reply.text
+        error = reply.json()["error"]
+        assert error["code"] == "gpu_busy"
+        assert error["message"] == "GPU 1 被其他任务占满,稍后重新唤醒"
+        assert "fishaudio_drama3" not in reply.text and "G," not in reply.text
+        assert "GiB" not in reply.text and "95.6" not in reply.text
+
+        await engines._load_in_background(ENGINE, manager)
+        admin = await api_client.post(URL)  # 无 Authorization:测试里管理员闸门关着 = 管理员会话
+        assert admin.status_code == 503, admin.text
+        assert full in admin.json()["error"]["message"]

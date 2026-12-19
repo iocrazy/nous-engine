@@ -231,6 +231,7 @@ async def test_times_out_and_releases_everything(mm, env, sem, monkeypatch):
         async with gpu_yield.room_for_load(mm, "m", 38.0, [1]):
             raise AssertionError("must not enter")
     assert "等 ComfyUI 渲染结束" in str(ei.value)
+    assert ei.value.kind == "timeout"
     assert not sem.locked()
     assert mm.load_wait_seconds("m") is None
     assert env["settle_calls"] == 0
@@ -305,6 +306,7 @@ async def test_still_short_after_freeing_fails_naming_the_busy_models(mm, env, s
             raise AssertionError("must not enter")
     msg = str(ei.value)
     assert "busy" in msg and "other_card" not in msg
+    assert ei.value.kind == "full"
     assert not sem.locked()
     assert mm.load_wait_seconds("m") is None
     assert mm.is_loaded("busy")
@@ -675,9 +677,10 @@ async def test_zero_wait_fails_only_when_busy(mm, env, sem, monkeypatch):
 
     lock = gpu_yield._card_lock(1)
     await lock.acquire()  # 卡锁被占 → 立即失败
-    with pytest.raises(GpuBusyError):
+    with pytest.raises(GpuBusyError) as ei:
         async with gpu_yield.room_for_load(mm, "m", 38.0, [1]):
             raise AssertionError("must not enter")
+    assert ei.value.kind == "timeout"
     lock.release()
 
 
@@ -725,6 +728,8 @@ async def test_skips_comfy_free_when_models_that_cannot_yield_leave_too_little(m
     msg = str(ei.value)
     assert env["settle_calls"] == 0
     assert "busy" in msg and "pinned" in msg
+    assert "idle" not in msg  # 闲着的(能让)不算进「正忙」
+    assert ei.value.kind == "full"
     assert mm.is_loaded("idle")
     assert not sem.locked()
 

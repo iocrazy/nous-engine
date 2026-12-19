@@ -155,10 +155,14 @@ class GpuBusyError(ModelLoadError):
     `_load_failures`,下一次调用重新尝试;`/warmup` 也不把它当成要 retry=true 的失败。是
     ModelLoadError 的子类,503 映射照旧;`code` 是自己的 `gpu_busy`,调用方据此区分「稍后再试」
     与真的加载失败(`model_load_failed`)。
+
+    `kind`:`"timeout"` = 等别的加载 / ComfyUI 渲染超时;`"full"` = 腾完也放不下。对 API key 调用方
+    只报这一类(message 里有别的模型名和显存数字,只给管理员看)。
     """
 
-    def __init__(self, model_id: str, reason: str, **kwargs):
+    def __init__(self, model_id: str, reason: str, *, kind: str = "full", **kwargs):
         super().__init__(model_id, reason, **kwargs)
+        self.kind = kind
         self.code = "gpu_busy"
         self.fix = "The GPU is busy; the next call retries the load"
 

@@ -372,11 +372,23 @@ async def warmup_service(
     state = _loading_states.get(engine, {})
     if not retry and state.get("status") == "failed":
         if state.get("retryable"):
-            # 卡忙(GpuBusyError)只报一次:清掉这次的失败,回 503 gpu_busy 带原因;下一次调用重新加载。
+            # 卡忙(GpuBusyError)只报一次:清掉这次的失败,回 503 gpu_busy;下一次调用重新加载。
+            # 完整原因会点名 GPU 上别的模型和显存数字:只给管理员会话;API key 调用方(这个入口对
+            # 外网开放,key 没有那些服务的授权)只看到是哪一类。日志与引擎列表照旧是完整原因。
             _loading_states.pop(engine, None)
             invalidate("engines")
+            if key is None:
+                message = state.get("detail") or "GPU 忙,这次没有加载"
+            else:
+                from src.services.gpu_yield import comfy_card  # noqa: PLC0415
+
+                card = comfy_card()
+                gpu = f"GPU {card}" if card is not None else "GPU"
+                message = (f"等 {gpu} 上的加载或渲染超时,稍后重新唤醒"
+                           if state.get("busy_kind") == "timeout"
+                           else f"{gpu} 被其他任务占满,稍后重新唤醒")
             raise ServiceUnavailableError(
-                state.get("detail") or "GPU 忙,这次没有加载",
+                message,
                 code="gpu_busy",
                 fix="The GPU is busy; call warmup again to retry the load",
             )
@@ -449,7 +461,8 @@ async def _load_in_background(name: str, model_mgr):
         # 卡忙(GpuBusyError)是暂时的:照样显示 failed 和原因,但标 retryable —— /warmup 把它报一次
         # (503 gpu_busy)并清掉,再下一次调用直接开始新的加载,不要求 retry=true。真的加载失败照旧粘住。
         _loading_states[name] = {"status": "failed", "detail": str(e),
-                                 "retryable": isinstance(e, GpuBusyError)}
+                                 "retryable": isinstance(e, GpuBusyError),
+                                 "busy_kind": getattr(e, "kind", None)}
         invalidate("engines")
         await ws_manager.broadcast_model_status(name, "failed", str(e))
         logger.error("Model %s load failed: %s", name, e)

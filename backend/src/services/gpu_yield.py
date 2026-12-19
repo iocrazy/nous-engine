@@ -26,7 +26,7 @@ import logging
 import os
 import time
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, AsyncIterator, Callable
+from typing import TYPE_CHECKING, AsyncIterator, Callable, Collection
 
 import httpx
 
@@ -103,11 +103,14 @@ async def _free_gb(card: int) -> float:
     return free
 
 
-def _shortfall_reason(manager: ModelManager, model_id: str, card: int) -> str:
+def _shortfall_reason(manager: ModelManager, model_id: str, card: int,
+                      among: Collection[str] | None = None) -> str:
     """腾完仍不够时说明卡上还剩谁:卸了也不还显存的模型(`unload_frees_gpu` 为 False)单独列,
-    其余(在处理请求、常驻、被引用……)说成正忙;卡上没有别的引擎模型就说是 ComfyUI 或其它进程。"""
+    其余(在处理请求、常驻、被引用……)说成正忙;卡上没有别的引擎模型就说是 ComfyUI 或其它进程。
+    给了 `among` 就只列其中的(提前失败时只点名让不了的,闲着、还没卸的不算正忙)。"""
     on_card = [(mid, entry) for mid, entry in list(manager._models.items())
-               if mid != model_id and card in entry.cards()]
+               if mid != model_id and card in entry.cards()
+               and (among is None or mid in among)]
     busy = sorted(mid for mid, entry in on_card
                   if getattr(entry.adapter, "unload_frees_gpu", True))
     kept = sorted(mid for mid, entry in on_card
@@ -136,7 +139,7 @@ async def _wait_for_comfy_queue(client, deadline: float, model_id: str, wait: fl
 
 
 def _timeout(model_id: str, wait: float) -> GpuBusyError:
-    return GpuBusyError(model_id, f"等 ComfyUI 渲染结束超过 {int(wait)} 秒,没有加载")
+    return GpuBusyError(model_id, f"等 ComfyUI 渲染结束超过 {int(wait)} 秒,没有加载", kind="timeout")
 
 
 def _card_lock(card: int) -> asyncio.Lock:
@@ -214,7 +217,8 @@ async def room_for_load(
             logger.info("加载 %r 等 GPU %d 上另一个模型加载完", model_id, card)
         if not await _acquire_by(card_lock, deadline):
             raise GpuBusyError(
-                model_id, f"等 GPU {card} 上另一个模型加载完超过 {int(wait)} 秒,没有加载")
+                model_id, f"等 GPU {card} 上另一个模型加载完超过 {int(wait)} 秒,没有加载",
+                kind="timeout")
         card_locked = True
 
         total, free = await _budget(card) if need_gb > 0 else (0.0, 0.0)
@@ -246,7 +250,8 @@ async def room_for_load(
                         model_id,
                         f"GPU {card} 共 {total:.1f}G,让不了的引擎模型占 {stuck_gb:.1f}G,"
                         f"腾完也放不下(要 {need_gb:.1f}G);"
-                        f"{_shortfall_reason(manager, model_id, card)}")
+                        f"{_shortfall_reason(manager, model_id, card, stuck)}",
+                        kind="full")
                 try:
                     await free_and_settle(client)
                 except (ComfyError, httpx.HTTPError) as exc:
@@ -264,7 +269,7 @@ async def room_for_load(
             if 0 < free < need_gb - SHORTFALL_TOLERANCE_GB:
                 raise GpuBusyError(
                     model_id, f"GPU {card} 腾完仍只剩 {free:.1f}G(要 {need_gb:.1f}G);"
-                    f"{_shortfall_reason(manager, model_id, card)}")
+                    f"{_shortfall_reason(manager, model_id, card)}", kind="full")
             if free < need_gb:
                 logger.info("为加载 %r 腾完 GPU %d 仍只剩 %.1fG(要 %.1fG),照旧尝试加载",
                             model_id, card, free, need_gb)
