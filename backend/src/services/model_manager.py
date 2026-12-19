@@ -83,6 +83,9 @@ class ModelManager:
     LOAD_WAIT_PHASES: frozenset[str] = frozenset({"waiting_load", "waiting_render"})
     # 只有后端主进程(main.py)置 True:加载前与 ComfyUI 协调腾显存。runner 子进程保持 False。
     coordinate_with_comfy: bool = False
+    # 自动选卡不选 ComfyUI 那张(主进程由 coordinate_with_comfy 隐含;runner 子进程不协调,但同样置 True,
+    # 免得组内放不下时溢出到 GPU 1、绕过让位)。
+    skip_comfy_card_on_auto: bool = False
     # 模型状态因让位而变化时调用(main.py 接上 invalidate("engines"));服务层不 import API 层。
     on_state_change: Callable[[], None] | None = None
 
@@ -252,7 +255,8 @@ class ModelManager:
                         model_id,
                         f"别的卡都放不下(要 {spec.vram_mb / 1024:.1f}G);自动选卡不会选和 ComfyUI "
                         f"共用的 GPU {comfy}。要放那张卡,在模型配置里显式写 gpu: {comfy}"
-                        f"(会与 ComfyUI 互相让位)",
+                        + ("(会与 ComfyUI 互相让位)" if self.coordinate_with_comfy
+                           else "(runner 进程里的模型不参与让位,会直接与 ComfyUI 共用显存)"),
                     )
             # C1:选中卡上已原子登记 spec.vram_mb 的在途预留,必须在 load 完成/失败后释放。
             reserved_single = (gpu_index, spec.vram_mb) if gpu_index >= 0 else (-1, 0)
@@ -266,8 +270,8 @@ class ModelManager:
         return _Placement(detect_after_load=True)
 
     def _comfy_card_to_skip(self) -> int | None:
-        """主进程(coordinate_with_comfy)里自动选卡要跳过的卡:和 ComfyUI 共用的那张;否则 None。"""
-        if not self.coordinate_with_comfy:
+        """自动选卡要跳过的卡:和 ComfyUI 共用的那张(主进程,或置了 skip_comfy_card_on_auto 的 runner);否则 None。"""
+        if not (self.coordinate_with_comfy or self.skip_comfy_card_on_auto):
             return None
         from src.services.gpu_yield import comfy_card  # noqa: PLC0415
 

@@ -707,6 +707,25 @@ def test_auto_placement_skips_the_comfyui_card(monkeypatch):
         mm._resolve_placement("huge", _auto_spec("huge", 90000))
 
 
+def test_runner_auto_placement_skips_the_comfyui_card(monkeypatch, tmp_path):
+    """runner 子进程不参与让位,但自动选卡同样不选 ComfyUI 那张:组内放不下就报错,不溢出到 GPU 1。"""
+    from src.errors import ModelLoadError
+    from src.runner.runner_modelmanager import build_runner_model_manager
+
+    monkeypatch.setenv("NOUS_COMFY_GPU", "1")
+    monkeypatch.setattr(
+        "src.runner.runner_modelmanager.GPUAllocator",
+        lambda preferred_gpus=None: GPUAllocator(poll_fn=_two_cards, preferred_gpus=preferred_gpus),
+    )
+    empty_yaml = tmp_path / "models.yaml"
+    empty_yaml.write_text("models: []\n")
+    mm = build_runner_model_manager("tts", [0], models_yaml_path=str(empty_yaml))
+    assert not mm.coordinate_with_comfy
+    assert mm._resolve_placement("small", _auto_spec("small", 4000)).gpu_indices == [0]
+    with pytest.raises(ModelLoadError, match="gpu: 1"):
+        mm._resolve_placement("big", _auto_spec("big", 20000))
+
+
 def test_auto_placement_unchanged_without_coordination(monkeypatch):
     monkeypatch.setenv("NOUS_COMFY_GPU", "1")
     mm = ModelManager(registry=_EmptyRegistry(), allocator=GPUAllocator(poll_fn=_two_cards))
