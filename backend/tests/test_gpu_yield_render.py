@@ -54,7 +54,7 @@ def _put(mm: ModelManager, mid: str, gb: float, *, last_used: float, gpu: int = 
                      paths={"main": "/m/x"}, vram_mb=int(gb * 1024))
     entry = LoadedModel(spec=spec, adapter=adapter, gpu_index=gpu)
     entry.loaded_at = time.monotonic() - 3600
-    entry.last_used = last_used
+    entry.last_used = time.monotonic() - 10_000 + last_used  # 测试里的 last_used 是相对值:CI 机器刚开机时 monotonic 很小,写死的绝对值会被当成「刚用过」
     mm._models[mid] = entry
     mm._references.setdefault(mid, set())
     return adapter

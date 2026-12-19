@@ -69,9 +69,10 @@ def mm():
 
 @pytest.mark.asyncio
 async def test_idle_models_are_listed_oldest_first(mm):
-    _put(mm, "a", gpu=1, last_used=100)
-    _put(mm, "b", gpu=1, last_used=50)
-    _put(mm, "c", gpu=0, last_used=10)
+    now = time.monotonic()  # 相对现在:CI 机器刚开机时 monotonic 很小,写死的绝对值会被当成「刚用过」
+    _put(mm, "a", gpu=1, last_used=now - 900)
+    _put(mm, "b", gpu=1, last_used=now - 950)
+    _put(mm, "c", gpu=0, last_used=now - 990)
     assert await mm.idle_models_on(1) == ["b", "a"]
 
 
