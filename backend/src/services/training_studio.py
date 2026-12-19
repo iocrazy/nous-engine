@@ -21,6 +21,7 @@ from sqlalchemy import select, update
 
 from src.models.database import get_session_factory
 from src.models.training import TrainingRun
+from src.services import training_gpu
 from src.services.training_models import MODEL_ID, WEIGHTS, model_components
 
 logger = logging.getLogger(__name__)
@@ -692,6 +693,8 @@ async def _execute(config: TrainingConfig, run: TrainingRun, lease: int) -> None
         check = await preflight(config)
         if not check["can_queue"] or check["gpu"]["uuid"] != run.spec["gpu"] or check["model_path"] != run.spec["model_path"]:
             raise ValueError("训练环境或模型路径已变化。请检查模型、磁盘、环境和独立 GPU 后重试。")
+        if check["gpu_busy"] and await training_gpu.ask_comfy_to_free(run.spec["gpu"]):
+            check = await preflight(config)  # ComfyUI 闲着占卡:请它释放后再量一次
         if check["gpu_busy"]:
             await _update(run.id, {"status": "queued", "started_at": None}, ("preparing",))
             return

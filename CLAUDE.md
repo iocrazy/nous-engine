@@ -155,6 +155,9 @@ The UI route `/api-keys` is the React Router path users see; the backend endpoin
   占得超过「总量 − `NOUS_COMFY_MIN_GB`(默认 48)」(95.6 − 48 = 47.6 GiB)时卸闲着的 —— **单独一个 Drama 3(43)或
   WeMM-Video(38)不超线,渲染不会让它让位**,要两个同时在卡上才会;只试锁不等锁,出错只 warning,**绝不让渲染失败**。
   让位卸完后提交前再查一次任务是否已取消。
+  **训练工坊也在这张卡上**(`NOUS_TRAINING_GPU_UUID` = GPU 1):轮到训练任务而卡被占时,ComfyUI 在线且队列空就请它释放
+  (`services/training_gpu.py`,一分钟最多一次),渲染中不打断、任务继续排队;训练不拿渲染锁(用户 2026-12-19 决定),
+  训练期间的渲染与训练共用整卡;不让引擎模型为训练让位。
   闲着 = 非常驻、无引用、不在 `_in_use`(画布 llm/audio 节点运行期间会标记)、锁空着、加载满 60 秒、卸载真能还显存
   (`unload_frees_gpu`;只断连接的 —— 普通 LocalChat/Strata、连上别人起的 vLLM —— 永不让位),且引擎自报在处理
   请求数为 0 **并且** `last_used` 早于 60 秒(`IDLE_GRACE_SECONDS`)。自报:vLLM `/metrics` running + waiting,
