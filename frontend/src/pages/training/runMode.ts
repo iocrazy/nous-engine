@@ -19,3 +19,8 @@ export function runModeBadge(run: Run, runs: Run[]): string | null {
   const mode = sourceMode(run, runs)
   return mode === null ? null : mode === 'edit' ? '编辑' : '文生图'
 }
+
+/** The newest training run, else the newest job: what the runs page opens on. */
+export function defaultJob(runs: Run[]): string {
+  return (runs.find(run => run.kind === 'training') ?? runs[0])?.id ?? ''
+}

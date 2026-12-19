@@ -19,7 +19,7 @@ export default function LossChart({ run, viewing }: Props) {
   const points = run.loss
   const [factor, setFactor] = useState(0.6)
   const [log, setLog] = useState(false)
-  const [showLr, setShowLr] = useState(false)
+  const [showLr, setShowLr] = useState(true)
   const data = useMemo(() => smooth(points, factor).map(point => ({
     ...point,
     // A log axis cannot place 0 or below: leave those points out rather than break the scale.

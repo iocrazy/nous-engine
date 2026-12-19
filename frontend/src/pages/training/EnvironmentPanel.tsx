@@ -1,15 +1,16 @@
 import type { UseQueryResult } from '@tanstack/react-query'
 import type { Environment } from './api'
 
-export default function EnvironmentPanel({ check }: { check: UseQueryResult<Environment> }) {
+/** The preflight facts; `bare` drops the heading and the re-check button (the launch page has its own). */
+export default function EnvironmentPanel({ check, bare = false }: { check: UseQueryResult<Environment>; bare?: boolean }) {
   return (
     <section className="training-panel">
-      <div className="training-toolbar">
+      {!bare && <div className="training-toolbar">
         <h2>Qwen-Image-2.1 · 训练环境</h2>
         <button onClick={() => void check.refetch()} disabled={check.isFetching}>
           {check.isFetching ? '正在检查…' : '检查训练环境'}
         </button>
-      </div>
+      </div>}
       {check.data && (
         <dl className="training-facts">
           <dt>模型目录</dt><dd>{check.data.model_path ?? '模型组件未就绪'}</dd>

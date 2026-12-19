@@ -13,7 +13,6 @@
 .training-panel :is(h2, h3) { font-weight: 600; }
 .training-panel button { justify-self: start; }
 .training-split, .training-jobs { display: grid; grid-template-columns: minmax(0, 1fr) minmax(15rem, 28%); gap: .8rem; }
-.training-jobs { grid-template-columns: minmax(12rem, 24%) minmax(0, 1fr); }
 .training-grid, .training-params { display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: .65rem; margin-top: .75rem; }
 .training-card { padding: .5rem; min-width: 0; overflow-wrap: anywhere; }
 .training-card img { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 4px; }
@@ -91,7 +90,6 @@
 .training-samples-grid td button { padding: 0; border: 0; background: none; cursor: pointer; }
 .training-samples-empty { display: grid; place-items: center; width: 120px; height: 120px; border: 1px dashed var(--border); border-radius: 4px; color: var(--text-muted, inherit); }
 .training-notice { color: var(--text-muted, inherit); }
-.training-runs { display: grid; grid-template-columns: minmax(0, 1fr) minmax(13rem, 18rem); gap: .8rem; align-items: start; }
 .training-hardware dl { font-size: .85rem; }
 .training-hardware-bar { display: grid; grid-template-columns: auto 1fr; gap: .25rem .5rem; font-size: .85rem; }
 .training-hardware-bar span:first-child { color: var(--muted); }
@@ -102,9 +100,6 @@
 .training-run-config summary { cursor: pointer; }
 .training-config { font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); user-select: text; }
 .training-tester-lora { display: grid; gap: .5rem; border: 1px solid var(--border); border-radius: 6px; padding: .5rem .75rem; }
-@media (max-width: 900px) {
-  .training-runs { grid-template-columns: minmax(0, 1fr); }
-}
 
 /* ── Studio header ───────────────────────────────────────────── */
 .training-head { display: flex; align-items: center; gap: 1rem 1.5rem; flex-wrap: wrap; padding-bottom: .9rem; margin-bottom: 1rem; border-bottom: 1px solid var(--border); }
@@ -229,8 +224,8 @@
 
 /* Denser controls inside the dataset pages */
 .training-dataset { font-size: .875rem; }
-.training-studio .training-dataset :is(button, .training-file, .training-button) { font-size: .82rem; padding: .36rem .65rem; }
-.training-studio .training-dataset :is(input:not([type="checkbox"], [type="radio"], [type="range"]), select) { min-height: 32px; font-size: .85rem; }
+.training-studio :is(.training-dataset, .training-launch, .training-jobs) :is(button, .training-file, .training-button) { font-size: .82rem; padding: .36rem .65rem; }
+.training-studio :is(.training-dataset, .training-launch, .training-jobs) :is(input:not([type="checkbox"], [type="radio"], [type="range"]), select) { min-height: 32px; font-size: .85rem; }
 .training-studio .training-dataset .training-dataset-cards button { padding: .55rem .7rem; }
 .training-dataset-cards strong { font-size: .92rem; }
 .training-table td:nth-child(n+5), .training-table th { white-space: nowrap; }
@@ -244,3 +239,77 @@
 .training-dataset > .training-sidebar, .training-side-block, .training-dataset-cards { grid-template-columns: minmax(0, 1fr); }
 .training-toolbar .training-inline-form { flex-wrap: nowrap; align-items: center; }
 .training-toolbar .training-inline-form input { width: 12rem; }
+
+/* ── Shared cards ────────────────────────────────────────────── */
+.training-launch-card { display: grid; gap: .65rem; align-content: start; padding: 1rem 1.1rem; border: 1px solid var(--border); border-radius: 12px; background: var(--card); min-width: 0; font-size: .875rem; }
+.training-card-title { display: flex; justify-content: space-between; align-items: center; gap: .75rem; flex-wrap: wrap; }
+.training-card-title > strong { font-size: .95rem; }
+.training-ok { color: var(--ok); }
+.training-launch-card .training-params { margin-top: 0; }
+.training-launch-card details > summary { cursor: pointer; color: var(--muted); }
+.training-launch-card .training-panel { margin-top: .5rem; border: 0; padding: 0; }
+.training-empty-small { min-height: 6rem; }
+
+/* ── 发起训练 ─────────────────────────────────────────────────── */
+.training-launch { display: grid; grid-template-columns: minmax(22rem, 560px) minmax(0, 1fr); gap: 1rem; align-items: start; }
+.training-launch-form { display: grid; gap: .75rem; }
+.training-model { display: grid; grid-template-columns: auto 1fr auto; gap: .75rem; align-items: center; padding: .7rem .8rem; border: 1px solid var(--border-strong); border-radius: 10px; background: var(--bg); }
+.training-model > span { width: 10px; height: 10px; border-radius: 50%; background: var(--warn); }
+.training-model[data-ready] { border-color: var(--accent); background: var(--accent-subtle); }
+.training-model[data-ready] > span { background: var(--ok); }
+.training-model > div { display: grid; gap: .1rem; min-width: 0; }
+.training-model small { color: var(--muted); overflow-wrap: anywhere; }
+.training-estimate { padding: .6rem .75rem; border-radius: 8px; background: var(--bg); }
+.training-vram { position: relative; height: 10px; border-radius: 999px; background: color-mix(in srgb, var(--ok) 35%, var(--bg)); overflow: visible; }
+.training-vram span { position: absolute; inset-block: 0; left: 0; border-radius: 999px; background: var(--border-strong); }
+.training-vram i { position: absolute; top: -4px; bottom: -4px; width: 2px; background: var(--accent); }
+.training-launch-bar { position: sticky; bottom: 0; display: flex; justify-content: space-between; align-items: center; gap: .75rem; padding: .75rem 1rem; border: 1px solid var(--border); border-radius: 12px; background: var(--card); box-shadow: var(--shadow-md); }
+.training-launch-bar small { color: var(--muted); }
+.training-studio .training-launch-bar button { padding: .6rem 1.4rem; font-weight: 600; }
+.training-launch-material { display: grid; gap: .75rem; padding: 1rem 1.1rem; border: 1px solid var(--border); border-radius: 12px; background: var(--card); position: sticky; top: 0; max-height: calc(100vh - 2rem); overflow: auto; }
+.training-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: .6rem; }
+.training-tiles figure { margin: 0; display: grid; gap: .25rem; min-width: 0; }
+.training-tiles img { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 8px; }
+.training-tiles figcaption { font-size: .72rem; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.training-tiles em { color: var(--warn); font-style: normal; }
+@media (max-width: 1100px) { .training-launch { grid-template-columns: minmax(0, 1fr); } .training-launch-material { position: static; max-height: none; } }
+
+/* ── 训练记录 / 任务列表 ───────────────────────────────────────── */
+.training-jobs { grid-template-columns: minmax(13rem, 260px) minmax(0, 1fr); gap: 1rem; align-items: start; }
+.training-job-list { display: grid; gap: .35rem; align-content: start; position: sticky; top: 0; max-height: calc(100vh - 2rem); overflow: auto; padding: .75rem; border: 1px solid var(--border); border-radius: 12px; background: var(--card); }
+.training-job-list .training-chips { margin-bottom: .35rem; }
+.training-studio .training-job-list > button { display: grid; gap: .15rem; text-align: left; padding: .55rem .7rem; border-color: transparent; border-radius: 9px; }
+.training-studio .training-job-list > button[aria-pressed="true"] { background: var(--accent-subtle); border-color: var(--accent); color: inherit; }
+.training-job-name { display: flex; align-items: center; gap: .45rem; font-size: .88rem; overflow-wrap: anywhere; }
+.training-job-name i, .training-status::before { flex-shrink: 0; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+.training-job-list small { color: var(--muted); font-size: .72rem; display: flex; gap: .35rem; align-items: center; flex-wrap: wrap; }
+[data-status="running"] .training-job-name i, [data-status="preparing"] .training-job-name i, .training-status[data-status="running"]::before, .training-status[data-status="preparing"]::before { background: var(--accent); box-shadow: 0 0 0 3px var(--accent-subtle); }
+[data-status="completed"] .training-job-name i, .training-status[data-status="completed"]::before { background: var(--ok); }
+[data-status="failed"] .training-job-name i, [data-status="interrupted"] .training-job-name i, .training-status[data-status="failed"]::before, .training-status[data-status="interrupted"]::before { background: var(--error); }
+[data-status="queued"] .training-job-name i, .training-status[data-status="queued"]::before { background: var(--warn); }
+.training-status { display: inline-flex; align-items: center; gap: .35rem; color: var(--text); }
+.training-status::before { content: ''; display: inline-block; }
+.training-job-detail { display: grid; gap: .8rem; min-width: 0; align-content: start; }
+.training-job-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 1rem; flex-wrap: wrap; }
+.training-job-head .training-toolbar { align-items: center; }
+.training-job-detail .training-inspector-row progress { flex: 1; margin-right: .75rem; }
+.training-runs { display: block; }
+.training-overview progress { width: 100%; height: 8px; accent-color: var(--accent); }
+.training-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .75rem; }
+.training-metrics > div { display: grid; gap: .2rem; padding: .6rem .75rem; border-radius: 10px; background: var(--bg); }
+.training-metrics small { color: var(--muted); font-size: .75rem; }
+.training-metrics strong { font-size: 1.15rem; font-variant-numeric: tabular-nums; }
+.training-overview .training-hardware { margin: 0; padding: .6rem .75rem; border: 0; border-radius: 10px; background: var(--bg); display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); gap: .5rem 1rem; align-items: start; }
+.training-overview .training-hardware h2 { grid-column: 1 / -1; font-size: .75rem; font-weight: 400; color: var(--muted); }
+.training-log pre { white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto; max-height: 22rem; font-size: .78rem; margin-top: .5rem; }
+.training-launch-card .training-samples-grid, .training-launch-card .training-samples { margin: 0; border: 0; padding: 0; }
+@media (max-width: 900px) { .training-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } .training-job-list { position: static; max-height: none; } }
+.training-overview .training-hardware .training-facts { grid-template-columns: repeat(4, auto minmax(0, 1fr)); grid-column: 1 / -1; }
+.training-overview .training-hardware { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.training-overview .training-hardware > :is(h2, small, dl:first-of-type) { grid-column: 1 / -1; }
+.training-overview .training-hardware dl:first-of-type dd { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.training-overview .training-hardware dl:not(:first-of-type) { grid-template-columns: auto 1fr; }
+.training-studio progress { appearance: none; -webkit-appearance: none; height: 8px; border: 0; border-radius: 999px; background: var(--bg-hover); overflow: hidden; }
+.training-studio progress::-webkit-progress-bar { background: var(--bg-hover); border-radius: 999px; }
+.training-studio progress::-webkit-progress-value { background: var(--accent); border-radius: 999px; }
+.training-studio progress::-moz-progress-bar { background: var(--accent); border-radius: 999px; }
