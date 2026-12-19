@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 
 from src.models.database import get_session_factory
 from src.models.training import TrainingRun
@@ -795,6 +795,28 @@ async def _execute(config: TrainingConfig, run: TrainingRun, lease: int) -> None
             await _update(run.id, {"status": "cancelled", "finished_at": now()}, ("cancelling",))
 
 
+def queue_key():
+    """排队顺序的排序键:queue_order,没有就用 created_at 的 epoch 秒(与 _enqueue 写的 time.time() 同一刻度)。"""
+    return func.coalesce(TrainingRun.queue_order, func.extract("epoch", TrainingRun.created_at))
+
+
+def _pause_file(config: TrainingConfig) -> Path:
+    return config.data / ".queue-paused"
+
+
+def queue_paused(config: TrainingConfig) -> bool:
+    """队列暂停:正在跑的任务照常跑完,排队的不再开始。存成数据目录里的一个文件,重启后保持。"""
+    return _pause_file(config).is_file()
+
+
+def set_queue_paused(config: TrainingConfig, paused: bool) -> None:
+    if paused:
+        config.data.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _pause_file(config).touch()
+    else:
+        _pause_file(config).unlink(missing_ok=True)
+
+
 async def training_worker(config: TrainingConfig) -> None:
     config.data.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (config.data / ".worker").open("a") as lock:
@@ -808,8 +830,9 @@ async def training_worker(config: TrainingConfig) -> None:
                     await session.execute(update(TrainingRun).where(TrainingRun.status.in_(ACTIVE)).values(
                         status="interrupted", error="训练进程已停止。可以用同一数据快照重新提交。", finished_at=now(),
                     ))
-                    run = await session.scalar(select(TrainingRun).where(TrainingRun.status == "queued")
-                                               .order_by(TrainingRun.created_at).limit(1).with_for_update())
+                    run = None if queue_paused(config) else await session.scalar(
+                        select(TrainingRun).where(TrainingRun.status == "queued")
+                        .order_by(queue_key(), TrainingRun.created_at).limit(1).with_for_update())
                     if run is not None:
                         run.status, run.started_at = "preparing", now()
                     await session.commit()

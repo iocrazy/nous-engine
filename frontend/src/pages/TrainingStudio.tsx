@@ -4,7 +4,7 @@ import LaunchTab from './training/LaunchTab'
 import ModelsTab from './training/ModelsTab'
 import PreviewTab from './training/PreviewTab'
 import RunsTab from './training/RunsTab'
-import { ACTIVE, TABS, useRuns, type Tab } from './training/api'
+import { ACTIVE, TABS, useQueue, useRuns, type Tab } from './training/api'
 import type { SamplePair } from './training/samples'
 import { orderPickedForLaunch } from './training/dataset/selection'
 import './TrainingStudio.css'
@@ -40,6 +40,7 @@ export default function TrainingStudio() {
   const hide = (name: Tab) => tab !== name
   // The header's queue pill: training runs and every other job (previews, samples, tests) waiting or running.
   const runs = useRuns(true, 5000)
+  const queue = useQueue(true, 5000)
   const training = runs.data?.filter(run => run.kind === 'training' && ['preparing', 'running'].includes(run.status)).length ?? 0
   const waiting = runs.data?.filter(run => ACTIVE.includes(run.status)).length ?? 0
 
@@ -58,7 +59,7 @@ export default function TrainingStudio() {
           title="打开训练记录">
           <span data-busy={waiting > 0 || undefined} aria-hidden />
           {training ? `${training} 个训练中` : '没有训练'}
-          <small>{waiting - training > 0 ? `另有 ${waiting - training} 个任务` : '队列空闲'}</small>
+          <small>{queue.data?.paused ? '队列已暂停' : waiting - training > 0 ? `另有 ${waiting - training} 个任务` : '队列空闲'}</small>
         </button>
       </header>
       {error && <p role="alert" className="training-error">{error.message}</p>}
