@@ -1,6 +1,6 @@
 # WeMM-Video 35B-A3B NVFP4
 
-服务名为 `nous-wemm-video-35b-a3b-nvfp4`。后台使用 GPU 1，默认不常驻，空闲 600 秒后由空闲检查回收。模型使用已安装的 Tencent 补丁版 vLLM 0.31.0，环境位于 `$NOUS_RUNTIME_ROOT/wemm-video/v031`，权重位于 `$LOCAL_MODELS_PATH/vl/WeMM-Video-35BA3B-NVFP4`。部署前核对本地权重和模型代码来源，启动需要信任该目录中的自定义代码。
+服务名为 `nous-wemm-video-35b-a3b-nvfp4`。后台使用 GPU 1，最多同时处理 4 路请求，默认不常驻，空闲 600 秒后由空闲检查回收。模型使用已安装的 Tencent 补丁版 vLLM 0.31.0，环境位于 `$NOUS_RUNTIME_ROOT/wemm-video/v031`，权重位于 `$LOCAL_MODELS_PATH/vl/WeMM-Video-35BA3B-NVFP4`。部署前核对本地权重和模型代码来源，启动需要信任该目录中的自定义代码。
 
 ## Nous 调用顺序
 

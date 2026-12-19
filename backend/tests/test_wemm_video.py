@@ -29,7 +29,7 @@ async def test_wemm_video_launch(tmp_path, monkeypatch):
         target.parent.mkdir(parents=True)
         target.touch()
     auto = dict(port=12345, tp=1, cards=[1], max_model_len=4096, utilization=.7, quantization=None,
-                dtype=None, max_num_seqs=4, gpu_total_gb=95.6, gpu_free_gb=50.0, model_size_gb=25, is_audio=True)
+                dtype=None, max_num_seqs=1, gpu_total_gb=95.6, gpu_free_gb=50.0, model_size_gb=25, is_audio=True)
     proc = MagicMock(returncode=1, stdout=io.StringIO("ValueError: mock\n"))
     proc.poll.return_value = 1
     with patch.object(llm_vllm.VLLMAdapter, "_auto_configure", return_value=auto), \
@@ -45,6 +45,7 @@ async def test_wemm_video_launch(tmp_path, monkeypatch):
     assert cmd[cmd.index("--host") + 1] == "127.0.0.1"
     assert cmd[cmd.index("--quantization") + 1] == "modelopt_mixed"
     assert cmd[cmd.index("--max-model-len") + 1] == "65536"
+    assert cmd[cmd.index("--max-num-seqs") + 1] == "4"
     assert cmd.count("--limit-mm-per-prompt") == 1
     assert json.loads(cmd[cmd.index("--limit-mm-per-prompt") + 1])["video"] == 2
 
