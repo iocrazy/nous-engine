@@ -313,3 +313,31 @@
 .training-studio progress::-webkit-progress-bar { background: var(--bg-hover); border-radius: 999px; }
 .training-studio progress::-webkit-progress-value { background: var(--accent); border-radius: 999px; }
 .training-studio progress::-moz-progress-bar { background: var(--accent); border-radius: 999px; }
+
+/* ── 效果预览 ─────────────────────────────────────────────────── */
+.training-compare-page { display: grid; grid-template-columns: minmax(20rem, 400px) minmax(0, 1fr); gap: 1rem; align-items: start; }
+.training-compare-form { position: sticky; top: 0; }
+.training-checkpoints { display: flex; flex-wrap: wrap; gap: .35rem; }
+.training-studio .training-checkpoints label { padding: .3rem .6rem; border: 1px solid var(--border); border-radius: 999px; font-size: .8rem; cursor: pointer; }
+.training-checkpoints label[data-on] { border-color: var(--accent); background: var(--accent-subtle); }
+.training-compare-side { display: grid; gap: 1rem; min-width: 0; }
+.training-result .training-compare { width: min(100%, 560px); justify-self: center; }
+.training-result > label { width: min(100%, 560px); justify-self: center; }
+.training-side-by-side { display: grid; grid-template-columns: 1fr 1fr; gap: .6rem; }
+.training-side-by-side figure { margin: 0; display: grid; gap: .3rem; }
+.training-side-by-side img { width: 100%; border-radius: 8px; }
+.training-side-by-side figcaption, .training-prompt { color: var(--muted); font-size: .8rem; }
+.training-lora-list { display: flex; flex-wrap: wrap; gap: .35rem; list-style: none; margin: 0; padding: 0; }
+.training-lora-list li { padding: .2rem .55rem; border: 1px solid var(--border); border-radius: 999px; font-size: .78rem; }
+.training-album { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: .65rem; }
+.training-studio .training-album > button { display: grid; gap: .25rem; padding: .4rem; text-align: left; border-radius: 10px; background: var(--bg); min-width: 0; }
+.training-studio .training-album > button[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-subtle); color: inherit; }
+.training-album img, .training-album-state { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 7px; }
+.training-album-state { display: grid; place-items: center; border: 1px dashed var(--border-strong); color: var(--muted); font-size: .8rem; }
+.training-album strong { font-size: .8rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.training-album small { color: var(--muted); font-size: .7rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.training-album > [data-status="failed"] .training-album-state { color: var(--error); border-color: color-mix(in srgb, var(--error) 50%, var(--border)); }
+.training-compare-side .training-card-title input[type="search"] { width: 12rem; }
+.training-studio :is(.training-compare-page) :is(button, .training-file) { font-size: .82rem; padding: .36rem .65rem; }
+.training-studio .training-compare-page :is(input:not([type="checkbox"], [type="radio"], [type="range"]), select) { min-height: 32px; font-size: .85rem; }
+@media (max-width: 1000px) { .training-compare-page { grid-template-columns: minmax(0, 1fr); } .training-compare-form { position: static; } }
