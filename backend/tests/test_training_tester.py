@@ -534,18 +534,20 @@ async def test_migration_statements_are_idempotent(db_session):
     from src.api.main import _MICRO_MIGRATIONS, _run_micro_migrations
     statements = tuple(s for s in _MICRO_MIGRATIONS if "training_runs" in s)
     assert statements == ("ALTER TABLE training_runs ALTER COLUMN dataset_id DROP NOT NULL",
-                          "ALTER TABLE training_runs ADD COLUMN IF NOT EXISTS notes TEXT")
+                          "ALTER TABLE training_runs ADD COLUMN IF NOT EXISTS notes TEXT",
+                          "ALTER TABLE training_runs ADD COLUMN IF NOT EXISTS queue_order DOUBLE PRECISION")
     async with db_session.bind.connect() as conn:
         async with conn.begin():
             await conn.execute(text("ALTER TABLE training_runs DROP COLUMN notes"))
+            await conn.execute(text("ALTER TABLE training_runs DROP COLUMN queue_order"))
             await conn.execute(text("ALTER TABLE training_runs ALTER COLUMN dataset_id SET NOT NULL"))
             await _run_micro_migrations(conn, statements)
             await _run_micro_migrations(conn, statements)
             columns = dict((await conn.execute(text(
                 "SELECT column_name, is_nullable FROM information_schema.columns "
-                "WHERE table_name = 'training_runs' AND column_name IN ('dataset_id', 'notes')"
+                "WHERE table_name = 'training_runs' AND column_name IN ('dataset_id', 'notes', 'queue_order')"
             ))).all())
-    assert columns == {"dataset_id": "YES", "notes": "YES"}
+    assert columns == {"dataset_id": "YES", "notes": "YES", "queue_order": "YES"}
 
 
 def test_alembic_revision_chains_after_edit_datasets():

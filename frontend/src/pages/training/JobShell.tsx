@@ -4,6 +4,7 @@ import { apiFetch } from '../../api/client'
 import { ACTIVE, ROOT, RUN_STATUS, useReportError, type Run, type RunDetail } from './api'
 import { defaultJob, runModeBadge } from './runMode'
 import { isNotice } from './samples'
+import QueuePanel from './QueuePanel'
 
 type Filter = 'training' | 'other' | 'all'
 const FILTERS: [Filter, string][] = [['training', '训练'], ['other', '对比与测试'], ['all', '全部']]
@@ -63,6 +64,8 @@ export default function JobShell({
   return (
     <div className="training-jobs">
       <aside className="training-job-list" aria-label="训练任务">
+        <QueuePanel viewing={viewing} runs={all} jobId={jobId}
+          onSelect={id => { setJobId(id); onSelect?.(); setStatus('') }} />
         <div className="training-chips" role="group" aria-label="任务筛选">
           {FILTERS.map(([key, label]) => <button type="button" key={key} aria-pressed={filter === key}
             onClick={() => setFilter(key)}>{label}</button>)}

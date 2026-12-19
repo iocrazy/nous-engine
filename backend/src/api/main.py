@@ -88,6 +88,8 @@ _MICRO_MIGRATIONS: tuple[str, ...] = (
     # 训练工坊 LoRA 测试器与任务备注(与 alembic c7e4f1a92b30 双写)。DROP NOT NULL 本身幂等。
     "ALTER TABLE training_runs ALTER COLUMN dataset_id DROP NOT NULL",
     "ALTER TABLE training_runs ADD COLUMN IF NOT EXISTS notes TEXT",
+    # 训练队列排序(与 alembic e2b9d4c61f07 双写)。
+    "ALTER TABLE training_runs ADD COLUMN IF NOT EXISTS queue_order DOUBLE PRECISION",
 )
 
 

@@ -352,3 +352,14 @@
 .training-studio .training-grid-table td button { padding: 0; border: 2px solid transparent; border-radius: 8px; background: none; cursor: zoom-in; }
 .training-studio .training-grid-table td button[aria-pressed="true"] { border-color: var(--accent); }
 .training-grid-table .training-samples-empty { display: grid; place-items: center; width: 132px; height: 132px; border: 1px dashed var(--border-strong); border-radius: 6px; color: var(--muted); }
+
+/* ── 排队面板 ─────────────────────────────────────────────────── */
+.training-queue-panel { display: grid; gap: .35rem; padding: .5rem .6rem; margin-bottom: .35rem; border: 1px solid var(--border); border-radius: 9px; }
+.training-queue-head { display: flex; align-items: center; gap: .4rem; }
+.training-queue-head > button { margin-left: auto; font-size: .75rem; padding: .2rem .55rem; }
+.training-queue-panel ol { display: grid; gap: .15rem; margin: 0; padding: 0; list-style: none; counter-reset: queue; }
+.training-queue-panel li { display: flex; align-items: center; gap: .25rem; counter-increment: queue; font-size: .8rem; }
+.training-queue-panel li::before { content: counter(queue); width: 1.2rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.training-queue-panel li[aria-current] .training-queue-name { color: var(--accent); }
+.training-studio .training-queue-panel .training-queue-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; padding: .15rem .25rem; border: 0; background: none; }
+.training-studio .training-queue-panel li > button:not(.training-queue-name) { padding: .05rem .4rem; font-size: .75rem; }

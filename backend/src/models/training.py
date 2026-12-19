@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import DateTime, ForeignKey, Integer, JSON, String, Text, UniqueConstraint
+from sqlalchemy import DateTime, Float, ForeignKey, Integer, JSON, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from src.models.database import Base
@@ -73,6 +73,8 @@ class TrainingRun(Base):
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     notes: Mapped[str | None] = mapped_column(Text)
+    # 排队顺序:小的先跑。NULL(旧行、自动样图)按 created_at 的 epoch 秒排,与新任务同一刻度。
+    queue_order: Mapped[float | None] = mapped_column(Float)
 
 
 class TrainingDownload(Base):

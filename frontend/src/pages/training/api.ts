@@ -118,6 +118,16 @@ export function useEnvironment(enabled: boolean) {
 }
 
 /** The job list every studio tab shares (one cache entry; each caller decides whether it polls). */
+/** The queue: whether it is paused, and the queued run ids in the order they will start. */
+export type Queue = { paused: boolean; order: string[] }
+
+export function useQueue(enabled: boolean, refetchInterval: number | false = false) {
+  return useQuery({
+    queryKey: ['training', 'queue'], enabled,
+    queryFn: ({ signal }) => apiFetch<Queue>(ROOT + '/queue', { signal }), refetchInterval,
+  })
+}
+
 export function useRuns(enabled: boolean, refetchInterval: number | false = false) {
   return useQuery({
     queryKey: ['training', 'runs'], enabled,

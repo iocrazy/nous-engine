@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import time
 import shutil
 from tempfile import NamedTemporaryFile
 from pathlib import Path
@@ -326,10 +327,58 @@ async def _enqueue(session: AsyncSession, dataset_id: str | None, name: str, spe
         **({} if spec.get("kind") in ("preview", "samples", "test") else {"trainer": studio.RECIPE["trainer"]}),
         "recipe_revision": studio.TRAINER_REVISION, "gpu": environment["gpu"]["uuid"],
         "model_path": environment["model_path"],
-    })
+    }, queue_order=time.time())  # 排到队尾;与 studio.queue_key 的 epoch 秒同一刻度
     session.add(run)
     await session.commit()
     return _run_view(run)
+
+
+class QueueOrder(BaseModel):
+    ids: list[Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]] = Field(max_length=500)
+
+
+async def _queue_view(session: AsyncSession) -> dict:
+    ids = list(await session.scalars(select(TrainingRun.id).where(TrainingRun.status == "queued")
+                                     .order_by(studio.queue_key(), TrainingRun.created_at)))
+    return {"paused": studio.queue_paused(studio.settings()), "order": ids}
+
+
+@router.get("/queue")
+async def read_queue(session: AsyncSession = Depends(get_async_session)):
+    """队列状态:是否暂停,以及排队中的任务 id(按将要开始的顺序)。"""
+    return await _queue_view(session)
+
+
+@router.post("/queue/pause")
+async def pause_queue(session: AsyncSession = Depends(get_async_session)):
+    """暂停:正在跑的任务照常跑完,排队的不再开始。"""
+    studio.set_queue_paused(studio.settings(), True)
+    return await _queue_view(session)
+
+
+@router.post("/queue/resume")
+async def resume_queue(session: AsyncSession = Depends(get_async_session)):
+    studio.set_queue_paused(studio.settings(), False)
+    return await _queue_view(session)
+
+
+@router.put("/queue/order")
+async def reorder_queue(body: QueueOrder, session: AsyncSession = Depends(get_async_session)):
+    """给出全部排队中任务的新顺序。只在这些任务之间互换已有的排序值:之后新提交的任务仍排在它们后面。
+    列表与当前排队的任务对不上(有任务刚开始、取消或新提交)→ 409,刷新后重排。"""
+    key = studio.queue_key()
+    rows = (await session.execute(select(TrainingRun, key).where(TrainingRun.status == "queued")
+                                  .order_by(key, TrainingRun.created_at).with_for_update(of=TrainingRun))).all()
+    if len(set(body.ids)) != len(body.ids) or set(body.ids) != {row.id for row, _ in rows}:
+        raise HTTPException(409, "队列已变化，请刷新后重新排序")
+    by_id = {row.id: row for row, _ in rows}
+    values = [float(value) for _, value in rows]  # 已按顺序;并列值拉开,保证互换后顺序确定
+    for index in range(1, len(values)):
+        values[index] = max(values[index], values[index - 1] + 1e-3)
+    for run_id, value in zip(body.ids, values):
+        by_id[run_id].queue_order = value
+    await session.commit()
+    return await _queue_view(session)
 
 
 def _image_snapshot(body: RunInput, rows: list) -> list[dict]:
