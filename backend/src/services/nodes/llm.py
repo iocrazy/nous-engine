@@ -20,6 +20,7 @@ from src.services.inference.base import (
     StreamEvent,
     TextRequest,
 )
+from src.errors import GpuBusyError
 from src.services.nodes.base import OnTokenFn
 from src.services.nodes.registry import register
 from src.utils.constants import ALLOWED_LLM_HOSTS
@@ -146,7 +147,14 @@ async def _resolve_adapter(data: dict) -> tuple[InferenceAdapter, ModelManager]:
     manager = we._model_manager
     if manager is None:
         raise _LLMExecutionError("ModelManager 未初始化")
-    return await manager.get_loaded_adapter(model_key), manager
+    try:
+        return await manager.get_loaded_adapter(model_key), manager
+    except GpuBusyError as e:
+        # 任务错误会经 /v1/predictions 交给 API key 调用方:只报是哪一类,完整原因进日志。
+        logger.warning("LLM 节点加载 %r 时卡忙:%s", model_key, e)
+        from src.services.gpu_yield import public_busy_message  # noqa: PLC0415
+
+        raise _LLMExecutionError(public_busy_message(e.kind)) from e
 
 
 def _build_request(data: dict, inputs: dict, *, stream: bool) -> TextRequest:

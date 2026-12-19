@@ -643,3 +643,71 @@ async def test_canvas_nodes_mark_the_model_in_use(mm, monkeypatch, fail):
     assert llm.seen_in_use == [True, True, True]
     assert tokens == ["h"]
     assert not mm.is_in_use("chat")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["full", "timeout"])
+async def test_canvas_busy_errors_hide_other_models(mm, monkeypatch, caplog, kind):
+    """画布任务的错误会经 /v1/predictions 交给 API key 调用方:卡忙的完整原因点名 GPU 上别的模型和
+    显存数字,节点只报是哪一类;完整原因留在日志里。"""
+    from src.errors import GpuBusyError
+    from src.services import workflow_executor as we
+    from src.services.nodes.audio import TTSEngineNode
+    from src.services.nodes.llm import LLMNode
+
+    secret = "GPU 1 腾完仍只剩 27.6G(要 43.0G);这张卡上的引擎模型正忙,没有让位:secret_model"
+
+    async def busy(model_id, *a, **k):
+        raise GpuBusyError(model_id, secret, kind=kind)
+
+    monkeypatch.setattr(mm, "get_loaded_adapter", busy)
+    monkeypatch.setattr(we, "_model_manager", mm)
+
+    async def on_token(t: str) -> None:  # pragma: no cover
+        pass
+
+    for coro in (TTSEngineNode().invoke({"engine": "tts"}, {"text": "你好"}),
+                 LLMNode().invoke({"model_key": "chat"}, {"prompt": "hi"}),
+                 LLMNode().stream({"model_key": "chat"}, {"prompt": "hi"}, on_token)):
+        with pytest.raises(Exception) as info:
+            await coro
+        msg = str(info.value)
+        assert "secret_model" not in msg and "27.6G" not in msg, msg
+        assert ("超时" in msg) == (kind == "timeout"), msg
+        assert "GPU" in msg
+    assert "secret_model" in caplog.text
+
+
+def _auto_spec(mid: str, vram_mb: int) -> ModelSpec:
+    return ModelSpec(id=mid, model_type="llm", adapter_class="fake",
+                     paths={"main": "/m/x"}, vram_mb=vram_mb)
+
+
+def _two_cards():
+    return [
+        {"index": 0, "free_mb": 8000, "total_mb": 72000, "used_mb": 64000},
+        {"index": 1, "free_mb": 60000, "total_mb": 96000, "used_mb": 36000},
+    ]
+
+
+def test_auto_placement_skips_the_comfyui_card(monkeypatch):
+    """没写 gpu 的模型不会被自动放到和 ComfyUI 共用的卡上:那张卡的加载要排队、要请 ComfyUI 让位,
+    只有显式钉到它上面的模型走这条路。"""
+    from src.errors import ModelLoadError
+
+    monkeypatch.setenv("NOUS_COMFY_GPU", "1")
+    mm = ModelManager(registry=_EmptyRegistry(), allocator=GPUAllocator(poll_fn=_two_cards))
+    mm.coordinate_with_comfy = True
+    assert mm._resolve_placement("small", _auto_spec("small", 4000)).gpu_indices == [0]
+    with pytest.raises(ModelLoadError) as info:
+        mm._resolve_placement("big", _auto_spec("big", 20000))
+    assert "gpu: 1" in str(info.value)
+    assert 1 not in mm._allocator._pending
+    with pytest.raises(ModelLoadError, match="gpu: 1"):  # 连 GPU 1 也放不下:同样说清楚,不无卡起动
+        mm._resolve_placement("huge", _auto_spec("huge", 90000))
+
+
+def test_auto_placement_unchanged_without_coordination(monkeypatch):
+    monkeypatch.setenv("NOUS_COMFY_GPU", "1")
+    mm = ModelManager(registry=_EmptyRegistry(), allocator=GPUAllocator(poll_fn=_two_cards))
+    assert mm._resolve_placement("big", _auto_spec("big", 20000)).gpu_indices == [1]

@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import threading
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, Iterable
 
 from src.gpu.detector import detect_gpus
 
@@ -138,17 +138,22 @@ class GPUAllocator:
     # on this surface; do not break it)
     # ------------------------------------------------------------------
 
-    def get_best_gpu(self, required_vram_mb: float, *, reserve: bool = True) -> int:
+    def get_best_gpu(
+        self, required_vram_mb: float, *, reserve: bool = True, exclude: Iterable[int] = ()
+    ) -> int:
         """装得下的卡里选最空的。preferred_gpus(runner group 卡)优先 —— 先在 group
         内找装得下的;group 内都装不下才 fallback 到全局(spill 出 group,打 warning),
         既守 per-group 隔离又不让大模型因卡太小而无处可装。
+
+        `exclude`:不参与挑选的卡(主进程里 = 和 ComfyUI 共用的那张,见 ModelManager._resolve_placement)。
 
         reserve=True(默认):选中的卡上原子登记 required_vram_mb 到 _pending,并从后续候选
         评估里扣掉(防并发 load 撞卡,C1)。调用方 load 完成/失败后必须
         release_reservation(gpu, required_vram_mb)。reserve=False 用于纯查询探测(不占坑)。
         """
         with self._pending_lock:
-            stats = self._poll()
+            excluded = set(exclude)
+            stats = [s for s in (self._poll() or []) if s["index"] not in excluded]
             if not stats:
                 return -1
 

@@ -35,7 +35,7 @@ params:
 
 完成模型配置后，使用控制面加载该引擎。加载操作只执行健康检查并建立连接；nous-engine 卸载引擎时只断开连接，不会调用 Strata 的 `/v1/unload` 或终止其进程。因此外部模式的模型不参与 GPU 1 让位（卸了腾不出显存）。
 
-nous-engine 读 Strata（llama.cpp）的 `GET /slots` 判断它是否在忙：任一 slot 的 `is_processing` 为真就算在处理请求，GPU 1 让位时不会卸载它（托管模式）；`/slots` 读不到时退回按最后一次请求是否已过 600 秒判断。
+只有托管模式（见下方「systemd 托管模式」）的模型参与 GPU 1 让位。判断它闲不闲时，nous-engine 读 Strata（llama.cpp）的 `GET /slots`：任一 slot 的 `is_processing` 为真就算在处理请求，不会被卸载；`/slots` 读不到时，退回看最后一次请求是否已过 600 秒。
 
 要对外提供服务，还需像其他模型一样创建以该引擎为 source 的 `model` 服务实例。Chat Completions、Responses、Anthropic 与 Ollama 兼容路由都会复用 Adapter 暴露的本机 `base_url`。
 
