@@ -5,12 +5,13 @@ import importlib
 import inspect
 import logging
 import time
+from contextlib import suppress
 from pathlib import Path
-from typing import Awaitable, Callable
+from typing import Awaitable, Callable, Collection
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from src.errors import ModelLoadError, ModelNotFoundError
+from src.errors import GpuBusyError, ModelLoadError, ModelNotFoundError
 from src.services.inference.base import InferenceAdapter
 from src.services.inference.registry import ModelRegistry, ModelSpec
 from src.services.gpu_allocator import GPUAllocator
@@ -21,7 +22,7 @@ logger = logging.getLogger(__name__)
 # Re-export so existing `from src.services.model_manager import
 # ModelLoadError, ModelNotFoundError` keeps working (these moved to
 # src.errors so they share the NousError envelope path).
-__all__ = ["ModelLoadError", "ModelManager", "ModelNotFoundError"]
+__all__ = ["GpuBusyError", "ModelLoadError", "ModelManager", "ModelNotFoundError"]
 
 
 class _Placement(BaseModel):
@@ -76,6 +77,10 @@ class ModelManager:
     # 引擎报不了在处理几个请求(active_requests() → None)时,last_used 早于这么多秒才算闲着:
     # last_used 是请求开始时记的,一次长生成(Strata / Fish Drama 3)远超 60 秒。
     UNKNOWN_ACTIVITY_GRACE_SECONDS: float = 600.0
+    # 问一个引擎在处理几个请求最多等这么久;超时等同报不了(None)。各模型同时问。
+    ACTIVITY_PROBE_TIMEOUT_SECONDS: float = 2.0
+    # load_wait_seconds 只对这两个等待阶段报秒数(等卡锁 / 等渲染锁或 ComfyUI 队列)。
+    LOAD_WAIT_PHASES: frozenset[str] = frozenset({"waiting_load", "waiting_render"})
     # 只有后端主进程(main.py)置 True:加载前与 ComfyUI 协调腾显存。runner 子进程保持 False。
     coordinate_with_comfy: bool = False
     # 模型状态因让位而变化时调用(main.py 接上 invalidate("engines"));服务层不 import API 层。
@@ -117,8 +122,11 @@ class ModelManager:
         self._last_attempt_gpus: dict[str, list[int]] = {}
         # GPU 1 让位:model_id → (原因, time.time())。让位卸载时写,重新加载成功后清。
         self._yields: dict[str, tuple[str, float]] = {}
-        # 加载在等 ComfyUI 渲染结束:model_id → time.monotonic() 开始等待的时刻。
-        self._load_waits: dict[str, float] = {}
+        # GPU 1 让位:在 ComfyUI 那张卡上加载的模型走到哪一步(`room_for_load` 写,退出时清):
+        # waiting_load(等卡锁)/ waiting_render(等渲染锁或 ComfyUI 队列)/ making_room / loading。
+        self._load_phase: dict[str, str] = {}
+        # 进入当前阶段的时刻(time.monotonic());load_wait_seconds 只对两个等待阶段报。
+        self._load_phase_since: dict[str, float] = {}
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -292,11 +300,14 @@ class ModelManager:
             total, _free = group_budget_gb(cards)
         return self._needed_gb_given_total(model_id, spec, cards, total)
 
-    def held_gb(self, card: int) -> float:
-        """这张卡上已加载、未 stash 的引擎模型占的 GB 之和(多卡模型只算落在这张卡的那份)。"""
+    def held_gb(self, card: int, among: Collection[str] | None = None) -> float:
+        """这张卡上已加载、未 stash 的引擎模型占的 GB 之和(多卡模型只算落在这张卡的那份)。
+        给了 `among` 就只算其中的模型。"""
         held = 0.0
+        # 常在线程池里跑(asyncio.to_thread),事件循环可能同时增删 _models:先 list() 拍快照,
+        # 别直接迭代字典(迭代中改字典 → RuntimeError)。
         for mid, entry in list(self._models.items()):
-            if entry.stashed:
+            if entry.stashed or (among is not None and mid not in among):
                 continue
             cards = entry.cards()
             if card not in cards:
@@ -531,6 +542,9 @@ class ModelManager:
         # spec miss; convert to typed ModelNotFoundError.
         try:
             await self.load_model(model_id)
+        except GpuBusyError:
+            # 卡忙是暂时的(等 ComfyUI / 腾完仍不够):照样抛,但不记账,下一次调用重新尝试。
+            raise
         except ValueError as e:
             if "Unknown model" in str(e):
                 raise ModelNotFoundError(model_id) from e
@@ -612,6 +626,7 @@ class ModelManager:
                 self._load_failures.pop(model_id, None)
                 return loaded
             except ModelLoadError:
+                # 含 GpuBusyError(卡忙,暂时的):不记 _load_failures,下一次调用重新尝试。
                 raise
             except Exception as e:  # noqa: BLE001
                 last_err = e
@@ -686,9 +701,9 @@ class ModelManager:
                 self._models[model_id].touch()
                 return
 
-            # GPU 1 让位(spec 2026-12-18 gpu1-yield):落到 ComfyUI 那张卡且不够时,先拿渲染锁、
-            # 等渲染结束、请 ComfyUI 释放、卸闲着的引擎模型,再在锁内放置 + 加载。锁顺序:
-            # 模型锁(这里)→ 渲染锁(room_for_load)→ 全局加载锁(_place_and_load)。
+            # GPU 1 让位(spec 2026-12-18 gpu1-yield):落到 ComfyUI 那张卡时先拿卡锁(同卡加载
+            # 排队),不够时再拿渲染锁、等渲染结束、请 ComfyUI 释放、卸闲着的引擎模型,然后放置 +
+            # 加载。锁顺序:模型锁(这里)→ 卡锁 → 渲染锁(room_for_load)→ 全局加载锁(_place_and_load)。
             # 只看显式放置:自动选卡的模型落哪张卡要到 _resolve_placement 才知道。
             from src.gpu.topology import resolve_gpus  # noqa: PLC0415
             from src.services import gpu_yield  # noqa: PLC0415
@@ -850,8 +865,29 @@ class ModelManager:
         # unload 同步杀 vLLM 子进程(SIGTERM→wait(10s)→SIGKILL→wait(5s),最长 ~15s)。
         # 直接在事件循环上跑会冻结所有 API/SSE/WS。in-use 硬守卫上面已在锁内查过 →
         # to_thread 安全(不会卸载正在 infer 的 adapter)。round-review C2。
-        await asyncio.to_thread(entry.adapter.unload)
-        del self._models[model_id]
+        #
+        # 线程里的 unload 取消不了:调用方被取消时它照样跑完、适配器照样被卸掉。所以被取消也要
+        # 摘掉条目,否则 _models 留一个指向已卸载适配器的条目(get_adapter 会把它交给下一个请求)。
+        # 摘掉之后**仍拿着模型锁等线程跑完**再抛 CancelledError:否则同一模型的重新加载会在旧
+        # 进程还没退出时开始(两份同时占卡)。等待期间再被取消也继续等,线程的异常只记日志。
+        unloading = asyncio.ensure_future(asyncio.to_thread(entry.adapter.unload))
+        try:
+            await asyncio.shield(unloading)
+        except asyncio.CancelledError:
+            if self._models.get(model_id) is entry:
+                del self._models[model_id]
+            logger.warning("Unload of %r was cancelled; waiting for its thread to finish",
+                           model_id)
+            # asyncio.wait 不把 future 的异常抛出来(shield 会):线程出错不能顶替 CancelledError。
+            while not unloading.done():
+                with suppress(asyncio.CancelledError):
+                    await asyncio.wait({unloading})
+            if not unloading.cancelled() and unloading.exception() is not None:
+                logger.error("Unloading %r failed after the caller was cancelled: %s",
+                             model_id, unloading.exception())
+            raise
+        if self._models.get(model_id) is entry:
+            del self._models[model_id]
         logger.info("Unloaded model %r", model_id)
         return True
 
@@ -1103,7 +1139,13 @@ class ModelManager:
         引擎报不了(None)时改为 last_used 早于 UNKNOWN_ACTIVITY_GRACE_SECONDS。
 
         刚加载不到 IDLE_GRACE_SECONDS 的模型一律不算闲着(不论适配器):否则下一次 GPU 1 加载
-        或渲染会在调用方用上它之前就把它让掉。"""
+        或渲染会在调用方用上它之前就把它让掉。
+
+        卸载腾不出显存的适配器(`unload_frees_gpu` 为 False:只断连接、进程不归我们管)永远
+        不算闲着 —— 让它等于白卸,还把调用方的连接断了。引擎自报在忙(>0)时不论 last_used
+        多久以前都不算闲着。"""
+        if not getattr(entry.adapter, "unload_frees_gpu", True):
+            return False
         if time.monotonic() - entry.loaded_at < self.IDLE_GRACE_SECONDS:
             return False
         if self._live_policy(model_id, entry)[0]:
@@ -1115,8 +1157,9 @@ class ModelManager:
             if lock is not None and lock.locked():
                 return False
         try:
-            active = await entry.adapter.active_requests()
-        except Exception:  # noqa: BLE001 — 报错等同「不知道」
+            active = await asyncio.wait_for(
+                entry.adapter.active_requests(), timeout=self.ACTIVITY_PROBE_TIMEOUT_SECONDS)
+        except Exception:  # noqa: BLE001 — 报错 / 超时等同「不知道」
             active = None
         quiet_for = time.monotonic() - entry.last_used
         if active is None:
@@ -1125,13 +1168,12 @@ class ModelManager:
 
     async def idle_models_on(self, card: int) -> list[str]:
         """落在 `card` 上、闲着的模型,按 last_used 升序(最久没用的先让)。"""
-        found: list[tuple[float, str]] = []
-        for mid, entry in list(self._models.items()):
-            if card not in entry.cards():
-                continue
-            if await self._is_idle(mid, entry):
-                found.append((entry.last_used, mid))
-        found.sort()
+        on_card = [(mid, entry) for mid, entry in list(self._models.items())
+                   if card in entry.cards()]
+        # 各模型的在忙探测同时跑(每个最多 ACTIVITY_PROBE_TIMEOUT_SECONDS),不一个个排队。
+        idle = await asyncio.gather(*(self._is_idle(mid, entry) for mid, entry in on_card))
+        found = sorted((entry.last_used, mid)
+                       for (mid, entry), is_idle in zip(on_card, idle, strict=True) if is_idle)
         return [mid for _, mid in found]
 
     async def yield_model(self, model_id: str, reason: str) -> bool:
@@ -1145,6 +1187,9 @@ class ModelManager:
         # 只看 locked() 不够:release() 后同一拍 locked() 已 False,但被唤醒的排队者还没跑,
         # 此时 acquire 会排到它后面等(它可能是拿到锁就去等渲染锁的 load_model → 死锁)。
         # 有人排队也算占着。锁空着且无人排队时 acquire 不挂起,即「只试一次」。
+        # `_waiters` 是 CPython(3.13)asyncio.Lock 的内部字段,不是公开 API:升级 Python 若改了它,
+        # getattr 退回空元组、这条检查失效 —— test_yield_refuses_when_someone_is_queued_for_the_lock
+        # 兜底,会立刻变红。
         if lock.locked() or any(not w.cancelled() for w in (getattr(lock, "_waiters", None) or ())):
             return False
         await lock.acquire()
@@ -1173,13 +1218,38 @@ class ModelManager:
             return None
         reason, ts = rec
         when = time.localtime(ts)
-        today = time.localtime()
+        today = time.localtime(time.time())
         fmt = "%H:%M" if when[:3] == today[:3] else "%m-%d %H:%M"
         return f"{reason} · {time.strftime(fmt, when)}"
 
+    def set_load_phase(self, model_id: str, phase: str | None) -> None:
+        """记下加载走到哪一步(None = 清掉),变了就通知 on_state_change(引擎列表刷新)。"""
+        if phase is None:
+            self._load_phase_since.pop(model_id, None)
+            if self._load_phase.pop(model_id, None) is None:
+                return
+        else:
+            if self._load_phase.get(model_id) == phase:
+                return
+            self._load_phase[model_id] = phase
+            self._load_phase_since[model_id] = time.monotonic()
+        cb = self.on_state_change
+        if cb is None:
+            return
+        try:
+            cb()
+        except Exception:  # noqa: BLE001 — 回调是尽力而为
+            logger.exception("on_state_change callback failed")
+
+    def load_phase(self, model_id: str) -> str | None:
+        """在 ComfyUI 那张卡上加载的模型现在在哪一步;不在那条路径上 → None。"""
+        return self._load_phase.get(model_id)
+
     def load_wait_seconds(self, model_id: str) -> int | None:
-        """这个模型的加载已经等了几秒(在等 ComfyUI 渲染结束);没在等 → None。"""
-        start = self._load_waits.get(model_id)
+        """进入当前等待阶段(等卡锁 / 等渲染)至今的秒数;不在等待阶段 → None。"""
+        if self._load_phase.get(model_id) not in self.LOAD_WAIT_PHASES:
+            return None
+        start = self._load_phase_since.get(model_id)
         if start is None:
             return None
         return int(time.monotonic() - start)

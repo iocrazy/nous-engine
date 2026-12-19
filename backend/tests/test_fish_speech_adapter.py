@@ -272,3 +272,49 @@ async def test_infer_rejects_an_answer_that_is_not_wav(tmp_path):
     a = _loaded(tmp_path, lambda r: httpx.Response(200, content=b"<html>oops</html>"))
     with pytest.raises(FishSpeechError, match="WAV"):
         await a.infer(AudioRequest(request_id="r4", text="你好"))
+
+
+# ---------------------------------------------------------------- 在途计数(GPU 1 让位)
+
+@pytest.mark.asyncio
+async def test_fish_counts_requests_in_flight(tmp_path):
+    """speak / infer 进行中 active_requests() 报在途数,结束(含出错)回到 0 ——
+    GPU 1 让位据此判断它在忙,不再只能按 last_used 猜。"""
+    import asyncio
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    answer = {"status": 200}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        entered.set()
+        await release.wait()
+        return httpx.Response(answer["status"], content=_wav(0.1))
+
+    a = _loaded(tmp_path, handler)
+    assert await a.active_requests() == 0
+
+    task = asyncio.create_task(a.speak({"text": "hi"}))
+    await entered.wait()
+    assert await a.active_requests() == 1
+    release.set()
+    await task
+    assert await a.active_requests() == 0
+
+    entered.clear()
+    release.clear()
+    task = asyncio.create_task(a.infer(AudioRequest(request_id="r5", text="你好")))
+    await entered.wait()
+    assert await a.active_requests() == 1
+    release.set()
+    await task
+    assert await a.active_requests() == 0
+
+    answer["status"] = 500
+    with pytest.raises(FishSpeechError):
+        await a.speak({"text": "hi"})
+    assert await a.active_requests() == 0
+    with pytest.raises(FileNotFoundError):
+        await a.infer(AudioRequest(
+            request_id="r6", text="你好", reference_audio=str(tmp_path / "gone.wav")))
+    assert await a.active_requests() == 0

@@ -335,3 +335,48 @@ async def test_managed_adapter_cancel_stops_unit_and_closes_client():
 
     assert controller.stopped == 1
     assert adapter._client is None
+
+
+# ---------------------------------------------------------------- 在忙信号(GPU 1 让位)
+
+@pytest.mark.asyncio
+async def test_strata_reads_slots():
+    """llama.cpp 系的 /slots:`is_processing` 为真的 slot 数 = 在处理的请求数。
+    报不出准数(非 200 / 不是列表 / 缺键 / 连不上)→ None,调用方退回按 last_used 判。"""
+    answers: list = []
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    adapter = _adapter(handler)
+    answers.append(httpx.Response(200, json=[
+        {"id": 0, "is_processing": True}, {"id": 1, "is_processing": False}]))
+    assert await adapter.active_requests() == 1
+    assert seen == ["http://127.0.0.1:18080/slots"]
+
+    answers.append(httpx.Response(200, json=[{"id": 0, "is_processing": False}]))
+    assert await adapter.active_requests() == 0
+
+    for bad in (
+        httpx.Response(404, json={"error": "not supported"}),
+        httpx.Response(200, json={"slots": []}),
+        httpx.Response(200, json=[{"id": 0}]),
+        httpx.Response(200, json=[{"id": 0, "is_processing": True}, {"id": 1}]),
+        httpx.Response(200, json=[]),
+        httpx.Response(200, text="not json"),
+        httpx.ConnectError("refused"),
+    ):
+        answers.append(bad)
+        assert await adapter.active_requests() is None, bad
+
+    adapter.unload()
+    assert await adapter.active_requests() is None
+
+
+def test_managed_strata_inherits_the_slot_probe():
+    assert ManagedStrataAdapter.active_requests is StrataAdapter.active_requests

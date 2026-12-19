@@ -38,7 +38,8 @@ class TTSEngineNode:
         if we._model_manager is None:
             raise we.ExecutionError("ModelManager 未初始化")
 
-        adapter = await we._model_manager.get_loaded_adapter(engine_name)
+        manager = we._model_manager
+        adapter = await manager.get_loaded_adapter(engine_name)
 
         req = AudioRequest(
             request_id=str(uuid.uuid4()),
@@ -47,7 +48,12 @@ class TTSEngineNode:
             speed=float(data.get("speed", 1.0)),
             sample_rate=int(data.get("sample_rate", 24000)),
         )
-        result = await adapter.infer(req)
+        # 推理期间标记在用:unload / 让位(GPU 1)跳过它;finally 兜成功、异常、取消。
+        manager.mark_adapter_in_use(adapter)
+        try:
+            result = await adapter.infer(req)
+        finally:
+            manager.release_adapter(adapter)
         meta = result.metadata
         return {
             "audio": base64.b64encode(result.data).decode(),

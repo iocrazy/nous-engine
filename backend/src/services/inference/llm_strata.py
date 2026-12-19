@@ -19,6 +19,32 @@ class StrataAdapter(LocalChatAdapter):
     def __init__(self, paths: dict[str, str], device: str = "cuda", *, strata_base_url: str, **kwargs: Any):
         super().__init__(paths, device, base_url=strata_base_url, **kwargs)
 
+    async def active_requests(self) -> int | None:
+        """`/slots` 里 `is_processing` 为真的 slot 数(Strata 基于 llama.cpp;spec 2026-12-18
+        gpu1-yield)。`/metrics` 默认关着,不用它。
+
+        报不出准数 → None(调用方退回按 last_used 判):非 200、不是列表、空列表、有 slot 缺
+        `is_processing`、连不上。宁可 None 也不报 0 —— 0 意味着「确定闲着」,会被让位卸掉。
+        """
+        client = self._client
+        if client is None:
+            return None
+        try:
+            resp = await client.get(f"{self._base_url}/slots", timeout=2)
+            if resp.status_code != 200:
+                return None
+            slots = resp.json()
+            if not isinstance(slots, list) or not slots:
+                return None
+            busy = 0
+            for slot in slots:
+                if not isinstance(slot, dict) or "is_processing" not in slot:
+                    return None
+                busy += bool(slot["is_processing"])
+            return busy
+        except Exception:  # noqa: BLE001 — 报不了就是「不知道」,不是错误
+            return None
+
 
 _STRATA_INSTANCE_RE = re.compile(r"[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?")
 _STRATA_CONTROL_HELPER = "/usr/local/lib/nous-engine/strata-control"
@@ -72,6 +98,8 @@ class StrataSystemdController:
 
 class ManagedStrataAdapter(StrataAdapter):
     """Manage a dedicated Strata systemd instance and proxy its local API."""
+
+    unload_frees_gpu = True  # unload 停它的 systemd 实例
 
     def __init__(
         self,

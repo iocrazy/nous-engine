@@ -15,7 +15,7 @@ from src.api.service_access import Auth, auth_bearer_or_admin_session, resolve_s
 from src.api.deps_admin import require_admin
 from src.api.response_cache import cached, invalidate
 from src.config import LAUNCH_PARAM_WHITELIST
-from src.errors import ConflictError, EngineUnloadRefusedError
+from src.errors import ConflictError, EngineUnloadRefusedError, GpuBusyError, ServiceUnavailableError
 from src.services.model_scanner import scan_models, _VLLM_ADAPTER
 from src.gpu.detector import gpu_summary
 from src.models.database import get_async_session
@@ -111,6 +111,22 @@ def _get_held_by(name: str, request: Request | None = None) -> list[str]:
     return []
 
 
+def _load_phase_detail(phase: str, waited: int | None) -> str:
+    """`ModelManager.load_phase` → 引擎列表的 status_detail(卡号用 NOUS_COMFY_GPU 的实际值)。"""
+    from src.services.gpu_yield import comfy_card  # noqa: PLC0415
+
+    card = comfy_card()
+    gpu = f"GPU {card}" if card is not None else "GPU"
+    secs = waited if isinstance(waited, int) else 0
+    if phase == "waiting_load":
+        return f"等待 {gpu} 上另一个模型加载完(已等 {secs} 秒)"
+    if phase == "waiting_render":
+        return f"等待 ComfyUI 渲染结束(已等 {secs} 秒)"
+    if phase == "making_room":
+        return f"正在为它腾出 {gpu} 的显存"
+    return "加载中"
+
+
 def _build_engine_info(key: str, cfg: dict, meta, local_dirs: set[str], request: Request | None = None) -> EngineInfo:
     local_path = cfg.get("local_path")
     local_exists = local_path in local_dirs if local_path else False
@@ -128,16 +144,15 @@ def _build_engine_info(key: str, cfg: dict, meta, local_dirs: set[str], request:
         status = "unloaded"
         status_detail = None
 
-    # GPU 1 让位(spec 2026-12-18 gpu1-yield):加载在等 ComfyUI 渲染结束 → 说等了多久;
-    # 被让位卸载的模型 → 说为谁让的。管理面加载与 /warmup(都经 load_engine)写 _loading_states,
-    # 只有画布按需加载不经它 —— 这里把它补成 loading。
+    # GPU 1 让位(spec 2026-12-18 gpu1-yield):在 ComfyUI 那张卡上加载的模型 → 说走到哪一步
+    # (等待阶段带已等秒数);被让位卸载的模型 → 说为谁让的。管理面加载与 /warmup(都经
+    # load_engine)写 _loading_states,只有画布按需加载不经它 —— 这里把它补成 loading。
     manager = _get_model_manager(request) if request is not None else None
     if manager is not None and not loaded:
-        waited = manager.load_wait_seconds(key)
-        if isinstance(waited, int):
-            if status == "unloaded":
-                status = "loading"
-            status_detail = f"等待 ComfyUI 渲染结束(已等 {waited} 秒)"
+        phase = manager.load_phase(key)
+        if isinstance(phase, str):
+            status = "loading"
+            status_detail = _load_phase_detail(phase, manager.load_wait_seconds(key))
         elif status == "unloaded":
             note = manager.yield_note(key)
             if isinstance(note, str):
@@ -354,7 +369,29 @@ async def warmup_service(
     if manager.is_loaded(engine):
         manager.get_adapter(engine)
         return {"model": name, "status": "ready"}
-    if not retry and _loading_states.get(engine, {}).get("status") == "failed":
+    state = _loading_states.get(engine, {})
+    if not retry and state.get("status") == "failed":
+        if state.get("retryable"):
+            # 卡忙(GpuBusyError)只报一次:清掉这次的失败,回 503 gpu_busy;下一次调用重新加载。
+            # 完整原因会点名 GPU 上别的模型和显存数字:只给管理员会话;API key 调用方(这个入口对
+            # 外网开放,key 没有那些服务的授权)只看到是哪一类。日志与引擎列表照旧是完整原因。
+            _loading_states.pop(engine, None)
+            invalidate("engines")
+            if key is None:
+                message = state.get("detail") or "GPU 忙,这次没有加载"
+            else:
+                from src.services.gpu_yield import comfy_card  # noqa: PLC0415
+
+                card = comfy_card()
+                gpu = f"GPU {card}" if card is not None else "GPU"
+                message = (f"等 {gpu} 上的加载或渲染超时,稍后重新唤醒"
+                           if state.get("busy_kind") == "timeout"
+                           else f"{gpu} 被其他任务占满,稍后重新唤醒")
+            raise ServiceUnavailableError(
+                message,
+                code="gpu_busy",
+                fix="The GPU is busy; call warmup again to retry the load",
+            )
         raise HTTPException(503, detail="模型加载失败，请检查显存和引擎日志后使用 retry=true 重试")
     result = await load_engine(engine, request)
     if result.status == "loaded":
@@ -421,7 +458,11 @@ async def _load_in_background(name: str, model_mgr):
         await ws_manager.broadcast_model_status(name, "loaded", f"Ready ({elapsed}s)")
         logger.info("Model %s loaded in %.2fs", name, elapsed)
     except Exception as e:
-        _loading_states[name] = {"status": "failed", "detail": str(e)}
+        # 卡忙(GpuBusyError)是暂时的:照样显示 failed 和原因,但标 retryable —— /warmup 把它报一次
+        # (503 gpu_busy)并清掉,再下一次调用直接开始新的加载,不要求 retry=true。真的加载失败照旧粘住。
+        _loading_states[name] = {"status": "failed", "detail": str(e),
+                                 "retryable": isinstance(e, GpuBusyError),
+                                 "busy_kind": getattr(e, "kind", None)}
         invalidate("engines")
         await ws_manager.broadcast_model_status(name, "failed", str(e))
         logger.error("Model %s load failed: %s", name, e)

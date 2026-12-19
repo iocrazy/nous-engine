@@ -871,6 +871,12 @@ class VLLMAdapter(InferenceAdapter):
         except Exception:
             return False
 
+    @property
+    def unload_frees_gpu(self) -> bool:  # type: ignore[override]
+        """只有自己起的(或认领的孤儿)子进程,unload 才会杀进程还显存;连上别人起的 vLLM
+        (load 发现端口上已有实例)时 unload 只断连接 —— 判据与 unload() 杀不杀进程同一条。"""
+        return self._managed and (self._process is not None or self._adopted_pid is not None)
+
     async def active_requests(self) -> int | None:
         """vLLM `/metrics` 里 running + waiting 的全部样本之和(spec 2026-12-18 gpu1-yield)。
 

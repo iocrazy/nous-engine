@@ -12,7 +12,7 @@ import logging
 import time as _time
 import urllib.parse
 import uuid
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from src.services.inference.base import (
     InferenceAdapter,
@@ -23,6 +23,9 @@ from src.services.inference.base import (
 from src.services.nodes.base import OnTokenFn
 from src.services.nodes.registry import register
 from src.utils.constants import ALLOWED_LLM_HOSTS
+
+if TYPE_CHECKING:
+    from src.services.model_manager import ModelManager
 
 logger = logging.getLogger(__name__)
 
@@ -132,16 +135,18 @@ def _build_messages(data: dict, inputs: dict) -> list[Message]:
     return msgs
 
 
-async def _resolve_adapter(data: dict) -> InferenceAdapter:
-    """Lazy-load + return the v2 adapter for the node's model_key."""
+async def _resolve_adapter(data: dict) -> tuple[InferenceAdapter, ModelManager]:
+    """Lazy-load + return the v2 adapter for the node's model_key, with its manager
+    (callers mark the adapter in use around inference)."""
     from src.services import workflow_executor as we
 
     model_key = data.get("model_key") or data.get("model", "")
     if not model_key:
         raise _LLMExecutionError("LLM 节点缺少 model_key")
-    if we._model_manager is None:
+    manager = we._model_manager
+    if manager is None:
         raise _LLMExecutionError("ModelManager 未初始化")
-    return await we._model_manager.get_loaded_adapter(model_key)
+    return await manager.get_loaded_adapter(model_key), manager
 
 
 def _build_request(data: dict, inputs: dict, *, stream: bool) -> TextRequest:
@@ -163,12 +168,17 @@ class LLMNode:
     """LLM node supporting both streaming (Streamable) and non-streaming (Invokable)."""
 
     async def invoke(self, data: dict, inputs: dict) -> dict:
-        adapter = await _resolve_adapter(data)
+        adapter, manager = await _resolve_adapter(data)
         req = _build_request(data, inputs, stream=False)
         multimodal = _has_multimodal_input(inputs)
 
         t0 = _time.monotonic()
-        result = await adapter.infer(req)
+        # 推理期间标记在用:unload / 让位(GPU 1)跳过它;finally 兜成功、异常、取消。
+        manager.mark_adapter_in_use(adapter)
+        try:
+            result = await adapter.infer(req)
+        finally:
+            manager.release_adapter(adapter)
         duration_ms = int((_time.monotonic() - t0) * 1000)
 
         body = result.metadata.get("raw") or {}
@@ -188,25 +198,30 @@ class LLMNode:
         inputs: dict,
         on_token: OnTokenFn,
     ) -> dict:
-        adapter = await _resolve_adapter(data)
+        adapter, manager = await _resolve_adapter(data)
         req = _build_request(data, inputs, stream=True)
         multimodal = _has_multimodal_input(inputs)
 
         t0 = _time.monotonic()
         full_text = ""
         usage: dict | None = None
-        async for ev in adapter.infer_stream(req):
-            assert isinstance(ev, StreamEvent)
-            if ev.type == "delta":
-                token = ev.payload.get("content", "") or ""
-                if token:
-                    if on_token is not None:
-                        await on_token(token)
-                    full_text += token
-            elif ev.type == "done":
-                usage = ev.payload.get("usage")
-            elif ev.type == "error":
-                raise _LLMExecutionError(f"LLM stream error: {ev.payload}")
+        # 整个流(到最后一个事件)都算在用;流出错、被取消也在 finally 里放掉。
+        manager.mark_adapter_in_use(adapter)
+        try:
+            async for ev in adapter.infer_stream(req):
+                assert isinstance(ev, StreamEvent)
+                if ev.type == "delta":
+                    token = ev.payload.get("content", "") or ""
+                    if token:
+                        if on_token is not None:
+                            await on_token(token)
+                        full_text += token
+                elif ev.type == "done":
+                    usage = ev.payload.get("usage")
+                elif ev.type == "error":
+                    raise _LLMExecutionError(f"LLM stream error: {ev.payload}")
+        finally:
+            manager.release_adapter(adapter)
 
         duration_ms = int((_time.monotonic() - t0) * 1000)
         return {
