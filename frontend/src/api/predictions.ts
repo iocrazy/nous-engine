@@ -5,7 +5,7 @@ import { apiFetch } from './client'
 export type PredictionStatus = 'starting' | 'processing' | 'succeeded' | 'failed' | 'canceled'
 
 export interface ComfyProgress {
-  phase: 'submitting' | 'queued' | 'running'
+  phase: 'submitting' | 'making_room' | 'queued' | 'running'
   label?: string
   step?: number
   total?: number

@@ -5,6 +5,7 @@ import importlib
 import inspect
 import logging
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import Awaitable, Callable
 
@@ -119,8 +120,11 @@ class ModelManager:
         self._last_attempt_gpus: dict[str, list[int]] = {}
         # GPU 1 让位:model_id → (原因, time.time())。让位卸载时写,重新加载成功后清。
         self._yields: dict[str, tuple[str, float]] = {}
-        # 加载在等 ComfyUI 渲染结束:model_id → time.monotonic() 开始等待的时刻。
-        self._load_waits: dict[str, float] = {}
+        # GPU 1 让位:在 ComfyUI 那张卡上加载的模型走到哪一步(`room_for_load` 写,退出时清):
+        # waiting_load(等卡锁)/ waiting_render(等渲染锁或 ComfyUI 队列)/ making_room / loading。
+        self._load_phase: dict[str, str] = {}
+        # 进入当前阶段的时刻(time.monotonic());load_wait_seconds 只对两个等待阶段报。
+        self._load_phase_since: dict[str, float] = {}
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -694,9 +698,9 @@ class ModelManager:
                 self._models[model_id].touch()
                 return
 
-            # GPU 1 让位(spec 2026-12-18 gpu1-yield):落到 ComfyUI 那张卡且不够时,先拿渲染锁、
-            # 等渲染结束、请 ComfyUI 释放、卸闲着的引擎模型,再在锁内放置 + 加载。锁顺序:
-            # 模型锁(这里)→ 渲染锁(room_for_load)→ 全局加载锁(_place_and_load)。
+            # GPU 1 让位(spec 2026-12-18 gpu1-yield):落到 ComfyUI 那张卡时先拿卡锁(同卡加载
+            # 排队),不够时再拿渲染锁、等渲染结束、请 ComfyUI 释放、卸闲着的引擎模型,然后放置 +
+            # 加载。锁顺序:模型锁(这里)→ 卡锁 → 渲染锁(room_for_load)→ 全局加载锁(_place_and_load)。
             # 只看显式放置:自动选卡的模型落哪张卡要到 _resolve_placement 才知道。
             from src.gpu.topology import resolve_gpus  # noqa: PLC0415
             from src.services import gpu_yield  # noqa: PLC0415
@@ -861,22 +865,22 @@ class ModelManager:
         #
         # 线程里的 unload 取消不了:调用方被取消时它照样跑完、适配器照样被卸掉。所以被取消也要
         # 摘掉条目,否则 _models 留一个指向已卸载适配器的条目(get_adapter 会把它交给下一个请求)。
-        # shield 让线程的结果仍由这个 future 收着;取消后它若出错,回调记一笔日志。
+        # 摘掉之后**仍拿着模型锁等线程跑完**再抛 CancelledError:否则同一模型的重新加载会在旧
+        # 进程还没退出时开始(两份同时占卡)。等待期间再被取消也继续等,线程的异常只记日志。
         unloading = asyncio.ensure_future(asyncio.to_thread(entry.adapter.unload))
         try:
             await asyncio.shield(unloading)
         except asyncio.CancelledError:
             if self._models.get(model_id) is entry:
                 del self._models[model_id]
-
-            def _log_late_failure(f: asyncio.Future) -> None:
-                if not f.cancelled() and f.exception() is not None:
-                    logger.error("Unloading %r failed after the caller was cancelled: %s",
-                                 model_id, f.exception())
-
-            unloading.add_done_callback(_log_late_failure)
-            logger.warning("Unload of %r was cancelled; the adapter still unloads in its thread",
+            logger.warning("Unload of %r was cancelled; waiting for its thread to finish",
                            model_id)
+            while not unloading.done():
+                with suppress(asyncio.CancelledError):
+                    await asyncio.shield(unloading)
+            if not unloading.cancelled() and unloading.exception() is not None:
+                logger.error("Unloading %r failed after the caller was cancelled: %s",
+                             model_id, unloading.exception())
             raise
         if self._models.get(model_id) is entry:
             del self._models[model_id]
@@ -1214,9 +1218,36 @@ class ModelManager:
         fmt = "%H:%M" if when[:3] == today[:3] else "%m-%d %H:%M"
         return f"{reason} · {time.strftime(fmt, when)}"
 
+    LOAD_WAIT_PHASES = frozenset({"waiting_load", "waiting_render"})
+
+    def set_load_phase(self, model_id: str, phase: str | None) -> None:
+        """记下加载走到哪一步(None = 清掉),变了就通知 on_state_change(引擎列表刷新)。"""
+        if phase is None:
+            self._load_phase_since.pop(model_id, None)
+            if self._load_phase.pop(model_id, None) is None:
+                return
+        else:
+            if self._load_phase.get(model_id) == phase:
+                return
+            self._load_phase[model_id] = phase
+            self._load_phase_since[model_id] = time.monotonic()
+        cb = self.on_state_change
+        if cb is None:
+            return
+        try:
+            cb()
+        except Exception:  # noqa: BLE001 — 回调是尽力而为
+            logger.exception("on_state_change callback failed")
+
+    def load_phase(self, model_id: str) -> str | None:
+        """在 ComfyUI 那张卡上加载的模型现在在哪一步;不在那条路径上 → None。"""
+        return self._load_phase.get(model_id)
+
     def load_wait_seconds(self, model_id: str) -> int | None:
-        """这个模型的加载已经等了几秒(在等 ComfyUI 渲染结束);没在等 → None。"""
-        start = self._load_waits.get(model_id)
+        """进入当前等待阶段(等卡锁 / 等渲染)至今的秒数;不在等待阶段 → None。"""
+        if self._load_phase.get(model_id) not in self.LOAD_WAIT_PHASES:
+            return None
+        start = self._load_phase_since.get(model_id)
         if start is None:
             return None
         return int(time.monotonic() - start)

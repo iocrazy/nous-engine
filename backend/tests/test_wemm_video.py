@@ -83,3 +83,46 @@ async def test_warmup_grant_and_readiness(api_client, bearer_headers, monkeypatc
         service.source_name = "wemm_embedding_2b"
         await session.commit()
         assert (await api_client.post(URL, headers=bearer_headers)).status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_warmup_is_not_stuck_after_a_busy_card(api_client, bearer_headers, monkeypatch):
+    """卡忙(GpuBusyError)只让那一次加载失败:下一次 warmup 直接开始新的加载,不要求 retry=true;
+    真正的加载失败照旧粘住(503,直到 retry=true)。"""
+    from src.errors import GpuBusyError
+
+    manager = api_client.app.state.model_manager
+    manager.is_loaded.return_value = False
+    monkeypatch.setattr(engines, "_loading_states", {})
+    spawned = []
+
+    def schedule(coro):
+        coro.close()
+        spawned.append(True)
+
+    monkeypatch.setattr(engines, "_spawn_bg", schedule)
+
+    async def busy(name):
+        raise GpuBusyError(name, "等 ComfyUI 渲染结束超过 600 秒,没有加载")
+
+    manager.load_model = busy
+    await engines._load_in_background(ENGINE, manager)
+    assert engines._loading_states[ENGINE]["status"] == "failed"  # 引擎列表仍说明这次为什么没加载
+
+    async with api_client.app.state.async_session_factory() as session:
+        service = ServiceInstance(source_type="model", source_name=ENGINE, name=SERVICE, type="llm", category="llm")
+        session.add(service)
+        await session.commit()
+        key = (await session.scalars(select(InstanceApiKey))).first()
+        session.add(ApiKeyGrant(api_key_id=key.id, service_id=service.id, status="active"))
+        await session.commit()
+        response = await api_client.post(URL, headers=bearer_headers)
+        assert response.status_code == 202, response.text
+        assert spawned == [True]
+
+        async def broken(name):
+            raise RuntimeError("CUDA OOM")
+
+        manager.load_model = broken
+        await engines._load_in_background(ENGINE, manager)
+        assert (await api_client.post(URL, headers=bearer_headers)).status_code == 503

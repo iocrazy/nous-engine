@@ -85,7 +85,11 @@ def sem(monkeypatch):
 def env(monkeypatch, sem):
     monkeypatch.setenv("NOUS_COMFY_GPU", "1")
     monkeypatch.delenv("NOUS_GPU_YIELD_WAIT_SECONDS", raising=False)
+    monkeypatch.delenv("NOUS_GPU_YIELD_HOLD_SECONDS", raising=False)
     monkeypatch.setattr(gpu_yield, "QUEUE_POLL_SECONDS", 0.02)
+    monkeypatch.setattr(gpu_yield, "SETTLE_POLL_SECONDS", 0.01)
+    # 卡锁是模块级的;每个用例新建一份(asyncio.Lock 争用时会绑到当时的事件循环)。
+    monkeypatch.setattr(gpu_yield, "_card_locks", {})
     state = {"free": [60.0], "budget_calls": 0, "settle_calls": 0, "settle_exc": None,
              "comfy": _Comfy()}
 
@@ -169,7 +173,7 @@ async def test_comfy_frees_first_and_engine_models_stay(mm, env, sem):
 
 @pytest.mark.asyncio
 async def test_idle_engine_models_go_next_oldest_first(mm, env, sem):
-    env["free"] = [20.0, 20.0, 20.0, 60.0]
+    env["free"] = [20.0, 20.0, 20.0, 20.0, 60.0]
     _put(mm, "a", last_used=200)
     _put(mm, "b", last_used=100)
     async with gpu_yield.room_for_load(mm, "m", 38.0, [1]):
@@ -280,7 +284,7 @@ async def test_cancelled_while_waiting_releases_nothing_it_does_not_hold(mm, env
 
 @pytest.mark.asyncio
 async def test_offline_comfy_does_not_block(mm, env, sem):
-    env["free"] = [20.0, 20.0, 20.0, 60.0]
+    env["free"] = [20.0, 20.0, 20.0, 20.0, 60.0]
     env["comfy"] = _Comfy({"online": False})
     env["settle_exc"] = httpx.ConnectError("refused")
     _put(mm, "b", last_used=100)
@@ -434,12 +438,29 @@ async def test_engine_list_explains_a_yield(app, client):
 
 
 @pytest.mark.asyncio
-async def test_engine_list_shows_the_wait_for_comfy(app, client):
+@pytest.mark.parametrize("phase, waited, detail", [
+    ("waiting_load", 17, "等待 GPU 1 上另一个模型加载完(已等 17 秒)"),
+    ("waiting_render", 9, "等待 ComfyUI 渲染结束(已等 9 秒)"),
+    ("making_room", None, "正在为它腾出 GPU 1 的显存"),
+    ("loading", None, "加载中"),
+])
+async def test_engine_list_shows_each_phase(app, client, monkeypatch, phase, waited, detail):
+    monkeypatch.setenv("NOUS_COMFY_GPU", "1")
     mgr = app.state.model_manager
-    mgr.load_wait_seconds = MagicMock(side_effect=lambda k: 17 if k == ENGINE else None)
+    mgr.load_phase = MagicMock(side_effect=lambda k: phase if k == ENGINE else None)
+    mgr.load_wait_seconds = MagicMock(side_effect=lambda k: waited if k == ENGINE else None)
     row = await _engine_row(client)
     assert row["status"] == "loading"
-    assert row["status_detail"] == "等待 ComfyUI 渲染结束(已等 17 秒)"
+    assert row["status_detail"] == detail
+
+
+@pytest.mark.asyncio
+async def test_engine_list_names_the_configured_card(app, client, monkeypatch):
+    monkeypatch.setenv("NOUS_COMFY_GPU", "0")
+    mgr = app.state.model_manager
+    mgr.load_phase = MagicMock(side_effect=lambda k: "making_room" if k == ENGINE else None)
+    row = await _engine_row(client)
+    assert row["status_detail"] == "正在为它腾出 GPU 0 的显存"
 
 
 @pytest.mark.asyncio
@@ -447,3 +468,223 @@ async def test_engine_list_plain_when_nothing_to_say(app, client):
     row = await _engine_row(client)
     assert row["status"] == "unloaded"
     assert row["status_detail"] is None
+
+
+# ---------------------------------------------------------------------------
+# 卡锁、卡死兜底、释放落定、WAIT ≤ 0、报错措辞
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_two_loads_on_the_card_run_one_after_another(mm, env, sem):
+    """两个加载同时进:第二个等第一个退出(加载完)后才量显存,看到的是第一个占过之后的读数。"""
+    env["free"] = [60.0, 20.0, 20.0, 40.0]
+    first_in = asyncio.Event()
+    first_go = asyncio.Event()
+    seen_phase: list[str | None] = []
+
+    async def first():
+        async with gpu_yield.room_for_load(mm, "a", 38.0, [1]):
+            assert mm.load_phase("a") == "loading"
+            first_in.set()
+            await first_go.wait()
+
+    async def second():
+        async with gpu_yield.room_for_load(mm, "b", 38.0, [1]):
+            assert sem.locked()  # 只剩 20G → 走腾地方的路径
+
+    t1 = asyncio.create_task(first())
+    await first_in.wait()
+    t2 = asyncio.create_task(second())
+    await asyncio.sleep(0.05)
+    assert env["budget_calls"] == 1  # 第二个还没量
+    seen_phase.append(mm.load_phase("b"))
+    assert mm.load_wait_seconds("b") == 0
+    first_go.set()
+    await asyncio.gather(t1, t2)
+    assert seen_phase == ["waiting_load"]
+    assert env["budget_calls"] == 4
+    assert mm.load_phase("a") is None and mm.load_phase("b") is None
+    assert mm.load_wait_seconds("b") is None
+    assert not sem.locked()
+
+
+@pytest.mark.asyncio
+async def test_card_lock_wait_shares_the_deadline(mm, env, sem, monkeypatch):
+    monkeypatch.setenv("NOUS_GPU_YIELD_WAIT_SECONDS", "0.1")
+    lock = gpu_yield._card_lock(1)
+    await lock.acquire()  # 另一个永远加载不完的模型
+    with pytest.raises(GpuBusyError, match="另一个模型加载完"):
+        async with gpu_yield.room_for_load(mm, "m", 38.0, [1]):
+            raise AssertionError("must not enter")
+    assert mm.load_phase("m") is None
+    assert env["budget_calls"] == 0
+    lock.release()
+
+
+@pytest.mark.asyncio
+async def test_phases_while_making_room(mm, env, sem, monkeypatch):
+    env["free"] = [20.0, 20.0, 40.0]
+    phases: list[str | None] = []
+
+    async def settle(client):
+        phases.append(mm.load_phase("m"))
+        return {"ok": True}
+
+    monkeypatch.setattr(gpu_yield, "free_and_settle", settle)
+    await sem.acquire()
+
+    async def render():
+        await asyncio.sleep(0.05)
+        phases.append(mm.load_phase("m"))
+        sem.release()
+
+    task = asyncio.create_task(render())
+    async with gpu_yield.room_for_load(mm, "m", 38.0, [1]):
+        phases.append(mm.load_phase("m"))
+        assert mm.load_wait_seconds("m") is None
+    await task
+    assert phases == ["waiting_render", "making_room", "loading"]
+    assert mm.load_phase("m") is None
+
+
+@pytest.mark.asyncio
+async def test_a_hung_load_gives_the_render_lock_back(mm, env, sem, monkeypatch, caplog):
+    monkeypatch.setenv("NOUS_GPU_YIELD_HOLD_SECONDS", "0.2")
+    env["free"] = [20.0, 20.0, 40.0]
+    import logging
+
+    with caplog.at_level(logging.WARNING, logger="src.services.gpu_yield"):
+        async with gpu_yield.room_for_load(mm, "m", 38.0, [1]):
+            assert sem.locked()
+            await asyncio.sleep(0.3)
+            assert not sem.locked()  # 出图恢复
+            await sem.acquire()      # 一个随后开始的渲染
+            await asyncio.sleep(0.2)
+    assert any("渲染锁" in r.getMessage() for r in caplog.records)
+    assert sem.locked()  # 加载退出不碰那个渲染拿着的锁
+    sem.release()
+    assert not sem.locked()
+    assert sem._value == 1  # 没有重复释放
+    assert not gpu_yield._card_lock(1).locked()  # 卡锁照旧持有到加载结束,然后释放
+
+
+@pytest.mark.asyncio
+async def test_card_lock_held_after_the_render_lock_goes_back(mm, env, sem, monkeypatch):
+    monkeypatch.setenv("NOUS_GPU_YIELD_HOLD_SECONDS", "0.05")
+    env["free"] = [20.0, 20.0, 40.0]
+    async with gpu_yield.room_for_load(mm, "m", 38.0, [1]):
+        await asyncio.sleep(0.15)
+        assert not sem.locked()
+        assert gpu_yield._card_lock(1).locked()
+    assert not gpu_yield._card_lock(1).locked()
+
+
+@pytest.mark.asyncio
+async def test_hold_zero_means_no_give_back(mm, env, sem, monkeypatch):
+    monkeypatch.setenv("NOUS_GPU_YIELD_HOLD_SECONDS", "0")
+    env["free"] = [20.0, 20.0, 40.0]
+    async with gpu_yield.room_for_load(mm, "m", 38.0, [1]):
+        await asyncio.sleep(0.05)
+        assert sem.locked()
+    assert not sem.locked()
+
+
+def test_hold_seconds_default(monkeypatch):
+    monkeypatch.delenv("NOUS_GPU_YIELD_HOLD_SECONDS", raising=False)
+    assert gpu_yield.hold_seconds() == 300.0
+    monkeypatch.setenv("NOUS_GPU_YIELD_HOLD_SECONDS", "1.5")
+    assert gpu_yield.hold_seconds() == 1.5
+
+
+@pytest.mark.asyncio
+async def test_free_waits_for_the_reading_to_settle(mm, env, sem):
+    """ComfyUI 的释放是异步的:释放后读数 30 → 50 → 60,要 55 → 等它落定,不让位。"""
+    env["free"] = [20.0, 20.0, 30.0, 50.0, 60.0]
+    _put(mm, "b", last_used=100)
+    mm.yield_model = MagicMock(side_effect=AssertionError("must not yield"))
+    async with gpu_yield.room_for_load(mm, "m", 55.0, [1]):
+        assert sem.locked()
+    assert env["settle_calls"] == 1
+    assert env["budget_calls"] == 5
+    assert mm.is_loaded("b")
+
+
+@pytest.mark.asyncio
+async def test_settling_stops_when_two_readings_agree(mm, env, sem):
+    env["free"] = [20.0, 20.0, 30.0, 30.2, 60.0]
+    _put(mm, "b", last_used=100)
+    async with gpu_yield.room_for_load(mm, "m", 55.0, [1]):
+        pass
+    assert not mm.is_loaded("b")  # 30 → 30.2 落定了,还不够 → 让位
+
+
+@pytest.mark.asyncio
+async def test_settling_gives_up_after_the_limit(mm, env, sem, monkeypatch):
+    """读数一直在涨、又一直不够:最多等 SETTLE_MAX_SECONDS,然后照常往下走(这里没模型可让 → 报卡忙)。"""
+    monkeypatch.setattr(gpu_yield, "SETTLE_POLL_SECONDS", 0.02)
+    monkeypatch.setattr(gpu_yield, "SETTLE_MAX_SECONDS", 0.05)
+    env["free"] = [20.0, 20.0] + [21.0 + i for i in range(30)]
+    with pytest.raises(GpuBusyError):
+        async with gpu_yield.room_for_load(mm, "m", 55.0, [1]):
+            raise AssertionError("must not enter")
+    assert env["budget_calls"] < 10
+
+
+@pytest.mark.asyncio
+async def test_zero_wait_fails_only_when_busy(mm, env, sem, monkeypatch):
+    monkeypatch.setenv("NOUS_GPU_YIELD_WAIT_SECONDS", "0")
+    env["free"] = [20.0, 20.0, 40.0]
+    async with gpu_yield.room_for_load(mm, "m", 38.0, [1]):  # 锁空闲 → 照常
+        assert sem.locked()
+    assert not sem.locked()
+
+    env["budget_calls"] = 0
+    await sem.acquire()  # 渲染锁被占 → 立即失败
+    t0 = time.monotonic()
+    with pytest.raises(GpuBusyError):
+        async with gpu_yield.room_for_load(mm, "m", 38.0, [1]):
+            raise AssertionError("must not enter")
+    assert time.monotonic() - t0 < 0.1
+    sem.release()
+
+    env["budget_calls"] = 0
+    env["comfy"] = _Comfy({"online": True, "queue_depth": 2})  # ComfyUI 队列非空 → 立即失败
+    with pytest.raises(GpuBusyError):
+        async with gpu_yield.room_for_load(mm, "m", 38.0, [1]):
+            raise AssertionError("must not enter")
+    assert not sem.locked()
+
+    lock = gpu_yield._card_lock(1)
+    await lock.acquire()  # 卡锁被占 → 立即失败
+    with pytest.raises(GpuBusyError):
+        async with gpu_yield.room_for_load(mm, "m", 38.0, [1]):
+            raise AssertionError("must not enter")
+    lock.release()
+
+
+@pytest.mark.asyncio
+async def test_shortfall_without_engine_models_blames_comfyui(mm, env, sem):
+    env["free"] = [20.0, 20.0, 25.0]
+    _put(mm, "other_card", gpu=0, last_used=100)
+    with pytest.raises(GpuBusyError) as ei:
+        async with gpu_yield.room_for_load(mm, "m", 38.0, [1]):
+            raise AssertionError("must not enter")
+    assert "显存被 ComfyUI 或其它进程占着,引擎这边没有可让的模型" in str(ei.value)
+    assert "other_card" not in str(ei.value)
+    assert not sem.locked()
+
+
+@pytest.mark.asyncio
+async def test_card_lock_is_taken_even_when_there_is_room(mm, env, sem):
+    env["free"] = [60.0]
+    async with gpu_yield.room_for_load(mm, "m", 38.0, [1]):
+        assert gpu_yield._card_lock(1).locked()
+        assert not sem.locked()
+    assert not gpu_yield._card_lock(1).locked()
+
+
+def test_gpu_busy_error_has_its_own_code():
+    err = GpuBusyError("m", "GPU 1 忙")
+    assert err.code == "gpu_busy"
+    assert err.http_status == 503
+    assert err.to_dict()["error"]["code"] == "gpu_busy"

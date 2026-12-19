@@ -183,7 +183,7 @@ async def test_errors_never_fail_the_render(mm, budget, caplog):
     mm.held_gb = MagicMock(side_effect=[81.0, RuntimeError("nvidia-smi exploded")])
     with caplog.at_level(logging.WARNING, logger="src.services.gpu_yield"):
         assert await gpu_yield.make_room_for_render(mm) == ["wemm"]
-    assert any("nvidia-smi exploded" in r.getMessage() or r.exc_info for r in caplog.records)
+    assert any("nvidia-smi exploded" in r.getMessage() for r in caplog.records)
 
     mm.held_gb = MagicMock(side_effect=RuntimeError("boom"))
     assert await gpu_yield.make_room_for_render(mm) == []
@@ -279,3 +279,31 @@ async def test_render_rechecks_cancel_after_yielding(monkeypatch):
         await comfy_bridge.render_serialized(_Client(seen), {}, 7)
     assert seen == ["make_room"]
     assert not sem.locked()
+
+
+@pytest.mark.asyncio
+async def test_render_reports_making_room_before_yielding(monkeypatch):
+    """让位可能要好几秒:进度先报 making_room(前端显示「为出图腾显存」),再让位、再提交。"""
+    sem = asyncio.Semaphore(1)
+    monkeypatch.setattr(comfy_bridge, "_SEM", sem)
+    monkeypatch.setattr(workflow_executor, "_model_manager", object())
+
+    async def not_cancelled(task_id):
+        return False
+
+    monkeypatch.setattr(comfy_bridge, "_task_is_cancelled", not_cancelled)
+    sent: list = []
+
+    async def broadcast(owner, payload):
+        sent.append(payload)
+
+    monkeypatch.setattr(comfy_bridge.ws_manager, "broadcast_task_progress", broadcast)
+    seen: list = []
+
+    async def make_room(m):
+        seen.append(dict(comfy_bridge._running_progress or {}))
+        return []
+
+    monkeypatch.setattr(gpu_yield, "make_room_for_render", make_room)
+    await comfy_bridge.render_serialized(_Client([]), {}, 7)
+    assert seen == [{"phase": "making_room"}]

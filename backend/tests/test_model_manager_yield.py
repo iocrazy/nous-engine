@@ -182,10 +182,17 @@ def test_held_gb_sums_models_on_the_card(mm):
     assert mm.held_gb(1) == pytest.approx((38912 + 44000) / 1024)
 
 
-def test_load_wait_seconds(mm):
+def test_load_wait_seconds_only_in_waiting_phases(mm):
     assert mm.load_wait_seconds("a") is None
-    mm._load_waits["a"] = time.monotonic() - 12.4
+    assert mm.load_phase("a") is None
+    mm.set_load_phase("a", "waiting_render")
+    mm._load_phase_since["a"] = time.monotonic() - 12.4
+    assert mm.load_phase("a") == "waiting_render"
     assert mm.load_wait_seconds("a") == 12
+    mm.set_load_phase("a", "making_room")
+    assert mm.load_wait_seconds("a") is None
+    mm.set_load_phase("a", None)
+    assert mm.load_phase("a") is None
 
 
 def test_defaults(mm):
@@ -430,15 +437,55 @@ async def test_cancelled_unload_does_not_leave_a_stale_entry(mm):
     task = asyncio.create_task(mm.unload_model("a"))
     assert await asyncio.to_thread(started.wait, 5)
     task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
+    await asyncio.sleep(0.05)
     try:
         assert "a" not in mm._models
         assert mm.get_adapter("a") is None
     finally:
         release.set()
-    await asyncio.sleep(0.05)
+    with pytest.raises(asyncio.CancelledError):
+        await task
     assert "a" not in mm._models
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_unload_holds_the_model_lock_until_the_thread_ends(mm):
+    """被取消的卸载仍拿着模型锁等线程跑完:同一模型的重新加载要等旧进程真的退出才开始。"""
+    import asyncio
+    import threading
+
+    started = threading.Event()
+    release = threading.Event()
+    order: list[str] = []
+    adapter = _put(mm, "a")
+
+    def slow_unload():
+        started.set()
+        release.wait(5)
+        order.append("unload done")
+
+    adapter.unload = slow_unload
+    mm._registry._specs["a"] = ModelSpec(id="a", model_type="llm", adapter_class="fake",
+                                         paths={"main": "/m/x"}, vram_mb=0)
+
+    class _Loading(_FakeAdapter):
+        async def load(self, device):
+            order.append("load")
+            self._model = object()
+
+    unloading = asyncio.create_task(mm.unload_model("a"))
+    assert await asyncio.to_thread(started.wait, 5)
+    unloading.cancel()
+    await asyncio.sleep(0.05)
+    loading = asyncio.create_task(mm.load_model("a", adapter_factory=lambda s: _Loading()))
+    await asyncio.sleep(0.1)
+    assert order == []  # 加载还在等模型锁
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await unloading
+    await loading
+    assert order == ["unload done", "load"]
+    assert mm.is_loaded("a")
 
 
 @pytest.mark.asyncio
