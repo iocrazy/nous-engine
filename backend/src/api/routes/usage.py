@@ -72,9 +72,24 @@ class TopKey(BaseModel):
     avg_latency_ms: float | None
 
 
+class InternalUsage(BaseModel):
+    """不经 API Key 的后台调用(管理会话 / 内部功能),按 llm_usage.agent_id 分行。"""
+    source: str | None
+    label: str
+    calls: int
+    tokens: int
+    avg_latency_ms: float | None
+
+
 class TopKeys(BaseModel):
     days: int
     rows: list[TopKey]
+    internal: list[InternalUsage] = []
+
+
+# 内部功能写进 agent_id 的来源标记 → 用量页上的名字。没有标记的后台调用(Playground 等)归一行。
+INTERNAL_SOURCES = {"training-caption": "训练工坊 · AI 反推"}
+OTHER_INTERNAL = "后台其他调用(Playground 等)"
 
 
 # ---------- helpers ----------
@@ -254,9 +269,10 @@ async def top_keys(
         .limit(limit)
     )
     rows: list[Any] = (await session.execute(stmt)).all()
+    internal = await _internal_usage(session, start, end)
 
     if not rows:
-        return TopKeys(days=days, rows=[])
+        return TopKeys(days=days, rows=[], internal=internal)
 
     key_ids = [r.api_key_id for r in rows]
     keys = {
@@ -284,7 +300,31 @@ async def top_keys(
                 avg_latency_ms=float(r.avg_ms) if r.avg_ms is not None else None,
             )
         )
-    return TopKeys(days=days, rows=out)
+    return TopKeys(days=days, rows=out, internal=internal)
+
+
+async def _internal_usage(session: AsyncSession, start: datetime, end: datetime) -> list[InternalUsage]:
+    stmt = (
+        select(
+            LLMUsage.agent_id,
+            func.count(LLMUsage.id).label("calls"),
+            func.coalesce(func.sum(LLMUsage.total_tokens), 0).label("tokens"),
+            func.avg(LLMUsage.duration_ms).label("avg_ms"),
+        )
+        .where(LLMUsage.created_at >= start, LLMUsage.created_at < end, LLMUsage.api_key_id.is_(None))
+        .group_by(LLMUsage.agent_id)
+        .order_by(desc("calls"))
+    )
+    return [
+        InternalUsage(
+            source=r.agent_id,
+            label=INTERNAL_SOURCES.get(r.agent_id, r.agent_id) if r.agent_id else OTHER_INTERNAL,
+            calls=int(r.calls),
+            tokens=int(r.tokens),
+            avg_latency_ms=float(r.avg_ms) if r.avg_ms is not None else None,
+        )
+        for r in (await session.execute(stmt)).all()
+    ]
 
 
 # Suppress unused-import linter complaints for `literal` (kept available

@@ -140,7 +140,7 @@
 | `NOUS_TRAINING_DIFFSYNTH_DIR` | DiffSynth-Studio Git 检出，固定在 `4f67cdf053341ee19a1995b99f3edce76ec11d1c`。在该目录的独立 `.venv` 安装 DiffSynth 与 CUDA 版 PyTorch，保留官方训练脚本。 |
 | `NOUS_TRAINING_GPU_UUID` | 独立训练卡完整 UUID。首期配方以 40 GiB 为下限，等待显存空闲后启动。训练和预览共享串行队列。避免把用于推理或 ComfyUI 渲染的卡设为训练卡。 |
 | `NOUS_TRAINING_LORA_ROOT` | 可写的 ComfyUI LoRA 根目录，用于发布与已有 LoRA 目录同步。 |
-| `NOUS_TRAINING_CAPTION_MODEL` | 可选，AI 反推用的**服务名**（服务页里能看图的 model 服务，如 `nous-qwen4-35b-a3b-kokoadvice-mxfp8-basalt`）。反推经引擎的模型调用通道发给该服务：模型没加载时报「反推模型未加载」（不会替你加载），请求期间引擎不会把它卸掉，用量记在该服务名下。服务不存在或不是模型服务时报 409。启用后可批量标注、显式覆盖和逐项重试。 |
+| `NOUS_TRAINING_CAPTION_MODEL` | 可选，AI 反推用的**服务名**（服务页里能看图的 model 服务，如 `nous-qwen4-35b-a3b-kokoadvice-mxfp8-basalt`）。反推经引擎的模型调用通道发给该服务：模型没加载时报「反推模型未加载」（不会替你加载），请求期间引擎不会把它卸掉，用量记在该服务名下、不挂 API Key，来源标记 `training-caption`（用量表 `agent_id`），用量页「后台调用（不经 API Key，按来源）」里单独一行「训练工坊 · AI 反推」。服务不存在或不是模型服务时报 409。启用后可批量标注、显式覆盖和逐项重试。 |
 
 模型下载支持魔搭和 Hugging Face。下载前显示欠缺组件和可用空间。断点数据位于模型根目录的 `.nous-training-download/`。下载文件通过配方 SHA-256 验证后逐个登记。已存在的文件会按组件路径和精确大小匹配。
 

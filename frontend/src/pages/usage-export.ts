@@ -60,6 +60,15 @@ export function exportUsageCsv({ days, summary, series, topKeys }: ExportUsageAr
     }
   }
 
+  if (topKeys?.internal && topKeys.internal.length > 0) {
+    lines.push('')
+    lines.push('# keyless calls by source')
+    lines.push('label,source,calls,tokens,avg_latency_ms')
+    for (const r of topKeys.internal) {
+      lines.push([csvCell(r.label), csvCell(r.source ?? ''), r.calls, r.tokens, r.avg_latency_ms ?? ''].join(','))
+    }
+  }
+
   const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8' })
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')

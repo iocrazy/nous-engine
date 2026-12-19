@@ -37,9 +37,19 @@ export interface TopKey {
   avg_latency_ms: number | null
 }
 
+/** 不经 API Key 的后台调用,按来源标记分行(训练工坊 AI 反推、Playground 等)。 */
+export interface InternalUsage {
+  source: string | null
+  label: string
+  calls: number
+  tokens: number
+  avg_latency_ms: number | null
+}
+
 export interface TopKeys {
   days: number
   rows: TopKey[]
+  internal?: InternalUsage[]
 }
 
 export function useUsageSummary(days: number) {

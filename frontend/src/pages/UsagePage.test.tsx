@@ -112,6 +112,33 @@ describe('UsagePage', () => {
     expect(useTopKeysMock).toHaveBeenLastCalledWith(30, 10)
   })
 
+  it('lists keyless calls by source under the key table', () => {
+    useTopKeysMock.mockReturnValue({
+      data: {
+        days: 7,
+        rows: [],
+        internal: [
+          { source: 'training-caption', label: '训练工坊 · AI 反推', calls: 12, tokens: 7800, avg_latency_ms: 3800 },
+          { source: null, label: '后台其他调用(Playground 等)', calls: 3, tokens: 90, avg_latency_ms: null },
+        ],
+      },
+      isLoading: false,
+      error: null,
+    })
+    render(<UsagePage />)
+    expect(screen.getByText('后台调用（不经 API Key，按来源）')).toBeInTheDocument()
+    const row = screen.getByText('训练工坊 · AI 反推').closest('tr')!
+    expect(row).toHaveTextContent('12')
+    expect(row).toHaveTextContent('7.8K')
+    expect(row).toHaveTextContent('3.80s')
+    expect(screen.getByText('后台其他调用(Playground 等)')).toBeInTheDocument()
+  })
+
+  it('hides the keyless panel when there are no such calls', () => {
+    render(<UsagePage />)
+    expect(screen.queryByText('后台调用（不经 API Key，按来源）')).not.toBeInTheDocument()
+  })
+
   it('renders an empty-state row in the top-keys table when nothing was called', () => {
     render(<UsagePage />)
     expect(screen.getByText(/该窗口内暂无调用/)).toBeInTheDocument()
