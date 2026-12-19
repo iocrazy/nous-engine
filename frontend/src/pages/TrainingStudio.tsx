@@ -5,7 +5,7 @@ import ModelsTab from './training/ModelsTab'
 import PreviewTab from './training/PreviewTab'
 import RunsTab from './training/RunsTab'
 import TesterTab from './training/TesterTab'
-import { TABS, type Tab } from './training/api'
+import { ACTIVE, TABS, useRuns, type Tab } from './training/api'
 import type { SamplePair } from './training/samples'
 import { orderPickedForLaunch } from './training/dataset/selection'
 import './TrainingStudio.css'
@@ -36,17 +36,32 @@ export default function TrainingStudio() {
     name, (error: Error | null) => setErrors(current => current[name] === error ? current : { ...current, [name]: error }),
   ])) as Record<Tab, (error: Error | null) => void>, [])
   const error = TABS.map(name => errors[name]).find(Boolean)
-  const env = tab === '模型与目录' || tab === '发起训练'
+  const env = tab === '模型与环境' || tab === '发起训练'
   const viewing = tab === '训练记录' || tab === '效果预览'
   const hide = (name: Tab) => tab !== name
+  // The header's queue pill: training runs and every other job (previews, samples, tests) waiting or running.
+  const runs = useRuns(true, 5000)
+  const training = runs.data?.filter(run => run.kind === 'training' && ['preparing', 'running'].includes(run.status)).length ?? 0
+  const waiting = runs.data?.filter(run => ACTIVE.includes(run.status)).length ?? 0
 
   return (
     <main className="training-studio console-page console-controls">
-      <h1 className="console-title">训练工坊</h1>
-      <nav className="training-tabs" aria-label="训练工坊导航">
-        {TABS.map(item => <button type="button" key={item} aria-current={tab === item ? 'page' : undefined}
-          onClick={() => { setStatus(''); setTab(item) }}>{item}</button>)}
-      </nav>
+      <header className="training-head">
+        <div>
+          <h1 className="console-title">训练工坊</h1>
+          <small>数据集 → 训练 → 对比 → 发布</small>
+        </div>
+        <nav className="training-tabs" aria-label="训练工坊导航">
+          {TABS.map(item => <button type="button" key={item} aria-current={tab === item ? 'page' : undefined}
+            onClick={() => { setStatus(''); setTab(item) }}>{item}</button>)}
+        </nav>
+        <button type="button" className="training-queue" onClick={() => { setStatus(''); setTab('训练记录') }}
+          title="打开训练记录">
+          <span data-busy={waiting > 0 || undefined} aria-hidden />
+          {training ? `${training} 个训练中` : '没有训练'}
+          <small>{waiting - training > 0 ? `另有 ${waiting - training} 个任务` : '队列空闲'}</small>
+        </button>
+      </header>
       {error && <p role="alert" className="training-error">{error.message}</p>}
       {status && <p role="status" className="training-message">{status}</p>}
 
@@ -55,7 +70,7 @@ export default function TrainingStudio() {
           setPicked={setPicked} onDisplayIds={setDisplayIds} setTab={setTab} setStatus={setStatus}
           onError={report['数据集']} />
       </div>
-      <div hidden={hide('模型与目录')}><ModelsTab active={tab === '模型与目录'} envActive={env} onError={report['模型与目录']} /></div>
+      <div hidden={hide('模型与环境')}><ModelsTab active={tab === '模型与环境'} envActive={env} onError={report['模型与环境']} /></div>
       <div hidden={hide('发起训练')}>
         <LaunchTab active={tab === '发起训练'} envActive={env} datasetId={datasetId} picked={launchIds} setTab={setTab}
           setJobId={setJobId} onError={report['发起训练']} />
