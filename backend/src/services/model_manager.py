@@ -1021,10 +1021,12 @@ class ModelManager:
         except Exception:  # noqa: BLE001 — 量不到内存就不冒险休眠
             logger.warning("读不到可用内存,让位时不休眠 %r,照旧杀进程", model_id)
             return None
-        need_gb = adapter.sleep_ram_gb + gpu_yield.park_min_free_ram_gb()
+        # 睡过一次的进程已经占着备份内存(唤醒后不还),再睡不新占 → 只要留够底线。
+        extra_gb = adapter.sleep_ram_needed_gb
+        need_gb = extra_gb + gpu_yield.park_min_free_ram_gb()
         if free_gb < need_gb:
             logger.info("让位时不休眠 %r:可用内存 %.1fG < 备份 %.1fG + 留 %.1fG,照旧杀进程",
-                        model_id, free_gb, adapter.sleep_ram_gb, need_gb - adapter.sleep_ram_gb)
+                        model_id, free_gb, extra_gb, need_gb - extra_gb)
             return None
         self._forget_loaded(model_id, entry)
         start = time.monotonic()

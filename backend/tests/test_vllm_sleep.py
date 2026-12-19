@@ -162,6 +162,22 @@ async def test_sleep_posts_level_1_and_checks_state(tmp_path):
         await a.sleep()
 
 
+async def test_repeat_sleep_needs_no_new_ram(tmp_path):
+    """备份用的锁页内存唤醒后不还(生产机实测 RSS 不降),再睡复用 → 只有第一次要新占内存;
+    失败的休眠不算睡过。"""
+    _, ok = _recorder(is_sleeping=True)
+    a = _with_transport(VLLMAdapter(paths={"main": str(tmp_path)}, sleep_on_yield=True, sleep_ram_gb=28), ok)
+    assert a.sleep_ram_needed_gb == 28.0
+    _, bad = _recorder(is_sleeping=False)
+    a._client = _with_transport(VLLMAdapter(paths={"main": str(tmp_path)}), bad)._client
+    with pytest.raises(RuntimeError):
+        await a.sleep()
+    assert a.sleep_ram_needed_gb == 28.0
+    a._client = _with_transport(VLLMAdapter(paths={"main": str(tmp_path)}), ok)._client
+    await a.sleep()
+    assert a.sleep_ram_needed_gb == 0.0
+
+
 async def test_wake_up_checks_state(tmp_path):
     seen, handler = _recorder(is_sleeping=False)
     a = _with_transport(VLLMAdapter(paths={"main": str(tmp_path)}), handler)
